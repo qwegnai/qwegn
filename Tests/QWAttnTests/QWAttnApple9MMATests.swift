@@ -51,6 +51,7 @@ final class QWAttnApple9MMATests: XCTestCase {
         var qFullStride: UInt32
         var hasSink: UInt32
         var softmaxScale: Float
+        var kPeRingMask: UInt32 = 0
     }
 
     override func setUpWithError() throws {

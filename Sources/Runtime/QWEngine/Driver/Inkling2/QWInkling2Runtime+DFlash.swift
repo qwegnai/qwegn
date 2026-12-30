@@ -4,6 +4,7 @@ import Foundation
 import Metal
 import QWAlloc
 import QWCore
+import QWGEMM
 import QWHAL
 import QWHead
 import QWMTP
@@ -51,7 +52,14 @@ extension QWInkling2Runtime {
             return nil
         }
         let cfg = QWDFlashConfig.load(from: url, topKOverride: dflashSelectorTopK, target: descriptor)
-        guard !cfg.isDSpine else { return nil }
+        if cfg.isDSpine {
+            if !explicit.isEmpty {
+                throw QWInkling2Error.badState(
+                    "DSpine drafter packs are not supported on Inkling-2 yet; use a DFlash-2 or DSpark drafter pack"
+                )
+            }
+            return nil
+        }
         let validDrafts = min(requestedDrafts, max(1, cfg.blockSize - 1))
         try QWDFlashConfig.validateDrafter(
             targetDescriptor: descriptor, packPath: url.path,
@@ -245,14 +253,35 @@ extension QWInkling2Runtime {
             : QWMTPRandomStream(seed: dflashSeed, drawIndex: sampler.drawsConsumed)
 
         let defaultDraftVocab = dflash.effectiveDraftVocab(fullVocab: V, defaultCap: nil) ?? V
-        var stats = SpeculativeStats(label: "dflash")
+        let trunkWeight: QWWeightView? = weights.layers.first.flatMap { lw in
+            if case .quant(let v) = lw.qProjW { return v }
+            return nil
+        }
+        let denseMaxPairRows = QWGemm.denseVerifySinglePassRows(caps: hal.caps, weight: trunkWeight)
+        let denseBPW: Double = trunkWeight.map { 8.0 * Double($0.containerKind.rowBytes(k: max(1, $0.k))) / Double(max(1, $0.k)) } ?? 16.0
+        let expertBPW: Double = weights.layers.first.map { lw in
+            switch lw.experts {
+            case .nvfp4, .mxfp4: return 4.5
+            case .mxfp8: return 8.25
+            case .bf16: return 16.0
+            case .qwp(let gu, _): return 8.0 * Double(gu.containerKind.rowBytes(k: max(1, gu.k))) / Double(max(1, gu.k))
+            }
+        } ?? 4.5
+        let headBPW = self.weights.lmHeadStorage.bitsPerWeight
+        let headMaxPairRows = self.weights.lmHeadStorage.singlePassMaxRows(vocab: V)
+        var stats = SpeculativeStats(label: "dflash2")
         var moeCostPolicy = QWMoECostDraftPolicy(
             geometry: geometry,
             effectiveLayerVisits: session.executionPlan.count,
+            denseBits: denseBPW,
+            expertBits: expertBPW,
+            headBits: headBPW,
             draftOverheadBytes: dflash.streamedProposalBytes(
                 headStorage: self.weights.lmHeadStorage,
                 draftVocab: defaultDraftVocab
-            )
+            ),
+            denseMaxPairRows: denseMaxPairRows,
+            headMaxPairRows: headMaxPairRows
         )
         var moeDraftProbs: [Float] = []
         moeDraftProbs.reserveCapacity(16)
@@ -343,7 +372,8 @@ extension QWInkling2Runtime {
                         encodeHeadLogits: { enc, xRot16, xNorm16, _, yLogits32, rows, vocabRows in
                             try self.forwardPass.encodeDFlashHeadLogits(
                                 enc, xNorm16: xNorm16, xRot16: xRot16,
-                                logitsOut: yLogits32, rows: rows, vocabRows: vocabRows
+                                logitsOut: yLogits32, rows: rows, vocabRows: vocabRows,
+                                logitScale: dflash.config.logitOutputMultiplier
                             )
                         },
                         encodeAnchorMaskEmbed: { enc, propX32, anchorTok, maskTok, rows in
@@ -375,7 +405,8 @@ extension QWInkling2Runtime {
                         encodeHeadLogits: { enc, xRot16, xNorm16, _, yLogits32, rows, vocabRows in
                             try self.forwardPass.encodeDFlashHeadLogits(
                                 enc, xNorm16: xNorm16, xRot16: xRot16,
-                                logitsOut: yLogits32, rows: rows, vocabRows: vocabRows
+                                logitsOut: yLogits32, rows: rows, vocabRows: vocabRows,
+                                logitScale: dflash.config.logitOutputMultiplier
                             )
                         },
                         encodeAnchorMaskEmbed: { enc, propX32, anchorTok, maskTok, rows in
@@ -461,7 +492,7 @@ extension QWInkling2Runtime {
                         if kOpt < drafts.count { drafts.removeLast(drafts.count - kOpt) }
                         verifyTokens.append(anchor)
                         verifyTokens.append(contentsOf: drafts)
-                        moeDraftProbs.append(built.rootBranchProbSum)
+                        dflash.readDraftTop1Probabilities(count: drafts.count, into: &moeDraftProbs)
                         proposalDepths = drafts.count
                     }
                 }
@@ -469,8 +500,6 @@ extension QWInkling2Runtime {
             if verifyTokens.isEmpty {
                 if moeCostPolicy.isApplicable && !usedPLD && drafts.count > 1 {
                     dflash.readDraftTop1Probabilities(count: drafts.count, into: &moeDraftProbs)
-                    let caps = hal.caps
-                    let denseMaxPairRows = caps.isMetal4TensorCapable ? 16 : (caps.registerBudgetTier == .gpr96Pro ? 2 : 4)
                     let kOpt = moeCostPolicy.optimalDraftCount(
                         draftProbs: moeDraftProbs, minDrafts: 1, denseMaxPairRows: denseMaxPairRows)
                     if kOpt < drafts.count {
@@ -628,6 +657,13 @@ extension QWInkling2Runtime {
             stepMs.append(elapsedMs)
             stepCounts.append(emitted)
             stats.recordRound(emitted: emitted, proposals: proposalDepths, accepted: accepted)
+            if !usedPLD && proposalDepths > 0 {
+                sharedBatchModeSelector().observeSingleSpecStep(
+                    isStochastic: !isGreedy || sampler.config.repetitionPenalty != 1.0,
+                    roundMs: elapsedMs, accepted: accepted, proposed: proposalDepths,
+                    kvTokens: effectiveLSAKVTokens(pos: oldPos)
+                )
+            }
             if !usedPLD && !moeDraftProbs.isEmpty {
                 moeCostPolicy.observe(draftProbs: moeDraftProbs, verifiedDrafts: proposalDepths, accepted: accepted)
             }

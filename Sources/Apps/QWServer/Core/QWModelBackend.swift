@@ -30,6 +30,8 @@ public struct QWModelGenerationRequest: Sendable {
     public let usePrefixCache: Bool
     /// Optional per-request prefix-cache isolation namespace (`prompt_cache_key` / `cache_salt`).
     public let cacheSalt: String?
+    /// Optional explicit rank-1 adapter multiplier (`nil` uses driver default).
+    public let rank1AdapterScale: Float?
     /// Merged visual feature spans for multimodal prompts.
     public let visualSpans: [QWVisualSpan]
     /// Optional prefill progress callback invoked with `(completedComputedTokens, totalComputedTokens)`.
@@ -49,6 +51,7 @@ public struct QWModelGenerationRequest: Sendable {
         exactSpeculation: Bool = false,
         usePrefixCache: Bool = true,
         cacheSalt: String? = nil,
+        rank1AdapterScale: Float? = nil,
         visualSpans: [QWVisualSpan] = [],
         onPrefillProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) {
@@ -56,6 +59,7 @@ public struct QWModelGenerationRequest: Sendable {
         self.exactSpeculation = exactSpeculation
         self.usePrefixCache = usePrefixCache
         self.cacheSalt = cacheSalt
+        self.rank1AdapterScale = rank1AdapterScale
         self.promptTokens = promptTokens
         self.maxNewTokens = maxNewTokens
         self.sampling = sampling
@@ -139,7 +143,10 @@ public protocol QWModelBackend: Sendable {
     var capabilities: Set<QWKnobCapability> { get }
     /// Whether `generate` enforces `QWModelGenerationRequest.constraint`.
     var supportsTokenConstraints: Bool { get }
+    var rank1AdapterProvenance: QWRank1AdapterProvenance? { get }
     var loadTiming: QWLoadTimingBreakdown? { get }
+    /// Effective MZF-KV mode resolved for the loaded model and host GPU.
+    var resolvedMZFMode: QWMZFMode { get }
 
     func generate(
         request: QWModelGenerationRequest,
@@ -155,6 +162,8 @@ public protocol QWModelBackend: Sendable {
     ) throws -> Int
     func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int)
     func unmountSharedBasePrefixes()
+    @discardableResult
+    func evictIdleWarmPrefixes(olderThan cutoff: Date) -> Int
     func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool
     func computePromptLogprobs(
         promptTokens: [Int],
@@ -167,7 +176,9 @@ public protocol QWModelBackend: Sendable {
 /// The builder that makes a `QWModelBackend` for a module.
 extension QWModelBackend {
     public var supportsTokenConstraints: Bool { false }
+    public var rank1AdapterProvenance: QWRank1AdapterProvenance? { nil }
     public var loadTiming: QWLoadTimingBreakdown? { nil }
+    public var resolvedMZFMode: QWMZFMode { .off }
     public func buildStandalonePrefixCache(
         tokens: [Int],
         outputURL: URL,
@@ -180,6 +191,8 @@ extension QWModelBackend {
         ([], 0)
     }
     public func unmountSharedBasePrefixes() {}
+    @discardableResult
+    public func evictIdleWarmPrefixes(olderThan _: Date) -> Int { 0 }
     public func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool { false }
     public func computePromptLogprobs(
         promptTokens: [Int],
@@ -298,11 +311,14 @@ enum QWBackendFacts {
             if head.isSHVQ {
                 return QWSHVQBlock.formatName(bits: head.hqBits, group: head.hqGroup)
             }
+            if head.isSWAR {
+                return QWSWARBlock.formatName(bits: head.hqBits, group: head.hqGroup)
+            }
             if head.isW4A8 {
-                return "W4A8_G\(head.hqGroup)"
+                return head.isRotatedHQ ? "HQ4A8_G\(head.hqGroup)" : "W4A8_G\(head.hqGroup)"
             }
             if head.isW8A8 {
-                return "W8A8_G\(head.hqGroup)"
+                return head.isRotatedHQ ? "HQ8A8_G\(head.hqGroup)" : "W8A8_G\(head.hqGroup)"
             }
             if head.hq?.vq == "aq" {
                 return QWAQBlock.formatName(bits: head.hqBits, group: head.hqGroup)
@@ -320,7 +336,7 @@ enum QWBackendFacts {
     /// decided the container and the loader filled it, so the engine's own
     /// word is the only one that can be true.
     static func headStorageLabel(engine: any QWInferenceEngine, packPath: String) -> String {
-        guard let format = engine.report.weightFormat else {
+        guard let format = engine.report.headFormat ?? engine.report.weightFormat else {
             return headStorageLabel(packPath: packPath)
         }
         return format == "HQ4_G32" ? "HQ4_G32_M5 (online GPU)" : "\(format) (native, GPU)"
@@ -354,7 +370,9 @@ public struct QWUnifiedModelBackend: QWModelBackend {
     /// come from the module behind it, not from the family it serves.
     public var capabilities: Set<QWKnobCapability> { engine.capabilities }
     public var supportsTokenConstraints: Bool { engine.supportsTokenConstraints }
+    public var rank1AdapterProvenance: QWRank1AdapterProvenance? { engine.rank1AdapterProvenance }
     public var loadTiming: QWLoadTimingBreakdown? { engine.report.loadTiming }
+    public var resolvedMZFMode: QWMZFMode { engine.report.resolvedMZFMode }
     public func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool {
         engine.hasCachedPrefix(tokens: tokens, cacheSalt: cacheSalt)
     }
@@ -381,8 +399,31 @@ public struct QWUnifiedModelBackend: QWModelBackend {
         descriptor: QWModelDescriptor,
         logger: QWServerLogger
     ) throws -> QWUnifiedModelBackend {
+        let specPinned = ["mtpDrafts", "mtpBackend", "dflashDraftPackPath"].contains { key in
+            guard let src = config.sourceSummary[key] else { return false }
+            return src.hasPrefix("cli") || src.hasPrefix("env")
+        }
+        var effectiveSpecParams = config.speculativeParameters
+        if !specPinned {
+            let stepDown = QWServerSettings.stepDownAutoDrafterIfUMAConstrained(
+                speculation: effectiveSpecParams,
+                dflashPackPath: effectiveSpecParams.dflashDraftPackPath,
+                descriptor: descriptor,
+                packPath: config.packPath,
+                contextTokens: config.maxContext,
+                kvMode: config.kvMode,
+                prefillChunkSize: config.prefillChunkSize,
+                osReserveGiB: config.engineTuning.osReserveGiB,
+                baseTuning: config.engineTuning,
+                lsaConfig: config.lsaConfig,
+                mzfMode: config.lsaConfig.mzfMode,
+                preferExactBackend: config.samplingParameters.isGreedy,
+                log: { logger.log(.info, $0) }
+            )
+            effectiveSpecParams = stepDown.speculation
+        }
         let speculation = try moduleType.resolveSpeculation(
-            config.speculativeParameters, descriptor: descriptor,
+            effectiveSpecParams, descriptor: descriptor,
             environment: ProcessInfo.processInfo.environment, modelSwitch: false)
 
         // The unified engine builds and configures the model for its descriptor.
@@ -392,16 +433,24 @@ public struct QWUnifiedModelBackend: QWModelBackend {
             moduleType: moduleType
         )
 
-        let visionBackend = (engine.capabilities.contains(.vision) && descriptor.visDepth > 0)
-            ? try Self.loadVisionIfPresent(packPath: config.packPath, loadVision: config.loadVision, logger: logger)
+        let hasVisionTower = engine.capabilities.contains(.vision)
+            && (descriptor.visDepth > 0 || descriptor.visionTowerConfig != nil)
+        let visionBackend = hasVisionTower
+            ? try Self.loadVisionIfPresent(
+                packPath: config.packPath,
+                loadVision: config.loadVision,
+                allowOnDemand: !config.visionDisabledExplicitly,
+                logger: logger
+            )
             : nil
         if visionBackend?.isLoaded == true, config.cacheConfig.warmByteLimit > 0 {
             try? engine.configurePrefixCache(config.cacheConfig)
         }
         QWCacheReporting.reportCacheConfiguration(engine: engine, config: config, logger: logger)
         let halCaps = QWDeviceCaps.current
-        let reportedDrafts = engine.capabilities.contains(.speculative) ? speculation.reportedDrafts : 0
-        let backendName = speculation.reportedBackend
+        let reportedDrafts = engine.report.activeSpeculativeDrafts
+            ?? (engine.capabilities.contains(.speculative) ? speculation.reportedDrafts : 0)
+        let backendName = engine.report.activeSpeculativeBackend ?? speculation.reportedBackend
         let headLabel = QWBackendFacts.headStorageLabel(engine: engine, packPath: config.packPath)
 
         let params = QWEngineParametersInfo(
@@ -411,9 +460,11 @@ public struct QWUnifiedModelBackend: QWModelBackend {
             headStorage: headLabel,
             visionStatus: (visionBackend?.isLoaded == true)
                 ? "Active (vision tower loaded)"
-                : ((engine.capabilities.contains(.vision) && descriptor.visDepth > 0)
-                    ? QWBackendFacts.visionStatus(packPath: config.packPath)
-                    : "not present in this pack"),
+                : ((visionBackend?.allowOnDemand == true)
+                    ? "On-demand (0 B idle; loads per image turn)"
+                    : (hasVisionTower
+                        ? QWBackendFacts.visionStatus(packPath: config.packPath)
+                        : "not present in this pack")),
             contextBudget: engine.report.contextCapacity ?? config.maxContext,
             kvMode: config.kvMode,
             mtpDrafts: reportedDrafts,
@@ -438,6 +489,7 @@ public struct QWUnifiedModelBackend: QWModelBackend {
     private static func loadVisionIfPresent(
         packPath: String,
         loadVision: Bool,
+        allowOnDemand: Bool,
         logger: QWServerLogger
     ) throws -> (any QWVisionBackend)? {
         guard QWVisionOnDemandBackend.hasVisionWeights(modelPath: packPath) else {
@@ -450,11 +502,15 @@ public struct QWUnifiedModelBackend: QWModelBackend {
             let vb = try QWVisionOnDemandBackend(
                 modelPath: packPath,
                 keepResident: eager,
-                allowOnDemand: false
+                allowOnDemand: allowOnDemand
             )
             let d = vt0.duration(to: clock.now)
             let ms = Double(d.components.attoseconds) / 1e15 + Double(d.components.seconds) * 1e3
-            let modeNote = eager ? "resident fp32 planes" : "not loaded (0 B RAM; enable Load Vision Tower in Model settings)"
+            let modeNote = eager
+                ? "resident fp32 planes"
+                : (allowOnDemand
+                    ? "on-demand (0 B idle; loads per image turn)"
+                    : "disabled (--no-load-vision; 0 B RAM)")
             logger.log(.info, String(format: "vision_backend_make_ms=%.1f (%@, mode=ref)", ms, modeNote))
             return vb
         } catch {
@@ -475,7 +531,10 @@ public struct QWUnifiedModelBackend: QWModelBackend {
         var speculation = resolvedSpeculation ?? config.speculativeParameters
         if request.exactSpeculation {
             speculation.mtpRelaxedMargin = 0
-            speculation.mtpBackend = "standard"
+            let curBackend = speculation.mtpBackend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if curBackend == nil || curBackend == "variational" || curBackend == "relaxed" || curBackend == "plm" {
+                speculation.mtpBackend = "standard"
+            }
         }
         let engineRequest = QWGenerationRequest(
             prompt: request.promptTokens,
@@ -492,6 +551,7 @@ public struct QWUnifiedModelBackend: QWModelBackend {
             constraint: request.constraint,
             visualSpans: request.visualSpans,
             cacheSalt: request.cacheSalt,
+            rank1AdapterScale: request.rank1AdapterScale,
             onPrefillProgress: request.onPrefillProgress
         )
         let result = try engine.generate(request: engineRequest, onToken: onToken)
@@ -536,6 +596,11 @@ public struct QWUnifiedModelBackend: QWModelBackend {
 
     public func unmountSharedBasePrefixes() {
         engine.unmountSharedBasePrefixes()
+    }
+
+    @discardableResult
+    public func evictIdleWarmPrefixes(olderThan cutoff: Date) -> Int {
+        engine.evictIdleWarmPrefixes(olderThan: cutoff)
     }
 
     public func computePromptLogprobs(

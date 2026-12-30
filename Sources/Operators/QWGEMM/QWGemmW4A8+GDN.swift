@@ -57,7 +57,8 @@ extension QWGemmW4A8 {
         let wBaseOff = weight.blocks.region.base + weight.blocks.offset
         let wAbOff = wBaseOff + aRow0 * rowBytes
         let ctrlFlags: UInt32 = (y32 != nil ? 1 : 0) | (packedControls ? 2 : 0)
-        let useDirectA16 = rows <= directA16MaxRows
+        let useDirectA16 = rows <= directA16MaxRows(useNAX: useNAX)
+        let directBias: Bool? = (weight.isRotated != hal.weightBasis.rotatesActivations) ? weight.isRotated : nil
 
         var r0 = 0
         while r0 < rows {
@@ -72,7 +73,7 @@ extension QWGemmW4A8 {
                     xBuffer: x.region.buffer, xByteOffset: xOff,
                     yBuffer: y16.region.buffer, yByteOffset: y16Off,
                     rows: r, n: aRow0, k: k, group: grp, bits: weight.bits,
-                    xStride: k, yStride: totalN, flags: inFlag
+                    xStride: k, yStride: totalN, flags: inFlag, tile16DirectBias: directBias
                 )
                 try dispatchDirectA16Projection(
                     enc, hal: hal,
@@ -80,7 +81,7 @@ extension QWGemmW4A8 {
                     xBuffer: x.region.buffer, xByteOffset: xOff,
                     yBuffer: scratch.buffer, yByteOffset: scratch.ab32Offset,
                     rows: r, n: abCols, k: k, group: grp, bits: weight.bits,
-                    xStride: k, yStride: abCols, flags: 0x100 | inFlag
+                    xStride: k, yStride: abCols, flags: 0x100 | inFlag, tile16DirectBias: directBias
                 )
             } else {
                 try encodeQuantA8(
@@ -93,7 +94,7 @@ extension QWGemmW4A8 {
                     scratch: scratch,
                     yBuffer: y16.region.buffer, yByteOffset: y16Off,
                     rows: r, n: aRow0, k: k, group: grp, bits: weight.bits, yStride: totalN,
-                    outF32: false, baseFlags: 0
+                    outF32: false, baseFlags: 0, tile16DirectBias: directBias
                 )
                 try dispatchQuantizedProjectionChunk(
                     enc, hal: hal, useNAX: useNAX,
@@ -101,7 +102,7 @@ extension QWGemmW4A8 {
                     scratch: scratch,
                     yBuffer: scratch.buffer, yByteOffset: scratch.ab32Offset,
                     rows: r, n: abCols, k: k, group: grp, bits: weight.bits, yStride: abCols,
-                    outF32: true, baseFlags: 0x100
+                    outF32: true, baseFlags: 0x100, tile16DirectBias: directBias
                 )
             }
             if enc.dispatchType == .concurrent {
@@ -175,6 +176,7 @@ extension QWGemmW4A8 {
         let wBaseOff = weight.blocks.region.base + weight.blocks.offset
         let wZOff = wBaseOff + qkvChannels * rowBytes
         let wAbOff = wZOff + zChannels * rowBytes
+        let directBias: Bool? = (weight.isRotated != hal.weightBasis.rotatesActivations) ? weight.isRotated : nil
 
         var r0 = 0
         while r0 < rows {
@@ -189,7 +191,7 @@ extension QWGemmW4A8 {
                 scratch: scratch,
                 yBuffer: qkv16.region.buffer, yByteOffset: qkv16.region.base + qkv16.offset + r0 * qkvChannels * 2,
                 rows: r, n: qkvChannels, k: k, group: grp, bits: weight.bits, yStride: qkvChannels,
-                outF32: false, baseFlags: 0
+                outF32: false, baseFlags: 0, tile16DirectBias: directBias
             )
             try dispatchQuantizedProjectionChunk(
                 enc, hal: hal, useNAX: useNAX,
@@ -197,7 +199,7 @@ extension QWGemmW4A8 {
                 scratch: scratch,
                 yBuffer: z16.region.buffer, yByteOffset: z16.region.base + z16.offset + r0 * zChannels * 2,
                 rows: r, n: zChannels, k: k, group: grp, bits: weight.bits, yStride: zChannels,
-                outF32: false, baseFlags: 0
+                outF32: false, baseFlags: 0, tile16DirectBias: directBias
             )
             if abCols > 0 {
                 try dispatchQuantizedProjectionChunk(
@@ -206,7 +208,7 @@ extension QWGemmW4A8 {
                     scratch: scratch,
                     yBuffer: y32.region.buffer, yByteOffset: y32.region.base + y32.offset + r0 * abCols * 4,
                     rows: r, n: abCols, k: k, group: grp, bits: weight.bits, yStride: abCols,
-                    outF32: true, baseFlags: 0x100
+                    outF32: true, baseFlags: 0x100, tile16DirectBias: directBias
                 )
             }
             r0 += r

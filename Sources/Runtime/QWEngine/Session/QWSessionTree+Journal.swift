@@ -25,19 +25,31 @@ extension QWSessionTree {
         let encoder = JSONEncoder()
         var data = try encoder.encode(entry)
         data.append(0x0A)
-        do {
-            if fm.fileExists(atPath: url.path) {
-                let handle = try FileHandle(forWritingTo: url)
-                defer { try? handle.close() }
-                try handle.seekToEnd()
-                try handle.write(contentsOf: data)
-            } else {
-                try data.write(to: url, options: .atomic)
-            }
-            chmod(url.path, mode_t(0o600))
-        } catch {
-            throw QWSessionTreeError.journalFailed(error.localizedDescription)
+        let fd = url.path.withCString { cPath in
+            Darwin.open(cPath, O_WRONLY | O_CREAT | O_APPEND, mode_t(0o600))
         }
+        guard fd >= 0 else {
+            let code = errno
+            throw QWSessionTreeError.journalFailed("open failed (errno=\(code))")
+        }
+        defer { _ = Darwin.close(fd) }
+        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    let code = errno
+                    throw QWSessionTreeError.journalFailed("write failed (errno=\(code))")
+                }
+                if n == 0 {
+                    throw QWSessionTreeError.journalFailed("zero-byte write")
+                }
+                written += n
+            }
+        }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
     }
 
     func replayJournalLocked(from url: URL) {

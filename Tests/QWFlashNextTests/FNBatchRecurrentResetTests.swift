@@ -114,5 +114,97 @@ final class FNBatchRecurrentResetTests: XCTestCase {
 
         let driveSrc = try Self.readSource("Sources/Runtime/QWEngine/Driver/HyperStream/FNGPUBatchScheduler+Drive.swift")
         XCTAssertTrue(driveSrc.contains("slotStates[syncSlot].highWaterPos = engine.highWaterPos"))
+
+        // Prevent cross-stream KV bleed during lone-slot recovery: extra-slot cleanup must precede
+        // `migratePartitionToFullSlot0` and must not repoint main attention partitions onto slots 1..<4.
+        let recoverRange = try XCTUnwrap(schedSrc.range(of: "func recoverSingleJobToSlot0("))
+        let recoverTail = schedSrc[recoverRange.lowerBound...]
+        let cleanupCall = try XCTUnwrap(recoverTail.range(of: "cleanupExtraSlotsBeforeSingleMode(zeroAttentionPartitions: false)"))
+        let migrateCall = try XCTUnwrap(recoverTail.range(of: "a.migratePartitionToFullSlot0("))
+        let mtpSelectCall = try XCTUnwrap(recoverTail.range(of: "mtp.attnState1.selectPartition(slot: 0, totalSlots: 1"))
+        XCTAssertLessThan(cleanupCall.lowerBound, migrateCall.lowerBound)
+        XCTAssertLessThan(cleanupCall.lowerBound, mtpSelectCall.lowerBound)
+    }
+
+    func testContiguous8RingGuardRejectsExtraSlotNonContiguousGDNRings() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true"
+                && QWDeviceCaps.current?.supportsSimdgroupMMA == true,
+            "Metal ring allocation check requires bare-metal Apple Silicon GPU"
+        )
+        let hal = try QWHal(geometry: .qwen38_27b)
+        let arena = try QWArena(hal: hal, weights: 8 << 10, activations: 64 << 10, kv: 0, gdnStates: 0)
+        let act = arena.activationsRegion()
+
+        // Slot-0 contiguous 8-slot ring passes.
+        let slot0Ring = try act.allocate(QWTensorShape([8 * 16], .f32))
+        let contiguous = (0..<8).map { slot0Ring.slice(byteOffset: $0 * 16 * 4, count: 16, dtype: .f32) }
+        XCTAssertTrue(FNGPULayerPasses.isContiguous8Ring(contiguous))
+
+        // Extra-slot repeated single state buffer (`Array(repeating: sBuf, count: 8)`) must be rejected.
+        let sBuf = try act.allocate(QWTensorShape([16], .f32))
+        XCTAssertFalse(FNGPULayerPasses.isContiguous8Ring(Array(repeating: sBuf, count: 8)))
+
+        // Extra-slot 4-buffer repeated conv ring (`[c0, c1, c2, c3, c0, c1, c2, c3]`) must be rejected.
+        let c0 = try act.allocate(QWTensorShape([16], .f32))
+        let c1 = try act.allocate(QWTensorShape([16], .f32))
+        let c2 = try act.allocate(QWTensorShape([16], .f32))
+        let c3 = try act.allocate(QWTensorShape([16], .f32))
+        XCTAssertFalse(FNGPULayerPasses.isContiguous8Ring([c0, c1, c2, c3, c0, c1, c2, c3]))
+    }
+
+    func testMultiSlotSpeculativeSizingAndWiring() throws {
+        let d = QWModelDescriptor.qwen38_27b
+        let baseArena = FNGPUScratch.MemoryBudget.batchArenaBytes(
+            descriptor: d, maxSlots: 4, capacity: 4096, speculativeRings: false
+        )
+        let specArena = FNGPUScratch.MemoryBudget.batchArenaBytes(
+            descriptor: d, maxSlots: 4, capacity: 4096, speculativeRings: true
+        )
+        XCTAssertGreaterThan(specArena, baseArena)
+
+        XCTAssertEqual(
+            QWHyperStreamRuntime.hyperStreamDFlashSlotCount(
+                maxConcurrentSessions: 4, isColdStreaming: false, physicalMemoryBytes: 16 << 30
+            ), 1
+        )
+        XCTAssertEqual(
+            QWHyperStreamRuntime.hyperStreamDFlashSlotCount(
+                maxConcurrentSessions: 4, isColdStreaming: false, physicalMemoryBytes: 32 << 30
+            ), 4
+        )
+        XCTAssertEqual(
+            QWHyperStreamRuntime.hyperStreamDFlashSlotCount(
+                maxConcurrentSessions: 4, isColdStreaming: true, physicalMemoryBytes: 128 << 30
+            ), 1
+        )
+        XCTAssertEqual(
+            QWHyperStreamRuntime.hyperStreamDFlashSlotCount(
+                maxConcurrentSessions: 2, isColdStreaming: false, physicalMemoryBytes: 128 << 30
+            ), 2
+        )
+        XCTAssertFalse(
+            QWHyperStreamRuntime.hyperStreamSupportsMultiSlotSpecRings(
+                isColdStreaming: false, physicalMemoryBytes: 32 << 30
+            )
+        )
+        XCTAssertTrue(
+            QWHyperStreamRuntime.hyperStreamSupportsMultiSlotSpecRings(
+                isColdStreaming: false, physicalMemoryBytes: 64 << 30
+            )
+        )
+        XCTAssertFalse(
+            QWHyperStreamRuntime.hyperStreamSupportsMultiSlotSpecRings(
+                isColdStreaming: true, physicalMemoryBytes: 128 << 30
+            )
+        )
+
+        let schedSrc = try Self.readSource("Sources/Runtime/QWEngine/Driver/HyperStream/FNGPUBatchScheduler.swift")
+        let driveSrc = try Self.readSource("Sources/Runtime/QWEngine/Driver/HyperStream/FNGPUBatchScheduler+Drive.swift")
+        let specSrc = try Self.readSource("Sources/Runtime/QWEngine/Driver/HyperStream/FNGPUBatchScheduler+Speculative.swift")
+        XCTAssertTrue(schedSrc.contains("mtp.attnState2.syncPartitionViews(from: mtp.attnState1)"))
+        XCTAssertTrue(driveSrc.contains("stepMultiSlotSpeculativeRound("))
+        XCTAssertTrue(driveSrc.contains("flushPendingDFlashContextSync("))
+        XCTAssertTrue(specSrc.contains("flushPendingDFlashContextSync("))
     }
 }

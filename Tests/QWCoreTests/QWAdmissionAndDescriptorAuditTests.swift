@@ -262,4 +262,51 @@ final class QWAdmissionAndDescriptorAuditTests: XCTestCase {
         XCTAssertLessThanOrEqual(store.chargedBytes, store.byteLimit)
         XCTAssertFalse(evictLock.withLock { evictedKeys.isEmpty })
     }
+
+    func testHCACompressedKVRespectsMinRatioF16Fallback() {
+        func makeHCA(ratio: Int) -> QWModelDescriptor {
+            let hca = QWModelDescriptor.HCAConfig(
+                compressRatios: [ratio], defaultCompressRatio: ratio, qHeads: 16, kvHeads: 4, headDim: 128,
+                qLoraRank: 512, kvLoraRank: 512, qkNopeHeadDim: 64, qkRopeHeadDim: 64,
+                vHeadDim: 128, oGroups: 8, oLoraRank: 512, slidingWindow: 512, compressRopeTheta: 1e6,
+                kvSourceLayerIds: [0], indexSourceLayerIds: [0], indexHeads: 16, indexHeadDim: 128, indexTopK: 512
+            )
+            return QWModelDescriptor(
+                family: .ernie55MoE, modelType: "ernie5_5_moe", capabilities: [],
+                hidden: 2048, vocab: 4096, denseIntermediate: 2048, numLayers: 1,
+                layerTypes: ["compressed_attention"], fullAttentionInterval: 0,
+                rmsEps: 1e-6, maxPositionEmbeddings: 65536,
+                qHeads: 16, kvHeads: 4, headDim: 128, attnOutputGate: false,
+                partialRotaryFactor: 1.0, ropeTheta: 10000,
+                indexerHeads: nil, indexerKvHeads: nil, indexerHeadDim: nil,
+                indexerBudget: nil, indexerCompressRatio: nil,
+                numExperts: 0, expertsPerTok: 0, moeIntermediate: 0, sharedExpertIntermediate: 0,
+                expertGateType: nil, hcCount: nil, hcLowrank: nil,
+                gdnQKHeads: 0, gdnVHeads: 0, gdnHeadDim: 0, gdnQKVChannels: 0, gdnZChannels: 0, gdnConvKernel: 0,
+                pleLayerIds: nil, pleEmbedDim: nil, pleConvKernel: nil,
+                ngramSize: nil, headsPerNgram: nil, ngramVocabSizeBase: nil, makeNgramVocabDivisibleBy: nil,
+                splitNgramParts: nil, mtpLayers: 0, mtpUseDedicatedEmbeddings: false, eosTokenId: 2,
+                hcaConfig: hca
+            )
+        }
+        let highRatio = makeHCA(ratio: 128)
+        let f16High = QWAdmissionPlan.perSequenceStateBytes(
+            descriptor: highRatio, kvDtype: .f16, contextTokens: 32_768, scratchPerSeq: 0)
+        let q8High = QWAdmissionPlan.perSequenceStateBytes(
+            descriptor: highRatio, kvDtype: .q8, contextTokens: 32_768, scratchPerSeq: 0)
+        let q4High = QWAdmissionPlan.perSequenceStateBytes(
+            descriptor: highRatio, kvDtype: .q4, contextTokens: 32_768, scratchPerSeq: 0)
+        XCTAssertEqual(q8High.kv, f16High.kv, "HCA minRatio > 2 forces f16 compressed KV so q8 must match f16")
+        XCTAssertEqual(q4High.kv, f16High.kv, "HCA minRatio > 2 forces f16 compressed KV so q4 must match f16")
+
+        let lowRatio = makeHCA(ratio: 2)
+        let f16Low = QWAdmissionPlan.perSequenceStateBytes(
+            descriptor: lowRatio, kvDtype: .f16, contextTokens: 32_768, scratchPerSeq: 0)
+        let q8Low = QWAdmissionPlan.perSequenceStateBytes(
+            descriptor: lowRatio, kvDtype: .q8, contextTokens: 32_768, scratchPerSeq: 0)
+        let q4Low = QWAdmissionPlan.perSequenceStateBytes(
+            descriptor: lowRatio, kvDtype: .q4, contextTokens: 32_768, scratchPerSeq: 0)
+        XCTAssertLessThan(q8Low.kv, f16Low.kv, "HCA minRatio <= 2 quantizes compressed KV at q8")
+        XCTAssertLessThan(q4Low.kv, q8Low.kv, "HCA minRatio <= 2 quantizes compressed KV at q4")
+    }
 }

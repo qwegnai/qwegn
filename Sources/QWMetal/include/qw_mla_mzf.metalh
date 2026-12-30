@@ -1,0 +1,66 @@
+// qw_mla_mzf.metalh — Multipole-Zonotope-Field (MZF-KV) constants, parameter blocks,
+// and 32-byte Spherical Gaussian Lloyd-Max Polar helpers (<= 32 KiB AGX LUT ceiling).
+
+#pragma once
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include "qw_mla_params.metalh"
+#include "qw_mla_indexer.metalh"
+#include "qw_mzf_polar.metalh"
+using namespace metal;
+
+#define QW_MZF_PAGE_TOKENS     256u
+#define QW_MZF_MULTIPOLE_BYTES 1168ul
+#define QW_MZF_ZONO_VECS       8u
+
+struct MLAMZFPackParams {
+    uint T;
+    uint pos0;
+    uint hasIdx;
+    uint hasKPe;
+    uint idxRmsByteOff;
+    uint kPeScaleByteOff;
+    uint kPeRingMask;
+    uint reserved;
+};
+
+struct MLAMZFZonoPrepParams {
+    uint T;
+    uint idxHeads;
+    uint idxDim;
+    uint qChannels;
+    uint qFullStride;
+    uint reserved;
+};
+
+struct MLAMZFMultipoleBuildParams {
+    uint startPage;
+    uint numPages;
+    uint kvMode;
+    uint ropeDim;
+    uint kPePolarScaleOff;
+    uint kPeRingMask;
+};
+
+struct MLAMZFFMSABlendParams {
+    uint  T;
+    uint  pos0;
+    uint  qHeads;
+    uint  headDim;
+    uint  topK;
+    uint  windowTokens;
+    uint  listStride;
+    uint  ropeDim;
+    uint  qRopeOffset;
+    uint  qFullStride;
+    float softmaxScale;
+    uint  nearMLStride;
+};
+
+METAL_FUNC uint qw_mla_mzf_quant_lm4(float x) {
+    return qw_mzf_quant_lm4(x);
+}
+
+METAL_FUNC void qw_mla_mzf_unpack_lm4_8(uint packed8, half rms, threadgroup half* dst) {
+    qw_mzf_unpack_lm4_8(packed8, rms, dst);
+}

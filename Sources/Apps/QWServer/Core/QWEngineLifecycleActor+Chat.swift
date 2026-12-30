@@ -222,8 +222,24 @@ extension QWEngineLifecycleActor {
             totalPromptTokens: genPromptTokens.count,
             firstVisualTokenOffset: firstVisualOffset,
             isConstrainedJson: prepared.isConstrainedJson,
-            hasExplicitSeed: samplingResolution.parameters.hasExplicitSeed
+            hasExplicitSeed: samplingResolution.parameters.hasExplicitSeed,
+            isGreedy: samplingResolution.parameters.isGreedy
         )
+        let resolvedAdapterScale: Float? = {
+            if let explicit = request.adapterScale { return explicit }
+            if let envStr = ProcessInfo.processInfo.environment["QW_ADAPTER_SCALE"],
+               let envVal = Float(envStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return envVal
+            }
+            if let prov = loaded.modelBackend.rank1AdapterProvenance {
+                let effortForGate = prepared.shouldThink ? prepared.effectiveReasoningEffort : "off"
+                return prov.defaultScale(
+                    forReasoningEffort: effortForGate,
+                    systemPrompt: prepared.openingSystemPrompt
+                )
+            }
+            return nil
+        }()
         let genRequest = QWModelGenerationRequest(
             promptTokens: genPromptTokens,
             maxNewTokens: genMaxNew,
@@ -238,6 +254,7 @@ extension QWEngineLifecycleActor {
             exactSpeculation: cachePolicy.exactSpeculation,
             usePrefixCache: cachePolicy.usePrefixCache,
             cacheSalt: cachePolicy.cacheSalt,
+            rank1AdapterScale: resolvedAdapterScale,
             visualSpans: visualSpans,
             onPrefillProgress: { completed, total in
                 telemetry.updatePrefillProgress(completedTokens: completed, totalTokens: total)
@@ -298,6 +315,9 @@ extension QWEngineLifecycleActor {
 
         let finalState = capture.emitRemainderAndSnapshot()
         if let tailChunk = finalState.finalChunk { capture.onToken?(tailChunk) }
+        if let loopReason = (activeGenConstraint as? QWThinkingBudgetConstraint)?.triggeredLoopBreakReason {
+            logger.log(.info, "Thinking loop-breaker forced </think> (\(loopReason.rawValue)) | \(trace?.logTag ?? resolvedRoute)")
+        }
 
         var fullText = finalState.fullText
         if let fmtType = request.responseFormatType,
@@ -395,14 +415,15 @@ extension QWEngineLifecycleActor {
         )
     }
 
-    nonisolated private func prepareMultimodalInput(
+    nonisolated func prepareMultimodalInput(
         promptTokens: [Int],
         imageUrls: [String],
         videoInputs: [QWVideoInputSpec] = [],
         loaded: LoadedState,
         config: Config
     ) async throws -> (tokens: [Int], visualSpans: [QWVisualSpan], loadedOnDemand: Bool, unloadedOnText: Bool) {
-        if imageUrls.isEmpty && videoInputs.isEmpty && (loaded.visionBackend?.isLoaded != true || config.loadVision) {
+        let hasMedia = !imageUrls.isEmpty || !videoInputs.isEmpty
+        if !hasMedia && (loaded.visionBackend?.isLoaded != true || config.loadVision) {
             return (promptTokens, [], false, false)
         }
         let imagePolicy = QWImageDecodePolicy(
@@ -410,7 +431,7 @@ extension QWEngineLifecycleActor {
             allowLocalImagePaths: config.allowLocalImagePaths,
             allowRemoteImageURLs: config.allowRemoteImageURLs
         )
-        let mmTurn = try await visionCoordinator.withLock {
+        let runTurn: @Sendable () async throws -> (tokens: [Int], visualSpans: [QWVisualSpan], loadedOnDemand: Bool, unloadedOnText: Bool) = { [logger] in
             try await QWImageDecoder.prepareMultimodalTurn(
                 promptTokens: promptTokens,
                 imageUrls: imageUrls,
@@ -418,11 +439,32 @@ extension QWEngineLifecycleActor {
                 hiddenDim: loaded.descriptor.hidden,
                 visionBackend: loaded.visionBackend,
                 policy: imagePolicy,
-                onImageEncoded: { [logger] idx, total, h, w, ms in
+                onImageEncoded: { idx, total, h, w, ms in
                     logger.log(.info, String(format: "vision_encode_ms=%.1f media=%d/%d patches=%dx%d",
                                              ms, idx, total, h, w))
                 }
             )
+        }
+        let mmTurn = try await visionCoordinator.withLock {
+            if hasMedia && !config.loadVision {
+                if let onDemand = loaded.visionBackend as? QWVisionOnDemandBackend,
+                   onDemand.estimatedOnDemandBytes > 0,
+                   let rawAvail = onDemand.currentAvailableMemoryBytes() {
+                    let avail = UInt64(max(0, rawAvail))
+                    let needed = onDemand.estimatedOnDemandBytes &+ onDemand.osReserveBytes
+                    if avail < needed {
+                        let evicted = loaded.modelBackend.evictIdleWarmPrefixes(olderThan: .distantFuture)
+                        if evicted > 0 {
+                            logger.log(.info, "vision_on_demand_evicted_warm_prefixes=\(evicted)")
+                        }
+                    }
+                }
+                return try await gpuTurnArbitrator.runHighPrioritySidecar {
+                    defer { loaded.visionBackend?.unloadTransient() }
+                    return try await runTurn()
+                }
+            }
+            return try await runTurn()
         }
         if mmTurn.loadedOnDemand {
             logger.log(.info, "vision_tower_loaded_on_demand=true")

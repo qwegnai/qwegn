@@ -160,12 +160,19 @@ extension QWEngineDriver {
             session.dsparkRoundStartNs = nil
             return .pld(cand)
         }
+        let cold = activeColdResidencyStats()
+        dsparkDrafter.confidenceScheduler.configureColdResidency(
+            residentExpertsPerLayer: cold.residentExperts,
+            coldStagingSlots: cold.stagingSlots
+        )
+        dsparkDrafter.confidenceScheduler.observeColdMissRate(cold.missRate)
         let activeCount = min(count, dsparkDrafter.config.maxDrafts)
         let ids = table.tokens.contents().assumingMemoryBound(to: Int32.self)
         ids[0] = Int32(pending)
         let proposed: (cb: any MTLCommandBuffer, maxDrafts: Int)
         do {
-            session.dsparkRoundStartNs = DispatchTime.now().uptimeNanoseconds
+            // Async count <= 3 path never reads confOut or records draftSecondsEMA; keep verify EMA unpolluted.
+            session.dsparkRoundStartNs = nil
             proposed = try dsparkDrafter.enqueueGreedyPropose(
                 driver: self,
                 slot: dsSlot,
@@ -209,9 +216,15 @@ extension QWEngineDriver {
             session.dsparkRoundStartNs = nil
             return MTPRoundProposal(drafts: cand, proposals: [], draftedPairs: cand.count)
         }
+        let cold = activeColdResidencyStats()
+        dsparkDrafter.confidenceScheduler.configureColdResidency(
+            residentExpertsPerLayer: cold.residentExperts,
+            coldStagingSlots: cold.stagingSlots
+        )
+        dsparkDrafter.confidenceScheduler.observeColdMissRate(cold.missRate)
         let activeCount = min(count, dsparkDrafter.config.maxDrafts)
         let startNs = DispatchTime.now().uptimeNanoseconds
-        session.dsparkRoundStartNs = startNs
+        session.dsparkRoundStartNs = nil
 
         if let owner {
             let isUnconstrained = activeConstraint?.constraint.isUnconstrainedNow ?? true
@@ -233,6 +246,7 @@ extension QWEngineDriver {
                 if gpuRes.usedGPU {
                     let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1e9
                     dsparkDrafter.confidenceScheduler.recordDraft(seconds: elapsed)
+                    session.dsparkRoundStartNs = DispatchTime.now().uptimeNanoseconds
                     mtpDraftProposals += gpuRes.drafts.count
                     return MTPRoundProposal(
                         drafts: gpuRes.drafts, proposals: [], draftProposals: [],
@@ -260,6 +274,7 @@ extension QWEngineDriver {
             }
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1e9
             dsparkDrafter.confidenceScheduler.recordDraft(seconds: elapsed)
+            session.dsparkRoundStartNs = DispatchTime.now().uptimeNanoseconds
             mtpDraftProposals += res.drafts.count
             return MTPRoundProposal(drafts: res.drafts, proposals: res.proposals, draftedPairs: res.drafts.count)
         }
@@ -300,6 +315,7 @@ extension QWEngineDriver {
         }
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1e9
         dsparkDrafter.confidenceScheduler.recordDraft(seconds: elapsed)
+        session.dsparkRoundStartNs = DispatchTime.now().uptimeNanoseconds
         mtpDraftProposals += drafts.count
         return MTPRoundProposal(drafts: drafts, proposals: [], draftedPairs: drafts.count)
     }
@@ -310,6 +326,7 @@ extension QWEngineDriver {
         guard !lastRoundUsedPLD else { return }
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1e9
         ds.confidenceScheduler.recordVerify(verifyRows: verifyRows, seconds: elapsed)
+        ds.confidenceScheduler.observeColdMissRate(activeColdResidencyStats().missRate)
     }
 
     static func shouldDrainPendingCommitInSyncBranch(

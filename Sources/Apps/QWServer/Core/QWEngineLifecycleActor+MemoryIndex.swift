@@ -160,6 +160,16 @@ extension QWEngineLifecycleActor {
         guard let resolvedLSAMode = QWLSAMode.resolve(resolvedLSAStr) else {
             throw QWEngineError.badConfig("Invalid LSA mode '\(resolvedLSAStr)'")
         }
+        let reqMZF = request.mzfMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedMZFMode: QWMZFMode
+        if let reqMZF, !reqMZF.isEmpty {
+            guard let parsed = QWMZFMode.parse(reqMZF) else {
+                throw QWEngineError.badConfig("Invalid MZF mode '\(reqMZF)'")
+            }
+            resolvedMZFMode = parsed
+        } else {
+            resolvedMZFMode = config.lsaConfig.mzfMode
+        }
 
         let includeTests = request.includeTests ?? existingManifest?.includeTests ?? false
         let clusterBlock = max(64, existingManifest?.clusterBlockTokens ?? (config.lsaConfig.clusterBlock > 0 ? config.lsaConfig.clusterBlock : 512))
@@ -241,14 +251,12 @@ extension QWEngineLifecycleActor {
             ? true
             : config.lsaConfig.hasExplicitClusterBlockOverride
         let updatedLSA = QWLSAConfig(
-            mode: resolvedLSAMode,
-            budget: config.lsaConfig.budget,
-            clusterBlock: clusterBlock,
+            mode: resolvedLSAMode, budget: config.lsaConfig.budget, clusterBlock: clusterBlock,
             sidecarPath: sidecarURL?.path ?? config.lsaConfig.sidecarPath,
             crossLoopReuse: config.lsaConfig.hasExplicitLoopShareOverride ? config.lsaConfig.crossLoopReuse : nil,
             loopShareStride: config.lsaConfig.loopShareStride,
             explicitBudget: config.lsaConfig.hasExplicitBudgetOverride,
-            explicitClusterBlock: pinClusterBlock
+            explicitClusterBlock: pinClusterBlock, mzfMode: resolvedMZFMode
         )
 
         let reqBackendRaw = request.mtpBackend?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -440,14 +448,10 @@ extension QWEngineLifecycleActor {
 
         let geometryDigest = tokContext.geometryDigest ?? loaded.descriptor.geometryDigestV3Hex
         let artifact = QWMemoryManifest.CacheArtifact(
-            modelName: config.modelName,
-            geometryDigest: geometryDigest,
-            kvMode: kvModeName,
-            lsaMode: resolvedLSAMode.rawValue,
-            lsaSidecarDigest: sidecarURL?.lastPathComponent,
-            tokenCount: memoryTokens.count,
-            cacheFileName: cacheFileName,
-            cacheFileBytes: writtenBytes
+            modelName: config.modelName, geometryDigest: geometryDigest, kvMode: kvModeName,
+            lsaMode: resolvedLSAMode.rawValue, lsaSidecarDigest: sidecarURL?.lastPathComponent,
+            mzfPolar: loaded.modelBackend.resolvedMZFMode.usesPolarSidecars,
+            tokenCount: memoryTokens.count, cacheFileName: cacheFileName, cacheFileBytes: writtenBytes
         )
         manifest.caches.removeAll {
             ($0.geometryDigest == artifact.geometryDigest || $0.modelName.caseInsensitiveCompare(artifact.modelName) == .orderedSame)
@@ -749,44 +753,29 @@ extension QWEngineLifecycleActor {
     }
 
     private func prepareMemoryTokensOffActor(
-        packName: String,
-        rootPath: String,
-        files: [QWMemoryPack.DiscoveredFile],
-        clusterBlock: Int,
-        kvModeName: String,
-        maxTokens: Int,
+        packName: String, rootPath: String, files: [QWMemoryPack.DiscoveredFile],
+        clusterBlock: Int, kvModeName: String, maxTokens: Int,
         previousSymbolsByPath: [String: (sha256: String, symbols: [String])] = [:],
-        tokenizer: QWTokenizer,
-        chatTemplate: QWChatTemplate,
+        tokenizer: QWTokenizer, chatTemplate: QWChatTemplate,
         onFileProgress: @escaping @Sendable (QWMemoryPack.FileProgressUpdate) -> Void
     ) async throws -> (built: QWMemoryPack.BuiltEnvelope, tokens: [Int]) {
         try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     let built = try QWMemoryPack.buildEnvelope(
-                        packName: packName,
-                        rootPath: rootPath,
-                        files: files,
-                        clusterBlockTokens: clusterBlock,
-                        kvMode: kvModeName,
-                        maxTokens: maxTokens,
-                        previousSymbolsByPath: previousSymbolsByPath,
-                        onFileProgress: onFileProgress
-                    ) { chunk in
-                        try tokenizer.encode(chunk).count
-                    }
+                        packName: packName, rootPath: rootPath, files: files,
+                        clusterBlockTokens: clusterBlock, kvMode: kvModeName, maxTokens: maxTokens,
+                        previousSymbolsByPath: previousSymbolsByPath, onFileProgress: onFileProgress
+                    ) { chunk in try tokenizer.encode(chunk).count }
                     let wire = try Self.renderMemoryEnvelopeWire(
-                        systemContent: built.systemMessageContent,
-                        chatTemplate: chatTemplate
+                        systemContent: built.systemMessageContent, chatTemplate: chatTemplate
                     )
                     let encoded = try tokenizer.encode(wire)
                     let tokens = encoded.isEmpty
                         ? Array(repeating: 1, count: max(1, (built.totalBytes + 3) / 4))
                         : encoded
                     cont.resume(returning: (built, tokens))
-                } catch {
-                    cont.resume(throwing: error)
-                }
+                } catch { cont.resume(throwing: error) }
             }
         }
     }

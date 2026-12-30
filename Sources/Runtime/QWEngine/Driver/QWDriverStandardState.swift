@@ -85,12 +85,20 @@ final class QWDriverStandardState: @unchecked Sendable {
     let engramRuntime: QWEngramRuntime?
     var activeEngramPrefetch: QWEngramRuntime.PrefetchHandle?
     var activePrefillImageMask: QWTensorValue?
+    var pendingPrefillLn1Lease: QWA8QuantLease?
+    var pendingPrefillLn2Lease: QWA8QuantLease?
+    var pendingPrefillMHCPostFFNGamma: QWTensorValue?
     let hcaLsaBuffer: (any MTLBuffer)?
     let pscBuffer: any MTLBuffer
     let pscByteOffset: Int
     let pscByteLength: Int
     var loadTiming: QWLoadTimingBreakdown?
     var lastStepGPUStochastic: (sessionID: ObjectIdentifier, position: Int, drawIndex: UInt64, token: Int)?
+    var packedSpecScratch: QWPackedSpecBatchScratch?
+    var packedScratchGreedyRefusedUntil: ContinuousClock.Instant?
+    var packedScratchFullLogitsRefusedUntil: ContinuousClock.Instant?
+    var batchModeSelector: QWBatchExecutionModeSelector?
+    var sharedBatchAttnPartials: (any MTLBuffer)?
 
     init(
         pack: QWQuant.Pack?,
@@ -333,6 +341,18 @@ extension QWEngineDriver {
     var activePrefillImageMask: QWTensorValue? {
         get { standardState?.activePrefillImageMask }
         set { standardState?.activePrefillImageMask = newValue }
+    }
+    var pendingPrefillLn1Lease: QWA8QuantLease? {
+        get { standardState?.pendingPrefillLn1Lease }
+        set { standardState?.pendingPrefillLn1Lease = newValue }
+    }
+    var pendingPrefillLn2Lease: QWA8QuantLease? {
+        get { standardState?.pendingPrefillLn2Lease }
+        set { standardState?.pendingPrefillLn2Lease = newValue }
+    }
+    var pendingPrefillMHCPostFFNGamma: QWTensorValue? {
+        get { standardState?.pendingPrefillMHCPostFFNGamma }
+        set { standardState?.pendingPrefillMHCPostFFNGamma = newValue }
     }
     var hcaLsaBuffer: (any MTLBuffer)? { standardState?.hcaLsaBuffer }
     var pscBuffer: any MTLBuffer { requireStandard().pscBuffer }

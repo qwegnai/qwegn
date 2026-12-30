@@ -5,6 +5,7 @@ import Metal
 @testable import QWEngine
 import QWAlloc
 import QWGEMM
+import QWNorm
 import QWQuant
 
 /// Split mHC router (partial + finalize) and the multi-row prefill router must match the fused
@@ -85,6 +86,8 @@ final class QWMHCSplitRouterTests: XCTestCase {
             enc.setBuffer(partials, offset: 0, index: 4)
             enc.setBytes(&uHidden, length: 4, index: 5)
             enc.setBytes(&iters, length: 4, index: 6)
+            enc.setBuffer(gamma, offset: 0, index: 7)
+            enc.setBytes(&eps, length: 4, index: 8)
             enc.dispatchThreadgroups(MTLSize(width: parts, height: rows, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             enc.memoryBarrier(scope: .buffers)
@@ -114,6 +117,10 @@ final class QWMHCSplitRouterTests: XCTestCase {
             enc.setBuffer(merge ? branch : out, offset: 0, index: 10)
             var uRows = UInt32(rows)
             enc.setBytes(&uRows, length: 4, index: 11)
+            if kernel == .rows {
+                enc.setBuffer(gamma, offset: 0, index: 12)
+                enc.setBytes(&eps, length: 4, index: 13)
+            }
             let rpg = QWEngineDriver.mhcRouterRowsPerGroup(streams: activeC)
             let groups = kernel == .rows ? (rows + rpg - 1) / rpg : rows
             enc.dispatchThreadgroups(MTLSize(width: groups, height: 1, depth: 1),
@@ -279,6 +286,14 @@ final class QWMHCSplitRouterTests: XCTestCase {
         assertZeroULP(multiSmall.stream, fusedSmall.stream, "h128 rows stream")
         assertClose(multiSmall.ctrl, fusedSmall.ctrl, tol: 1e-5, "h128 rows ctrl")
         assertClose(multiSmall.norm, fusedSmall.norm, tol: 1e-3, "h128 rows norm")
+
+        for merge in [false, true] {
+            let fusedWide = try run(.fused, merge: merge, rows: 19, hiddenOverride: 7168, geometry: geoErnie)
+            let multiWide = try run(.rows, merge: merge, rows: 19, hiddenOverride: 7168, geometry: geoErnie)
+            assertZeroULP(multiWide.stream, fusedWide.stream, "h7168 wide rows stream merge=\(merge)")
+            assertClose(multiWide.ctrl, fusedWide.ctrl, tol: 1e-5, "h7168 wide rows ctrl merge=\(merge)")
+            assertClose(multiWide.norm, fusedWide.norm, tol: 1e-3, "h7168 wide rows norm merge=\(merge)")
+        }
     }
 
     func testRowsKernelInformationalLatencyVsFusedAt4087() throws {
@@ -375,6 +390,8 @@ final class QWMHCSplitRouterTests: XCTestCase {
             let groups: Int
             if isRows {
                 enc.setBytes(&uRows, length: 4, index: 11)
+                enc.setBuffer(gamma, offset: 0, index: 12)
+                enc.setBytes(&eps, length: 4, index: 13)
                 let rpg = QWEngineDriver.mhcRouterRowsPerGroup(streams: activeC)
                 groups = (rows + rpg - 1) / rpg
             } else {
@@ -398,18 +415,20 @@ final class QWMHCSplitRouterTests: XCTestCase {
         assertClose(halves(outRows, rows * activeHidden), halves(outFused, rows * activeHidden),
                     tol: 1e-3, "T=4087 norm fused vs rows")
 
-        var fusedBest = Double.greatestFiniteMagnitude
-        var rowsBest = Double.greatestFiniteMagnitude
-        for iter in 0..<7 {
-            let fMs = try runOnce(isRows: false, outBuf: outFused)
-            let rMs = try runOnce(isRows: true, outBuf: outRows)
-            if iter >= 2 {
-                fusedBest = min(fusedBest, fMs)
-                rowsBest = min(rowsBest, rMs)
+        if ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1" {
+            var fusedBest = Double.greatestFiniteMagnitude
+            var rowsBest = Double.greatestFiniteMagnitude
+            for iter in 0..<7 {
+                let fMs = try runOnce(isRows: false, outBuf: outFused)
+                let rMs = try runOnce(isRows: true, outBuf: outRows)
+                if iter >= 2 {
+                    fusedBest = min(fusedBest, fMs)
+                    rowsBest = min(rowsBest, rMs)
+                }
             }
+            print(String(format: "[QWMHCSplitRouterTests] T=%d H=%d C=%d merge=true minGPU: fused=%.3f ms vs rows=%.3f ms (%.2fx)",
+                         rows, activeHidden, activeC, fusedBest, rowsBest, fusedBest / max(rowsBest, 1e-6)))
         }
-        print(String(format: "[QWMHCSplitRouterTests] T=%d H=%d C=%d merge=true minGPU: fused=%.3f ms vs rows=%.3f ms (%.2fx)",
-                     rows, activeHidden, activeC, fusedBest, rowsBest, fusedBest / max(rowsBest, 1e-6)))
     }
 
     private func runRouterKernel(hal: QWHal, pso: any MTLComputePipelineState, isNax: Bool,
@@ -478,20 +497,22 @@ final class QWMHCSplitRouterTests: XCTestCase {
         assertClose(floats(outNax, rows * n), floats(outGemm, rows * n),
                     tol: 2e-3, "T=4087 N=1024 K=4096 router_nax_f32 vs gemm")
 
-        var gemmBest = Double.greatestFiniteMagnitude
-        var naxBest = Double.greatestFiniteMagnitude
-        for iter in 0..<7 {
-            let gMs = try runRouterKernel(hal: hal, pso: psoGemm, isNax: false,
-                                          wBuf: wBuf, xBuf: xBuf, outBuf: outGemm, rows: rows, n: n, k: k)
-            let nMs = try runRouterKernel(hal: hal, pso: psoNax, isNax: true,
-                                          wBuf: wBuf, xBuf: xBuf, outBuf: outNax, rows: rows, n: n, k: k)
-            if iter >= 2 {
-                gemmBest = min(gemmBest, gMs)
-                naxBest = min(naxBest, nMs)
+        if ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1" {
+            var gemmBest = Double.greatestFiniteMagnitude
+            var naxBest = Double.greatestFiniteMagnitude
+            for iter in 0..<7 {
+                let gMs = try runRouterKernel(hal: hal, pso: psoGemm, isNax: false,
+                                              wBuf: wBuf, xBuf: xBuf, outBuf: outGemm, rows: rows, n: n, k: k)
+                let nMs = try runRouterKernel(hal: hal, pso: psoNax, isNax: true,
+                                              wBuf: wBuf, xBuf: xBuf, outBuf: outNax, rows: rows, n: n, k: k)
+                if iter >= 2 {
+                    gemmBest = min(gemmBest, gMs)
+                    naxBest = min(naxBest, nMs)
+                }
             }
+            print(String(format: "[QWMHCSplitRouterTests] T=%d N=%d K=%d minGPU: router_gemm=%.3f ms vs router_nax_f32=%.3f ms (%.2fx)",
+                         rows, n, k, gemmBest, naxBest, gemmBest / max(naxBest, 1e-6)))
         }
-        print(String(format: "[QWMHCSplitRouterTests] T=%d N=%d K=%d minGPU: router_gemm=%.3f ms vs router_nax_f32=%.3f ms (%.2fx)",
-                     rows, n, k, gemmBest, naxBest, gemmBest / max(naxBest, 1e-6)))
     }
 
     func testRouterNaxF16InputParityAndLatencyAt4087() throws {
@@ -560,20 +581,22 @@ final class QWMHCSplitRouterTests: XCTestCase {
         assertClose(floats(outNaxBF16, rows * n), floats(outRefBF16, rows * n),
                     tol: 2e-3, "T=4087 N=1024 K=4096 router_nax(bf16 W, f16 X) vs gemm")
 
-        var f32Best = Double.greatestFiniteMagnitude
-        var bf16Best = Double.greatestFiniteMagnitude
-        for iter in 0..<7 {
-            let fMs = try runRouterKernel(hal: hal, pso: psoNaxF32, isNax: true,
-                                          wBuf: wF32Buf, xBuf: xF16Buf, outBuf: outNaxF32, rows: rows, n: n, k: k, flags: 2)
-            let bMs = try runRouterKernel(hal: hal, pso: psoNaxBF16, isNax: true,
-                                          wBuf: wBF16Buf, xBuf: xF16Buf, outBuf: outNaxBF16, rows: rows, n: n, k: k, flags: 2)
-            if iter >= 2 {
-                f32Best = min(f32Best, fMs)
-                bf16Best = min(bf16Best, bMs)
+        if ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1" {
+            var f32Best = Double.greatestFiniteMagnitude
+            var bf16Best = Double.greatestFiniteMagnitude
+            for iter in 0..<7 {
+                let fMs = try runRouterKernel(hal: hal, pso: psoNaxF32, isNax: true,
+                                              wBuf: wF32Buf, xBuf: xF16Buf, outBuf: outNaxF32, rows: rows, n: n, k: k, flags: 2)
+                let bMs = try runRouterKernel(hal: hal, pso: psoNaxBF16, isNax: true,
+                                              wBuf: wBF16Buf, xBuf: xF16Buf, outBuf: outNaxBF16, rows: rows, n: n, k: k, flags: 2)
+                if iter >= 2 {
+                    f32Best = min(f32Best, fMs)
+                    bf16Best = min(bf16Best, bMs)
+                }
             }
+            print(String(format: "[QWMHCSplitRouterTests] T=%d N=%d K=%d F16-X minGPU: router_nax_f32=%.3f ms vs router_nax_bf16=%.3f ms",
+                         rows, n, k, f32Best, bf16Best))
         }
-        print(String(format: "[QWMHCSplitRouterTests] T=%d N=%d K=%d F16-X minGPU: router_nax_f32=%.3f ms vs router_nax_bf16=%.3f ms",
-                     rows, n, k, f32Best, bf16Best))
     }
 
     func testMoEBridgePlainF16MatchesF32AndFeedsRouterNAX() throws {
@@ -636,5 +659,88 @@ final class QWMHCSplitRouterTests: XCTestCase {
                 assertClose(floats(y16BF16, rows * n), floats(yRefBF16, rows * n), tol: 2e-3, "plain16 BF16 router basis=\(basis)")
             }
         }
+    }
+
+    func testSplitFusedPostBranchNormMatchesSeparateRMSNorm() throws {
+        let activeC = 4, activeHidden = 3072, rows = 3
+        let geo = try ernieAdditiveEpsGeometry()
+        let hal = try QWHal(geometry: geo)
+        let numRows = 2 * activeC + activeC * activeC
+        let numCtrl = activeC + activeC * activeC
+        let width = activeC * activeHidden
+        let streamData = (0..<(rows * width)).map { Float(($0 % 997) - 498) * 0.0019 }
+        let wData = (0..<(numRows * width)).map { cos(Float($0 % 2048) * 0.013) * 0.05 }
+        let bData = (0..<numRows).map { sin(Float($0) * 0.3) * 0.2 }
+        let gammaData = (0..<activeHidden).map { sin(Float($0) * 0.01) * 0.1 }
+        let pbGammaData = (0..<activeHidden).map { cos(Float($0) * 0.017) * 0.15 }
+        let branchData = (0..<(rows * activeHidden)).map { Float((($0 * 7) % 503) - 251) * 0.004 }
+        var ctrlInit = [Float](repeating: 0, count: rows * numCtrl)
+        for t in 0..<rows {
+            for i in 0..<activeC { ctrlInit[t * numCtrl + i] = 0.5 + 0.1 * Float(i) }
+            for m in 0..<(activeC * activeC) { ctrlInit[t * numCtrl + activeC + m] = (m % (activeC + 1) == 0 ? 0.7 : 0.1) }
+        }
+
+        func runSplit(fusePB: Bool) throws -> Outputs {
+            let stream = try buffer(hal, streamData)
+            let w = try buffer(hal, wData)
+            let b = try buffer(hal, bData)
+            let gamma = try buffer(hal, f16: gammaData)
+            let pbGamma = try buffer(hal, f16: pbGammaData)
+            let branch = try buffer(hal, f16: branchData)
+            let ctrl = try buffer(hal, ctrlInit)
+            let out = try buffer(hal, f16: [Float](repeating: 0, count: rows * activeHidden))
+            let parts = (activeHidden + 63) / 64
+            let partials = try XCTUnwrap(hal.device.makeBuffer(length: rows * parts * (numRows + 1 + activeC * (activeC + 1) / 2) * 4))
+            var uHidden = UInt32(activeHidden)
+            var eps: Float = 1e-6
+            var preScale: Float = 1.0
+            var iters: UInt32 = 20 | 0x8000_0000 | (fusePB ? 0x1000_0000 : 0)
+            let cb = try XCTUnwrap(hal.queue.makeCommandBuffer())
+            let enc = try XCTUnwrap(cb.makeComputeCommandEncoder(dispatchType: .serial))
+            if !fusePB {
+                let brTV = QWTensorValue(region: QWMRegion(buffer: branch, base: 0, length: rows * activeHidden * 2),
+                                         offset: 0, shape: QWTensorShape([rows * activeHidden], .f16))
+                let pgTV = QWTensorValue(region: QWMRegion(buffer: pbGamma, base: 0, length: activeHidden * 2),
+                                         offset: 0, shape: QWTensorShape([activeHidden], .f16))
+                try QWNorm.encodeArbitraryRMSNorm(enc, hal: hal, x: brTV, gamma: pgTV, out: brTV,
+                                                  rows: rows, hidden: activeHidden, eps: eps, hasUnitOffset: true)
+                enc.memoryBarrier(scope: .buffers)
+            }
+            enc.setComputePipelineState(try hal.pipeline("qwg_mhc_router_partial_f32"))
+            enc.setBuffer(stream, offset: 0, index: 0)
+            enc.setBuffer(w, offset: 0, index: 1)
+            enc.setBuffer(ctrl, offset: 0, index: 2)
+            enc.setBuffer(branch, offset: 0, index: 3)
+            enc.setBuffer(partials, offset: 0, index: 4)
+            enc.setBytes(&uHidden, length: 4, index: 5)
+            enc.setBytes(&iters, length: 4, index: 6)
+            enc.setBuffer(pbGamma, offset: 0, index: 7)
+            enc.setBytes(&eps, length: 4, index: 8)
+            enc.dispatchThreadgroups(MTLSize(width: parts, height: rows, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.memoryBarrier(scope: .buffers)
+            enc.setComputePipelineState(try hal.pipeline("qwg_mhc_router_finalize_f16"))
+            enc.setBuffer(stream, offset: 0, index: 0)
+            enc.setBuffer(partials, offset: 0, index: 1)
+            enc.setBuffer(b, offset: 0, index: 2)
+            enc.setBuffer(gamma, offset: 0, index: 3)
+            enc.setBuffer(out, offset: 0, index: 4)
+            enc.setBuffer(ctrl, offset: 0, index: 5)
+            enc.setBytes(&uHidden, length: 4, index: 6)
+            enc.setBytes(&eps, length: 4, index: 7)
+            enc.setBytes(&preScale, length: 4, index: 8)
+            enc.setBytes(&iters, length: 4, index: 9)
+            enc.dispatchThreadgroups(MTLSize(width: (activeHidden + 255) / 256, height: rows, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted(); XCTAssertNil(cb.error)
+            return Outputs(stream: floats(stream, rows * width), norm: halves(out, rows * activeHidden),
+                           ctrl: floats(ctrl, rows * numCtrl))
+        }
+
+        let ref = try runSplit(fusePB: false)
+        let fused = try runSplit(fusePB: true)
+        assertZeroULP(fused.stream, ref.stream, "fused postBranchNorm stream")
+        assertZeroULP(fused.ctrl, ref.ctrl, "fused postBranchNorm ctrl")
+        assertZeroULP(fused.norm, ref.norm, "fused postBranchNorm norm")
     }
 }

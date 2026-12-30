@@ -66,14 +66,27 @@ static inline float qw_head_apply_softcap(float v, float cap, float logitScale =
     return !(cap > 0.0f) ? scaled : (precise::tanh(clamp(scaled / cap, -15.0f, 15.0f)) * cap);
 }
 
+static inline float qw_apply_multimax_inline(float x, constant float* params) {
+    const float r0 = max(params[0] - x, 0.0f);
+    const float r1 = max(x - params[1], 0.0f);
+    const float r2 = max(params[2] - x, 0.0f);
+    const float r3 = max(x - params[3], 0.0f);
+    return x
+        + params[4] * r0
+        + params[5] * r1
+        + params[6] * (r2 * r2)
+        + params[7] * (r3 * r3);
+}
+
 kernel void qwg_head_gemv_q4g_argmax(
-        device const Block_HQ4_G32* blocks [[buffer(0)]],
-        device const half*          x      [[buffer(1)]],
-        device float*               y      [[buffer(3)]],
-        constant uint&              N      [[buffer(4)]],
-        constant uint&              K      [[buffer(5)]],
-        device uint*                keysHi [[buffer(6)]],
-        device uint*                keysLo [[buffer(7)]],
+        device const Block_HQ4_G32* blocks   [[buffer(0)]],
+        device const half*          x        [[buffer(1)]],
+        device float*               y        [[buffer(3)]],
+        constant uint&              N        [[buffer(4)]],
+        constant uint&              K        [[buffer(5)]],
+        device uint*                keysHi   [[buffer(6)]],
+        device uint*                keysLo   [[buffer(7)]],
+        constant float*             mmParams [[buffer(8), function_constant(QW_FC_HAS_SOFTCAP)]],
         uint tg [[threadgroup_position_in_grid]],
         uint ti [[thread_index_in_threadgroup]]) {
     const uint sg = ti >> 5u;
@@ -93,7 +106,7 @@ kernel void qwg_head_gemv_q4g_argmax(
             for (uint r = 0u; r < 4u; r++) {
                 const uint row = row0 + r;
                 if (row < realN) {
-                    const float v = vals[r];
+                    const float v = QW_HAS_SOFTCAP ? qw_apply_multimax_inline(vals[r], mmParams) : vals[r];
                     if (!skipY) y[row] = v;
                     qw_head_argmax_step(v, row, bh, bl);
                 }
@@ -107,6 +120,7 @@ kernel void qwg_head_gemv_q4g_argmax(
         float vx = -INFINITY;
         if (row < realN) {
             vx = qwg_gemv_hq4_row(blocks, x, row, K, lane);
+            if (QW_HAS_SOFTCAP) vx = qw_apply_multimax_inline(vx, mmParams);
         }
         if (lane == 0u) {
             if (row < realN && !skipY) {
@@ -356,126 +370,185 @@ kernel void qwg_head_argmax_fin_variational(
 // and the layers it follows read a bank in ONE law.
 //
 // buffers: 0 blocks | 1 x f16 | 3 y f32 | 4 N | 5 K | 6 keysHi | 7 keysLo
-#define QW_HEAD_AQ_ARGMAX(BITS, GROUP, NAME)                              \
-    kernel void NAME(device const char* blocks [[buffer(0)]],               \
-                      device const half*   x      [[buffer(1)]],            \
-                      device float*        y      [[buffer(3)]],            \
-                      constant uint&       N      [[buffer(4)]],            \
-                      constant uint&       K      [[buffer(5)]],            \
-                      device uint*         keysHi [[buffer(6)]],            \
-                      device uint*         keysLo [[buffer(7)]],            \
-                      uint tg [[threadgroup_position_in_grid]],              \
-                      uint ti [[thread_index_in_threadgroup]]) {             \
-        const uint sg = ti >> 5u;                                           \
-        const uint lane = ti & 31u;                                         \
-        threadgroup uint sh[8u * QW_HEAD_C], sl[8u * QW_HEAD_C];            \
-        const bool skipY = (N & 0x40000000u) != 0u;                         \
-        if ((N & 0x80000000u) != 0u) {                                      \
-            const uint mRows = (N >> 24u) & 0x1Fu;                          \
-            if (!QW_AQ_SINGLE_ROW && mRows >= 2u && mRows <= 8u) {          \
-                const uint realN = N & 0x00FFFFFFu;                         \
-                const uint row0 = (tg * QW_HEAD_C + sg) * 4u;               \
-                for (uint mBase = 0u; mBase < mRows; mBase += 2u) {         \
-                    const bool hasSecond = (mBase + 1u) < mRows;            \
-                    float4 acc0 = float4(-INFINITY), acc1 = float4(-INFINITY); \
-                    if (row0 < realN) {                                     \
-                        if (hasSecond) {                                    \
-                            qwg_gemv_aq_rows4_m2_acc<BITS, GROUP>(          \
-                                blocks, x + size_t(mBase) * K, row0, realN, K, \
-                                lane, acc0, acc1);                          \
-                        } else {                                            \
-                            acc0 = qwg_gemv_aq_rowsN<BITS, GROUP, 4u>(      \
-                                blocks, x + size_t(mBase) * K, row0, realN, K, lane); \
-                        }                                                   \
-                    }                                                       \
-                    if (lane == 0u) {                                       \
-                        const uint cnt = hasSecond ? 2u : 1u;               \
-                        for (uint m = 0u; m < cnt; ++m) {                   \
-                            const uint gm = mBase + m;                      \
-                            uint bh = qw_sortable(-INFINITY), bl = 0u;      \
-                            const float4 am = (m == 0u) ? acc0 : acc1;      \
-                            const float vals[4] = { am.x, am.y, am.z, am.w }; \
-                            _Pragma("unroll")                               \
-                            for (uint r = 0u; r < 4u; ++r) {                \
-                                const uint row = row0 + r;                  \
-                                if (row < realN) {                          \
-                                    const float v = vals[r];                \
-                                    if (!skipY) y[size_t(gm) * realN + row] = v; \
-                                    qw_head_argmax_step(v, row, bh, bl);    \
-                                }                                           \
-                            }                                               \
-                            sh[gm * QW_HEAD_C + sg] = bh;                   \
-                            sl[gm * QW_HEAD_C + sg] = bl;                   \
-                        }                                                   \
-                    }                                                       \
-                }                                                           \
-                threadgroup_barrier(mem_flags::mem_threadgroup);            \
-                if (ti < mRows) {                                           \
-                    const uint base = ti * QW_HEAD_C;                       \
-                    uint bh = sh[base], bl = sl[base];                      \
-                    for (uint q = 1u; q < QW_HEAD_C; ++q) {                 \
-                        const uint kh = sh[base + q], kl = sl[base + q];    \
-                        if (kh > bh || (kh == bh && kl > bl)) {             \
-                            bh = kh;                                        \
-                            bl = kl;                                        \
-                        }                                                   \
-                    }                                                       \
-                    const uint slots = (realN + 31u) >> 5u;                 \
-                    keysHi[size_t(ti) * slots + tg] = bh;                   \
-                    keysLo[size_t(ti) * slots + tg] = bl;                   \
-                }                                                           \
-                return;                                                     \
-            }                                                               \
-            const uint realN = N & 0x3FFFFFFFu;                             \
-            const uint row0 = (tg * QW_HEAD_C + sg) * 4u;                   \
-            float4 vx = (row0 < realN)                                      \
-                ? qwg_gemv_aq_rowsN<BITS, GROUP, 4u>(blocks, x, row0, realN, \
-                                                      K, lane)               \
-                : float4(-INFINITY);                                        \
-            if (lane == 0u) {                                               \
-                float vals[4] = { vx.x, vx.y, vx.z, vx.w };                 \
-                uint bh = qw_sortable(-INFINITY), bl = 0u;                  \
-                _Pragma("unroll")                                          \
-                for (uint r = 0u; r < 4u; r++) {                            \
-                    const uint row = row0 + r;                              \
-                    if (row < realN) {                                      \
-                        const float v = vals[r];                            \
-                        if (!skipY) y[row] = v;                             \
-                        qw_head_argmax_step(v, row, bh, bl);                \
-                    }                                                       \
-                }                                                           \
-                sh[sg] = bh;                                                \
-                sl[sg] = bl;                                                \
-            }                                                               \
-        } else {                                                            \
-            const uint realN = N & 0x3FFFFFFFu;                             \
-            const uint row = tg * QW_HEAD_C + sg;                           \
-            float vx = -INFINITY;                                           \
-            if (row < realN) {                                              \
-                vx = qwg_gemv_aq_rowsN<BITS, GROUP, 1u>(blocks, x, row,     \
-                                                        realN, K, lane).x;   \
-            }                                                               \
-            if (lane == 0u) {                                               \
-                if (row < realN && !skipY) {                                \
-                    y[row] = vx;                                            \
-                }                                                           \
-                const bool nf = (row < realN) && !qw_is_finite_bits(vx);    \
-                sh[sg] = nf ? 0xFFFFFFFFu : qw_sortable(vx);                \
-                sl[sg] = (row < realN && !nf) ? ~row : 0u;                  \
-            }                                                               \
-        }                                                                   \
-        threadgroup_barrier(mem_flags::mem_threadgroup);                    \
-        if (ti == 0u) {                                                     \
-            uint bh = sh[0], bl = sl[0];                                    \
-            for (uint q = 1u; q < QW_HEAD_C; q++) {                         \
-                if (sh[q] > bh || (sh[q] == bh && sl[q] > bl)) {            \
-                    bh = sh[q];                                             \
-                    bl = sl[q];                                             \
-                }                                                           \
-            }                                                               \
-            keysHi[tg] = bh;                                                \
-            keysLo[tg] = bl;                                                \
-        }                                                                   \
+template <int BITS, int GROUP>
+static inline void qw_head_aq_argmax_body(
+        device const char* blocks,
+        device const half* x,
+        device float*      y,
+        uint               N,
+        uint               K,
+        device uint*       keysHi,
+        device uint*       keysLo,
+        constant float*    mmParams,
+        threadgroup uint*  sh,
+        threadgroup uint*  sl,
+        uint               tg,
+        uint               ti) {
+    const uint sg = ti >> 5u;
+    const uint lane = ti & 31u;
+    const bool skipY = (N & 0x40000000u) != 0u;
+    if ((N & 0x80000000u) != 0u) {
+        const uint mRows = (N >> 24u) & 0x1Fu;
+        if (!QW_AQ_SINGLE_ROW && mRows >= 2u && mRows <= 8u) {
+            const uint realN = N & 0x00FFFFFFu;
+            const uint row0 = (tg * QW_HEAD_C + sg) * 4u;
+            if (!QW_LOW_GPR && mRows >= 3u) {
+                for (uint mBase = 0u; mBase < mRows; mBase += 4u) {
+                    const uint subM = min(4u, mRows - mBase);
+                    uint bh0 = qw_sortable(-INFINITY), bl0 = 0u;
+                    uint bh1 = qw_sortable(-INFINITY), bl1 = 0u;
+                    uint bh2 = qw_sortable(-INFINITY), bl2 = 0u;
+                    uint bh3 = qw_sortable(-INFINITY), bl3 = 0u;
+                    for (uint rPair = 0u; rPair < 4u; rPair += 2u) {
+                        const uint rBase = row0 + rPair;
+                        if (rBase >= realN) break;
+                        float2 acc0, acc1, acc2, acc3;
+                        qwg_gemv_aq_rows2_m4_acc<BITS, GROUP>(
+                            blocks, x + size_t(mBase) * K, rBase, realN, K, subM, lane, acc0, acc1, acc2, acc3);
+                        if (lane == 0u) {
+                            #pragma unroll
+                            for (uint r = 0u; r < 2u; ++r) {
+                                const uint row = rBase + r;
+                                if (row < realN) {
+                                    const float v0 = QW_HAS_SOFTCAP ? qw_apply_multimax_inline(r == 0u ? acc0.x : acc0.y, mmParams) : (r == 0u ? acc0.x : acc0.y);
+                                    if (!skipY) y[size_t(mBase) * realN + row] = v0;
+                                    qw_head_argmax_step(v0, row, bh0, bl0);
+                                    if (subM > 1u) {
+                                        const float v1 = QW_HAS_SOFTCAP ? qw_apply_multimax_inline(r == 0u ? acc1.x : acc1.y, mmParams) : (r == 0u ? acc1.x : acc1.y);
+                                        if (!skipY) y[size_t(mBase + 1u) * realN + row] = v1;
+                                        qw_head_argmax_step(v1, row, bh1, bl1);
+                                    }
+                                    if (subM > 2u) {
+                                        const float v2 = QW_HAS_SOFTCAP ? qw_apply_multimax_inline(r == 0u ? acc2.x : acc2.y, mmParams) : (r == 0u ? acc2.x : acc2.y);
+                                        if (!skipY) y[size_t(mBase + 2u) * realN + row] = v2;
+                                        qw_head_argmax_step(v2, row, bh2, bl2);
+                                    }
+                                    if (subM > 3u) {
+                                        const float v3 = QW_HAS_SOFTCAP ? qw_apply_multimax_inline(r == 0u ? acc3.x : acc3.y, mmParams) : (r == 0u ? acc3.x : acc3.y);
+                                        if (!skipY) y[size_t(mBase + 3u) * realN + row] = v3;
+                                        qw_head_argmax_step(v3, row, bh3, bl3);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (lane == 0u) {
+                        sh[mBase * QW_HEAD_C + sg] = bh0; sl[mBase * QW_HEAD_C + sg] = bl0;
+                        if (subM > 1u) { sh[(mBase + 1u) * QW_HEAD_C + sg] = bh1; sl[(mBase + 1u) * QW_HEAD_C + sg] = bl1; }
+                        if (subM > 2u) { sh[(mBase + 2u) * QW_HEAD_C + sg] = bh2; sl[(mBase + 2u) * QW_HEAD_C + sg] = bl2; }
+                        if (subM > 3u) { sh[(mBase + 3u) * QW_HEAD_C + sg] = bh3; sl[(mBase + 3u) * QW_HEAD_C + sg] = bl3; }
+                    }
+                }
+            } else {
+                for (uint mBase = 0u; mBase < mRows; mBase += 2u) {
+                    const bool hasSecond = (mBase + 1u) < mRows;
+                    float4 acc0 = float4(-INFINITY), acc1 = float4(-INFINITY);
+                    if (row0 < realN) {
+                        if (hasSecond) {
+                            qwg_gemv_aq_rows4_m2_acc<BITS, GROUP>(
+                                blocks, x + size_t(mBase) * K, row0, realN, K, lane, acc0, acc1);
+                        } else {
+                            acc0 = qwg_gemv_aq_rowsN<BITS, GROUP, 4u>(
+                                blocks, x + size_t(mBase) * K, row0, realN, K, lane);
+                        }
+                    }
+                    if (lane == 0u) {
+                        const uint cnt = hasSecond ? 2u : 1u;
+                        for (uint m = 0u; m < cnt; ++m) {
+                            const uint gm = mBase + m;
+                            uint bh = qw_sortable(-INFINITY), bl = 0u;
+                            const float4 am = (m == 0u) ? acc0 : acc1;
+                            const float vals[4] = { am.x, am.y, am.z, am.w };
+                            #pragma unroll
+                            for (uint r = 0u; r < 4u; ++r) {
+                                const uint row = row0 + r;
+                                if (row < realN) {
+                                    const float v = QW_HAS_SOFTCAP ? qw_apply_multimax_inline(vals[r], mmParams) : vals[r];
+                                    if (!skipY) y[size_t(gm) * realN + row] = v;
+                                    qw_head_argmax_step(v, row, bh, bl);
+                                }
+                            }
+                            sh[gm * QW_HEAD_C + sg] = bh;
+                            sl[gm * QW_HEAD_C + sg] = bl;
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (ti < mRows) {
+                const uint base = ti * QW_HEAD_C;
+                uint bh = sh[base], bl = sl[base];
+                for (uint q = 1u; q < QW_HEAD_C; ++q) {
+                    const uint kh = sh[base + q], kl = sl[base + q];
+                    if (kh > bh || (kh == bh && kl > bl)) { bh = kh; bl = kl; }
+                }
+                const uint slots = (realN + 31u) >> 5u;
+                keysHi[size_t(ti) * slots + tg] = bh;
+                keysLo[size_t(ti) * slots + tg] = bl;
+            }
+            return;
+        }
+        const uint realN = N & 0x3FFFFFFFu;
+        const uint row0 = (tg * QW_HEAD_C + sg) * 4u;
+        float4 vx = (row0 < realN)
+            ? qwg_gemv_aq_rowsN<BITS, GROUP, 4u>(blocks, x, row0, realN, K, lane)
+            : float4(-INFINITY);
+        if (lane == 0u) {
+            float vals[4] = { vx.x, vx.y, vx.z, vx.w };
+            uint bh = qw_sortable(-INFINITY), bl = 0u;
+            #pragma unroll
+            for (uint r = 0u; r < 4u; r++) {
+                const uint row = row0 + r;
+                if (row < realN) {
+                    const float v = QW_HAS_SOFTCAP ? qw_apply_multimax_inline(vals[r], mmParams) : vals[r];
+                    if (!skipY) y[row] = v;
+                    qw_head_argmax_step(v, row, bh, bl);
+                }
+            }
+            sh[sg] = bh;
+            sl[sg] = bl;
+        }
+    } else {
+        const uint realN = N & 0x3FFFFFFFu;
+        const uint row = tg * QW_HEAD_C + sg;
+        float vx = -INFINITY;
+        if (row < realN) {
+            vx = qwg_gemv_aq_rowsN<BITS, GROUP, 1u>(blocks, x, row, realN, K, lane).x;
+            if (QW_HAS_SOFTCAP) vx = qw_apply_multimax_inline(vx, mmParams);
+        }
+        if (lane == 0u) {
+            if (row < realN && !skipY) y[row] = vx;
+            const bool nf = (row < realN) && !qw_is_finite_bits(vx);
+            sh[sg] = nf ? 0xFFFFFFFFu : qw_sortable(vx);
+            sl[sg] = (row < realN && !nf) ? ~row : 0u;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ti == 0u) {
+        uint bh = sh[0], bl = sl[0];
+        for (uint q = 1u; q < QW_HEAD_C; q++) {
+            if (sh[q] > bh || (sh[q] == bh && sl[q] > bl)) { bh = sh[q]; bl = sl[q]; }
+        }
+        keysHi[tg] = bh;
+        keysLo[tg] = bl;
+    }
+}
+
+#define QW_HEAD_AQ_ARGMAX(BITS, GROUP, NAME)                                          \
+    kernel void NAME(device const char* blocks   [[buffer(0)]],                       \
+                      device const half*   x      [[buffer(1)]],                      \
+                      device float*        y      [[buffer(3)]],                      \
+                      constant uint&       N      [[buffer(4)]],                      \
+                      constant uint&       K      [[buffer(5)]],                      \
+                      device uint*         keysHi [[buffer(6)]],                      \
+                      device uint*         keysLo [[buffer(7)]],                      \
+                      constant float*      mmParams [[buffer(8), function_constant(QW_FC_HAS_SOFTCAP)]], \
+                      uint tg [[threadgroup_position_in_grid]],                       \
+                      uint ti [[thread_index_in_threadgroup]]) {                      \
+        threadgroup uint sh[8u * QW_HEAD_C], sl[8u * QW_HEAD_C];                      \
+        qw_head_aq_argmax_body<BITS, GROUP>(blocks, x, y, N, K, keysHi, keysLo,       \
+                                            QW_HAS_SOFTCAP ? mmParams : nullptr,      \
+                                            sh, sl, tg, ti);                          \
     }
 
 QW_HEAD_AQ_ARGMAX(2, 32, qwg_head_gemv_aq2_g32_argmax)

@@ -41,34 +41,64 @@ extension QWMLAAttnOperator {
                 "qwg_mla_proj_uv_sub2", "qwg_mla_proj_uv_mma_sub2", "qwg_mla_proj_uv_nax_sub2",
             ])
         }
+        if isDSA || hasIndexer {
+            names.append(contentsOf: [
+                "qwg_mla_q_rope_idx_prep",
+                "qwg_mla_mzf_pack_sidecars",
+            ])
+        }
         if hasIndexer {
             names.append(contentsOf: [
                 "qwg_mla_pool_keys", "qwg_mla_gate_weights_proj",
                 "qwg_mla_indexer_score_select", "qwg_mla_flashindexer_select_heads",
                 "qwg_mla_indexer_score_mma", "qwg_mla_indexer_select",
+                "qwg_mla_indexer_topk_part", "qwg_mla_indexer_topk_merge",
                 "qwg_emeans_mla_flat_fallback", "qwg_emeans_mla_score_cands", "qwg_emeans_mla_score_coarse",
+                "qwg_emeans_mla_score_cands_nax", "qwg_emeans_mla_score_coarse_nax",
                 "qwg_emeans_cluster_1024", "qwg_emeans_cluster_1024_wide", "qwg_emeans_collect", "qwg_emeans_finalize",
+                "qwg_mla_mzf_score_exact_nax_f16", "qwg_mla_mzf_score_exact_nax_lm4",
+                "qwg_mla_mzf_score_zonocone8_nax_lm4",
             ])
+            if !halCaps.isMetal4TensorCapable && halCaps.supportsSimdgroupMMA {
+                names.append("qwg_mla_indexer_score_mma_lm4")
+            }
         }
         if isDSA {
             names.append(contentsOf: [
-                "qwg_mla_dsa_latent_prep", "qwg_mla_q_rope_idx_prep",
+                "qwg_mla_dsa_latent_prep",
                 "qwg_mla_compress_keys_gated_f32",
                 "qwg_mla_dsa_sparse_attn", "qwg_mla_dsa_sparse_attn_combine",
                 "qwg_mla_dsa_sparse_attn_mma", "qwg_mla_dsa_sparse_attn_mma_split",
-                "qwg_mla_dsa_sparse_attn_nax", "qwg_mla_dsa_sparse_attn_nax_h32",
-                "qwg_mla_dsa_sparse_attn_nax_h64", "qwg_mla_dsa_sparse_attn_nax_split",
+                "qwg_mla_dsa_sparse_attn_nax_h32", "qwg_mla_dsa_sparse_attn_nax_h64",
             ])
+            if hasIndexer {
+                names.append(contentsOf: [
+                    "qwg_mla_mzf_zonocone_prep",
+                    "qwg_mla_mzf_build_page_multipoles", "qwg_mla_mzf_fmsa2_blend",
+                ])
+            }
         } else {
             names.append(contentsOf: [
                 "qwg_mla_latent_prep",
                 "qwg_mla_sparse_attn", "qwg_mla_sparse_attn_combine",
                 "qwg_mla_sparse_attn_mma", "qwg_mla_sparse_attn_mma_split",
-                "qwg_mla_sparse_attn_nax", "qwg_mla_sparse_attn_nax_h32",
-                "qwg_mla_sparse_attn_nax_split",
             ])
         }
-        return filterNaxSpecs(names, halCaps: halCaps)
+        var specs = filterNaxSpecs(names, halCaps: halCaps)
+        if halCaps.isMetal4TensorCapable {
+            let naxKVNames = isDSA
+                ? ["qwg_mla_dsa_sparse_attn_nax", "qwg_mla_dsa_sparse_attn_nax_split"]
+                : ["qwg_mla_sparse_attn_nax", "qwg_mla_sparse_attn_nax_h32", "qwg_mla_sparse_attn_nax_split"]
+            for n in naxKVNames {
+                for kvCode: UInt8 in [0, 1, 2] {
+                    specs.append(QWHalPipelineSpec(name: n, kvModeCode: kvCode))
+                }
+            }
+        }
+        if isDSA && !halCaps.isMetal4TensorCapable && halCaps.supportsSimdgroupMMA {
+            specs.append(QWHalPipelineSpec(name: "qwg_mla_dsa_sparse_attn_mma_split", polarKPe: true))
+        }
+        return specs
     }
 }
 
@@ -76,10 +106,12 @@ extension QWHCAAttnOperator {
     public static func requiredPipelineSpecs(
         halCaps: QWDeviceCaps,
         hasSub2SHVQ: Bool,
-        hasLearnedIndexer: Bool = false
+        hasLearnedIndexer: Bool = false,
+        effKVMode: QWKVMode? = nil
     ) -> [QWHalPipelineSpec] {
         var names = [
-            "qwg_hca_attn_combine", "qwg_hca_attn_mma", "qwg_hca_attn_nax", "qwg_hca_attn_nax_prefill",
+            "qwg_emeans_cluster_1024", "qwg_emeans_cluster_1024_wide", "qwg_emeans_collect", "qwg_emeans_finalize",
+            "qwg_hca_attn_combine", "qwg_hca_attn_mma",
             "qwg_hca_compress_blocks", "qwg_hca_in_prep", "qwg_hca_lsa_q_prep",
             "qwg_hca_q_prep", "qwg_hca_vha_invrope", "qwg_hca_vha_invrope_nax",
             "qwg_hca_grouped_wo_a_gemv", "qwg_hca_grouped_wo_a_gemv_aq4", "qwg_hca_grouped_wo_a_gemv_aq8",
@@ -93,16 +125,48 @@ extension QWHCAAttnOperator {
         if hasLearnedIndexer {
             names.append(contentsOf: [
                 "qwg_hca_idx_prep", "qwg_hca_idx_score_l1", "qwg_hca_idx_score_l2", "qwg_hca_idx_topk",
+                "qwg_hca_idx_topk_part", "qwg_hca_idx_topk_merge",
+                "qwg_hca_emeans_clear_blk_scores", "qwg_hca_emeans_scatter_cand_blocks",
+                "qwg_hca_mzf_idx_score_l1_lm4", "qwg_hca_mzf_idx_score_l2_lm4",
+                "qwg_hca_mzf_idx_score_l1_nax_lm4", "qwg_hca_mzf_idx_score_l2_nax_lm4",
+                "qwg_mla_mzf_zonocone_prep", "qwg_mla_mzf_score_zonocone8_nax_lm4",
+                "qwg_emeans_mla_flat_fallback", "qwg_emeans_mla_score_cands", "qwg_emeans_mla_score_coarse",
+                "qwg_emeans_mla_score_cands_nax", "qwg_emeans_mla_score_coarse_nax",
             ])
-        }
-        if hasSub2SHVQ {
+        } else {
             names.append(contentsOf: [
-                "qwg_hca_grouped_wo_a_gemv_sub2", "qwg_hca_grouped_wo_a_gemv_mr_sub2",
-                "qwg_hca_grouped_wo_a_mma_sub2", "qwg_hca_grouped_wo_a_nax_sub2",
-                "qwg_hca_grouped_wo_a_nax_t16_sub2",
+                "qwg_emeans_lsa_flat_fallback", "qwg_emeans_lsa_score_cands", "qwg_emeans_lsa_score_coarse",
+                "qwg_emeans_lsa_score_cands_nax", "qwg_emeans_lsa_score_coarse_nax",
             ])
+            if !halCaps.isMetal4TensorCapable && halCaps.supportsSimdgroupMMA {
+                names.append(contentsOf: ["qwg_emeans_lsa_score_cands_mma", "qwg_emeans_lsa_score_coarse_mma"])
+            }
         }
-        return filterNaxSpecs(names, halCaps: halCaps)
+        _ = hasSub2SHVQ
+        names.append(contentsOf: [
+            "qwg_hca_grouped_wo_a_gemv_sub2", "qwg_hca_grouped_wo_a_gemv_mr_sub2",
+            "qwg_hca_grouped_wo_a_mma_sub2", "qwg_hca_grouped_wo_a_nax_sub2",
+            "qwg_hca_grouped_wo_a_nax_t16_sub2",
+        ])
+        var specs = filterNaxSpecs(names, halCaps: halCaps)
+        if halCaps.isMetal4TensorCapable {
+            let kvCodes: [UInt8]
+            if let effKVMode {
+                switch effKVMode {
+                case .f16: kvCodes = [0]
+                case .q8:  kvCodes = [1]
+                case .q4:  kvCodes = [2]
+                }
+            } else {
+                kvCodes = [0, 1, 2]
+            }
+            for n in ["qwg_hca_attn_nax", "qwg_hca_attn_nax_prefill"] {
+                for kvCode in kvCodes {
+                    specs.append(QWHalPipelineSpec(name: n, kvModeCode: kvCode))
+                }
+            }
+        }
+        return specs
     }
 }
 
@@ -112,12 +176,21 @@ extension QWMBSAAttnOperator {
         kvMode: QWKVMode
     ) -> [QWHalPipelineSpec] {
         let sfx = kvModeSuffixString(kvMode)
-        let names = [
-            "qwg_mbsa_index_prep_f16",
-            "qwg_mbsa_select_blocks", "qwg_mbsa_select_blocks_tiled32", "qwg_mbsa_select_blocks_tiled32_mma",
+        var names = [
+            "qwg_attn_decode_combine_batched",
+            "qwg_mbsa_index_prep_f16", "qwg_mbsa_index_prep_polar_lm4",
+            "qwg_mbsa_select_blocks", "qwg_mbsa_select_blocks_tiled32",
+            "qwg_mbsa_select_blocks_tiled32_mma", "qwg_mbsa_select_blocks_tiled32_mma_lm4",
+            "qwg_mbsa_select_part_nax",
             "qwg_mbsa_attn_\(sfx)", "qwg_mbsa_decode_sparse_\(sfx)",
             "qwg_mbsa_prefill_paged_mma_\(sfx)", "qwg_mbsa_prefill_paged_nax_\(sfx)",
         ]
+        if halCaps.isMetal4TensorCapable || halCaps.supportsSimdgroupMMA {
+            names.append("qwg_mbsa_select_merge")
+        }
+        if !halCaps.isMetal4TensorCapable && halCaps.supportsSimdgroupMMA {
+            names.append("qwg_mbsa_select_part_mma")
+        }
         return filterNaxSpecs(names, halCaps: halCaps)
     }
 }
@@ -145,8 +218,8 @@ extension QWAttnSinkRel {
 }
 
 extension QWLSAOperator {
-    public static func requiredPipelineSpecs() -> [QWHalPipelineSpec] {
-        [
+    public static func requiredPipelineSpecs(halCaps: QWDeviceCaps? = nil) -> [QWHalPipelineSpec] {
+        var names = [
             "qwg_emeans_cluster_1024", "qwg_emeans_cluster_1024_wide", "qwg_emeans_collect", "qwg_emeans_finalize",
             "qwg_emeans_lsa_flat_fallback", "qwg_emeans_lsa_score_cands", "qwg_emeans_lsa_score_coarse",
             "qwg_lsa_index_prep", "qwg_lsa_index_prep_bf16",
@@ -156,7 +229,21 @@ extension QWLSAOperator {
             "qwg_lsa_pool_coarse_mh", "qwg_lsa_pool_keys", "qwg_lsa_pool_keys_mh",
             "qwg_lsa_select_blocks", "qwg_lsa_select_expand", "qwg_lsa_select_finalize",
             "qwg_lsa_select_hist2", "qwg_lsa_select_score", "qwg_lsa_ward_cluster_512",
-        ].map { QWHalPipelineSpec(name: $0) }
+        ]
+        if let halCaps {
+            if halCaps.isMetal4TensorCapable {
+                names.append(contentsOf: [
+                    "qwg_emeans_lsa_score_cands_nax", "qwg_emeans_lsa_score_coarse_nax",
+                    "qwg_lsa_mh_mzf_score_heads_nax_lm4", "qwg_lsa_select_score_nax",
+                ])
+            } else if halCaps.supportsSimdgroupMMA {
+                names.append(contentsOf: [
+                    "qwg_emeans_lsa_score_cands_mma", "qwg_emeans_lsa_score_coarse_mma",
+                    "qwg_lsa_mh_mzf_score_heads_mma_lm4", "qwg_lsa_select_score_mma",
+                ])
+            }
+        }
+        return names.map { QWHalPipelineSpec(name: $0) }
     }
 }
 
@@ -186,8 +273,14 @@ extension QWAttnDecode {
         names.append("qwg_attn_prefill_paged_nax_pair\(hdTag)\(modeTail)")
         names.append("qwg_attn_prefill_paged_nax_sparse_pair\(modeTail)")
         names.append("qwg_attn_prefill_paged_nax_sparse_pair_hd128\(modeTail)")
-        if halCaps.isMetal4TensorCapable && geometry.headDim <= 128 {
-            names.append("qwg_attn_verify_nax_hd128\(modeTail)")
+        if halCaps.isMetal4TensorCapable {
+            if geometry.headDim <= 128 {
+                names.append("qwg_attn_verify_nax_hd128\(modeTail)")
+                names.append("qwg_attn_verify_nax_sparse_hd128\(modeTail)")
+            } else if geometry.headDim <= 256 {
+                names.append("qwg_attn_verify_nax_hd256\(modeTail)")
+                names.append("qwg_attn_verify_nax_sparse_hd256\(modeTail)")
+            }
         }
         return filterNaxSpecs(names, halCaps: halCaps)
     }

@@ -1,4 +1,5 @@
 // QWMLAAttnOperator+Types.swift — Weight and KV state descriptors for MLA sparse attention.
+import Metal
 import QWCore
 import QWHAL
 import QWAlloc
@@ -6,6 +7,30 @@ import QWGEMM
 import QWKV
 
 extension QWMLAAttnOperator {
+    internal struct KVModePipelineSet: @unchecked Sendable {
+        let byMode: [any MTLComputePipelineState]
+
+        init(byMode: [any MTLComputePipelineState]) {
+            self.byMode = byMode
+        }
+
+        static func loadNAX(hal: QWHal, name: String) throws -> KVModePipelineSet {
+            KVModePipelineSet(byMode: [
+                try hal.pipeline(name, kvModeCode: 0),
+                try hal.pipeline(name, kvModeCode: 1),
+                try hal.pipeline(name, kvModeCode: 2),
+            ])
+        }
+
+        static func single(_ pso: any MTLComputePipelineState) -> KVModePipelineSet {
+            KVModePipelineSet(byMode: [pso])
+        }
+
+        func forMode(_ kvCode: UInt32) -> any MTLComputePipelineState {
+            byMode[min(Int(kvCode), max(0, byMode.count - 1))]
+        }
+    }
+
     /// Optional low-rank bottleneck `GatedNorm` weights for `q_a_layernorm` (`1536`) or `kv_a_layernorm` (`512`).
     public struct GatedLatentNorm: Sendable {
         public let weight: QWTensorValue?
@@ -57,15 +82,18 @@ extension QWMLAAttnOperator {
         public let position: Int
         public let state: LayerState
         public let mropePositions: [Int32]?
+        public let sessionState: SessionState?
 
         public init(kv: (k: QWKVLayerView, v: QWKVLayerView),
                     position: Int,
                     state: LayerState,
-                    mropePositions: [Int32]? = nil) {
+                    mropePositions: [Int32]? = nil,
+                    sessionState: SessionState? = nil) {
             self.kv = kv
             self.position = position
             self.state = state
             self.mropePositions = mropePositions
+            self.sessionState = sessionState
         }
     }
 
@@ -164,6 +192,9 @@ extension QWMLAAttnOperator {
         public let kPeRingCap: Int
         public let mropePosPending: QWTensorValue?
         public let hasKeyCompressor: Bool
+        public let pooledPolarRmsByteOff: Int
+        public let kPePolarScaleByteOff: Int
+        public let multipoleState: MultipoleState?
 
         public init(fullAttentionIndex: Int,
                     kPending: QWTensorValue,
@@ -178,7 +209,10 @@ extension QWMLAAttnOperator {
                     invFreqIndex: Int = 0,
                     kPeRingCap: Int = 0,
                     mropePosPending: QWTensorValue? = nil,
-                    hasKeyCompressor: Bool = false) {
+                    hasKeyCompressor: Bool = false,
+                    pooledPolarRmsByteOff: Int = 0,
+                    kPePolarScaleByteOff: Int = 0,
+                    multipoleState: MultipoleState? = nil) {
             self.fullAttentionIndex = fullAttentionIndex
             self.kPending = kPending
             self.gatePending = gatePending
@@ -193,6 +227,9 @@ extension QWMLAAttnOperator {
             self.kPeRingCap = kPeRingCap
             self.mropePosPending = mropePosPending
             self.hasKeyCompressor = hasKeyCompressor
+            self.pooledPolarRmsByteOff = pooledPolarRmsByteOff
+            self.kPePolarScaleByteOff = kPePolarScaleByteOff
+            self.multipoleState = multipoleState
         }
     }
 
@@ -201,6 +238,7 @@ extension QWMLAAttnOperator {
     public static let emeansCandCap = 10240
     public static let dsaEmeansProbeClusters = 480
     public static let dsaEmeansCandCap = 16384
+    public static let mzfZonoPrefillMinMiddle = 12_288
     public static let selectScratchBudgetBytes = 16 << 20
     public static let flashIndexerSelHeads = 8
 

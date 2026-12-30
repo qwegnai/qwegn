@@ -54,17 +54,58 @@ public enum FNGPUDFlash {
         QWDFlashFootprint.drafterWeightBytes(packPath: packPath, isDSpine: isDSpine)
     }
 
+    static func loadedCostBPWs(for engine: QWHyperStreamRuntime) -> (dense: Double, expert: Double, head: Double) {
+        var denseBytes = 0.0, denseElems = 0.0, expertBytes = 0.0, expertElems = 0.0
+        @inline(__always) func acc(_ w: QWWeightView, bytes: inout Double, elems: inout Double) {
+            guard w.n > 0, w.k > 0 else { return }
+            bytes += Double(w.n) * Double(w.containerKind.rowBytes(k: w.k))
+            elems += Double(w.n) * Double(w.k)
+        }
+        for rec in engine.layerRecords {
+            let w = rec.weights
+            switch w.mixer {
+            case .gdn(let g):
+                acc(g.qkv, bytes: &denseBytes, elems: &denseElems)
+                acc(g.z, bytes: &denseBytes, elems: &denseElems)
+                acc(g.out, bytes: &denseBytes, elems: &denseElems)
+            case .attention(let a):
+                acc(a.bank, bytes: &denseBytes, elems: &denseElems)
+                acc(a.oProj, bytes: &denseBytes, elems: &denseElems)
+            }
+            acc(w.attnHC.down, bytes: &denseBytes, elems: &denseElems)
+            acc(w.attnHC.up, bytes: &denseBytes, elems: &denseElems)
+            acc(w.mlpHC.down, bytes: &denseBytes, elems: &denseElems)
+            acc(w.mlpHC.up, bytes: &denseBytes, elems: &denseElems)
+            switch w.ffn {
+            case .moe(let m):
+                acc(m.sharedGateUp, bytes: &denseBytes, elems: &denseElems)
+                acc(m.sharedDown, bytes: &denseBytes, elems: &denseElems)
+                acc(m.gateUp.n > 0 ? m.gateUp : (m.coldGateUp ?? m.gateUp), bytes: &expertBytes, elems: &expertElems)
+                acc(m.down.n > 0 ? m.down : (m.coldDown ?? m.down), bytes: &expertBytes, elems: &expertElems)
+            case .dense(let d):
+                acc(d.gateUp, bytes: &denseBytes, elems: &denseElems)
+                acc(d.down, bytes: &denseBytes, elems: &denseElems)
+            }
+        }
+        let dense = denseElems > 0 ? 8.0 * denseBytes / denseElems : 4.5
+        let expert = expertElems > 0 ? 8.0 * expertBytes / expertElems : 3.5
+        let hw = engine.head.weight
+        let head = 8.0 * Double(hw.containerKind.rowBytes(k: max(1, hw.k))) / Double(max(1, hw.k))
+        return (dense, expert, head)
+    }
+
     public static func estimateFootprint(
         targetDescriptor: QWModelDescriptor,
         targetPackPath: String?,
         dflashPackPath: String?,
         isDFlash: Bool,
-        preferDSpine: Bool = false
+        preferDSpine: Bool = false,
+        sessionSlotCount: Int = 1
     ) -> (nativeMTPWeightBytes: Int, dflashWeightBytes: Int, dflashScratchBytes: Int) {
         QWDFlashFootprint.estimateFootprint(
             targetDescriptor: targetDescriptor, targetPackPath: targetPackPath,
             dflashPackPath: dflashPackPath, isDFlash: isDFlash,
-            preferDSpine: preferDSpine, sessionSlotCount: 1)
+            preferDSpine: preferDSpine, sessionSlotCount: max(1, sessionSlotCount))
     }
 
     static func prefillWindowEnd(historyCount: Int, targetEnd: Int?) -> Int { min(historyCount, targetEnd ?? historyCount) }
@@ -231,10 +272,21 @@ public enum FNGPUDFlash {
         QWDFlashDrafter.validatePrefixBlob(data: data, expectedMarker: expectedMarker, expectedTokens: expectedTokens, config: config)
     }
 
+    static func denseMaxPairRows(for engine: QWHyperStreamRuntime) -> Int {
+        let trunkWeight: QWWeightView? = engine.layerRecords.first.map { rec in
+            switch rec.weights.mixer {
+            case .gdn(let g): return g.qkvZ ?? g.qkv
+            case .attention(let a): return a.bank
+            }
+        }
+        return QWGemm.denseVerifySinglePassRows(caps: engine.ctx.hal.caps, weight: trunkWeight)
+    }
+
     static func encodeHeadLogits(
         _ enc: any MTLComputeCommandEncoder, hal: QWHal, headWeight: QWWeightView,
         xRot16: QWTensorValue, xNorm16: QWTensorValue, xRot32: QWTensorValue?,
-        yLogits32: QWTensorValue, rows: Int, vocabRows: Int
+        yLogits32: QWTensorValue, rows: Int, vocabRows: Int,
+        logitScale: Float? = nil
     ) throws {
         guard let hw = QWHeadWeight(
             blocks: headWeight.blocks, n: headWeight.n, k: headWeight.k,
@@ -243,7 +295,7 @@ public enum FNGPUDFlash {
         try QWDFlashDrafter.encodeSlicedHeadLogits(
             enc, hal: hal, headStorage: .q4g(hw), geometry: hal.geometry,
             xRot16: xRot16, xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows,
-            softcap: 0.0, logitScale: hal.geometry.logitOutputMultiplier)
+            softcap: 0.0, logitScale: logitScale ?? hal.geometry.logitOutputMultiplier)
     }
 
     static func selectHybridBypassDrafts(
@@ -296,7 +348,7 @@ public enum FNGPUDFlash {
         vStack: FNGPUDecodeStack, dflash: QWDFlashDrafter,
         stopIDs: Set<Int> = [], remainingMaxNew: Int = .max
     ) throws -> Int {
-        guard let dSlot = dflash.sessionSlots.first else {
+        guard let dSlot = engine.activeDFlashSlot else {
             throw QWDFlashError.state("FNGPUDFlash: missing DFlash session slot")
         }
         let prevCount = session.history.count
@@ -333,14 +385,30 @@ public enum FNGPUDFlash {
             headWeight: engine.head.weight,
             draftVocab: resolvedDraftVocab
         )
-        session.ensureDFlashPolicyGeometry(geometry: engine.geometry, drafterWeightBytes: proposalBytes)
+        let caps = engine.ctx.hal.caps
+        let denseMaxPairRows = Self.denseMaxPairRows(for: engine)
+        let headMaxPairRows = engine.dflashHeadStorage?.singlePassMaxRows(vocab: engine.vocab)
+        let bpws = Self.loadedCostBPWs(for: engine)
+        session.ensureDFlashPolicyGeometry(
+            geometry: engine.geometry,
+            drafterWeightBytes: proposalBytes,
+            denseMaxPairRows: denseMaxPairRows,
+            headBits: bpws.head,
+            headMaxPairRows: headMaxPairRows
+        )
+        let coldStats = vStack.activeColdResidencyStats()
         let useMoECost = session.ensureMoECostPolicy(
             geometry: engine.geometry,
-            drafterWeightBytes: proposalBytes
+            denseBits: bpws.dense,
+            expertBits: bpws.expert,
+            headBits: bpws.head,
+            drafterWeightBytes: proposalBytes,
+            denseMaxPairRows: denseMaxPairRows,
+            headMaxPairRows: headMaxPairRows,
+            residentExpertsPerLayer: coldStats.residentExperts,
+            coldStagingSlots: coldStats.stagingSlots
         )
-        let caps = engine.ctx.hal.caps
-        let denseMaxPairRows = caps.isMetal4TensorCapable ? 16 : (caps.registerBudgetTier == .gpr96Pro ? 2 : 4)
-        let canFuseMoEWindow = !useMoECost || maxCap <= 1 || (session.moeCostPolicy?.shouldFuseFullWindow(
+        let canFuseMoEWindow = !useMoECost || maxCap <= 1 || (session.moeCostPolicy?.shouldFuseAdaptiveSingleCB(
             maxDrafts: maxCap,
             isStochastic: !isGreedy,
             contextPosition: prevCount,
@@ -400,7 +468,8 @@ public enum FNGPUDFlash {
                         headStorage: engine.dflashHeadStorage,
                         encodeHeadLogits: { enc, xRot16, xNorm16, xRot32, yLogits32, rows, vocabRows in
                             try encodeHeadLogits(enc, hal: engine.ctx.hal, headWeight: engine.head.weight, xRot16: xRot16,
-                                                 xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows)
+                                                 xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows,
+                                                 logitScale: dflash.config.logitOutputMultiplier)
                         },
                         encodeAnchorMaskEmbed: { enc, propX32, anchorToken, maskToken, rows in
                             try dflash.encodeStageProp(enc, embedTable: engine.embedTable, propX: propX32,
@@ -463,7 +532,13 @@ public enum FNGPUDFlash {
                 session.moeCostPolicy?.observe(
                     draftProbs: session.moeDraftProbs,
                     verifiedDrafts: dCount,
-                    accepted: retainedAccepted)
+                    accepted: retainedAccepted,
+                    contextPosition: prevCount,
+                    kvBytesPerElem: kvBytesPerElement(engine.kvMode),
+                    qsaPairwiseShared: caps.isMetal4TensorCapable,
+                    qsaClusterActive: engine.lsaClusterRegion != nil,
+                    denseMaxPairRows: denseMaxPairRows,
+                    observedColdMissRate: vStack.activeColdResidencyStats().missRate)
                 session.moeDraftProbs.removeAll(keepingCapacity: true)
             } else {
                 session.dflashPolicy.observeRound(

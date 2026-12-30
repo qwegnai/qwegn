@@ -289,7 +289,7 @@ final class QWMTPDraftEncoder {
         let draftViews: [QWWeightView] = [
             weights.fc, weights.qkvProj, weights.o, weights.gu.view, weights.down
         ] + (weights.mla.map { [$0.qBProj] } ?? [])
-        for v in draftViews where !v.isIncumbentContainer && !v.isInt8NAX {
+        for v in draftViews where !v.isIncumbentContainer && !v.isInt8NAX && !v.isSWAR {
             for optionalKernel in [
                 QWGemmAQ.decodeKernelName(bits: v.bits, group: v.groupSize, isSHVQ: v.isSHVQ),
                 QWGemmAQ.headArgmaxKernelName(bits: v.bits, group: v.groupSize, isSHVQ: v.isSHVQ),
@@ -301,6 +301,15 @@ final class QWMTPDraftEncoder {
         let mtpSwiGLUClamp = geometry.routedSwiGLUClamp(layer: geometry.numLayers)
         if let mtpSwiGLUClamp {
             _ = try hal.pipeline("qwg_gemv_q4g_silu_pair_h16", swigluClamp: mtpSwiGLUClamp)
+        }
+        if draftViews.contains(where: { $0.isSWAR }) {
+            let specs = QWGemmSWAR.requiredSpecs(
+                bits: 3, useNAX: hal.caps.isMetal4TensorCapable,
+                swigluClamps: mtpSwiGLUClamp.map { [$0] } ?? []
+            )
+            for spec in specs {
+                _ = try hal.pipeline(spec.name, swigluClamp: spec.swigluClamp, swigluRotated: spec.swigluRotated)
+            }
         }
         var warmedInt8NAX: Set<String> = []
         for v in draftViews where v.isInt8NAX {
@@ -314,7 +323,7 @@ final class QWMTPDraftEncoder {
                 _ = try hal.pipeline(spec.name, swigluClamp: spec.swigluClamp)
             }
         }
-        if !weights.gu.view.isIncumbentContainer && !weights.gu.view.isInt8NAX,
+        if !weights.gu.view.isIncumbentContainer && !weights.gu.view.isInt8NAX && !weights.gu.view.isSWAR,
            let siluName = QWGemmAQ.siluPairKernelName(bits: weights.gu.view.bits,
                                                       group: weights.gu.view.groupSize,
                                                       isSHVQ: weights.gu.view.isSHVQ) {
@@ -583,23 +592,34 @@ final class QWMTPDraftEncoder {
             }
             return
         }
-        let unrotateF16 = weights.gatedNorms != nil && geometry.useSandwichNorm
-            && hal.weightBasis.rotatesActivations
+        let unrotateF16 = hal.weightBasis.rotatesActivations
         switch storage {
         case .f16(let weight):
+            let headInput: QWTensorValue
             if unrotateF16 {
-                try QWGemm.encodeFwht32(enc, hal: hal, x: scratch.postNorm)
+                try QWVerifyWindow.encodeCopy(enc, hal: hal, source: scratch.postNorm, destination: scratch.downOut)
                 enc.memoryBarrier(scope: .buffers)
+                try QWGemm.encodeFwht32(enc, hal: hal, x: scratch.downOut)
+                enc.memoryBarrier(scope: .buffers)
+                headInput = scratch.downOut
+            } else {
+                headInput = scratch.postNorm
             }
-            try QWHead.encodeF16(enc, hal: hal, w: weight, x: scratch.postNorm,
+            try QWHead.encodeF16(enc, hal: hal, w: weight, x: headInput,
                                  y: logitsOut, geometry: geometry,
                                  N: count, softcap: softcap, logitScale: logitScale)
         case .bf16(let weight):
+            let headInput: QWTensorValue
             if unrotateF16 {
-                try QWGemm.encodeFwht32(enc, hal: hal, x: scratch.postNorm)
+                try QWVerifyWindow.encodeCopy(enc, hal: hal, source: scratch.postNorm, destination: scratch.downOut)
                 enc.memoryBarrier(scope: .buffers)
+                try QWGemm.encodeFwht32(enc, hal: hal, x: scratch.downOut)
+                enc.memoryBarrier(scope: .buffers)
+                headInput = scratch.downOut
+            } else {
+                headInput = scratch.postNorm
             }
-            try QWHead.encodeBF16(enc, hal: hal, w: weight, x: scratch.postNorm,
+            try QWHead.encodeBF16(enc, hal: hal, w: weight, x: headInput,
                                   y: logitsOut, geometry: geometry,
                                   N: count, softcap: softcap, logitScale: logitScale)
         case .q4g(let weight):
@@ -632,16 +652,17 @@ final class QWMTPDraftEncoder {
                 q4View = weight
             }
         }
-        guard softcap <= 0, let view = q4View else {
+        guard softcap <= 0, (!writeLogits || geometry.logitOutputMultiplier == 1.0), let view = q4View else {
             try encodeHead(enc, storage: storage, draftHead: draftHead)
             enc.memoryBarrier(scope: .buffers)
             try scratch.selector.encodeGreedy(enc, hal: hal, logits: scratch.draftLogits,
                                               ordering: .numericalDraft, destination: outToken)
             return
         }
-        if view.isInt8NAX {
-            let nTG = QWGemmW4A8.headArgmaxSlots(
-                vocabN: vocabulary, rows: 1, useNAX: hal.caps.isMetal4TensorCapable)
+        if view.isSWAR || view.isInt8NAX {
+            let nTG = view.isSWAR
+                ? QWGemmSWAR.headArgmaxSlots(vocabN: vocabulary, rows: 1, useNAX: hal.caps.isMetal4TensorCapable)
+                : QWGemmW4A8.headArgmaxSlots(vocabN: vocabulary, rows: 1, useNAX: hal.caps.isMetal4TensorCapable)
             let keyBytes = nTG * 4
             guard view.n == vocabulary, view.k == geometry.hidden,
                   scratch.partials.length >= 2 * keyBytes,
@@ -653,12 +674,19 @@ final class QWMTPDraftEncoder {
                                        shape: QWTensorShape([nTG], .i32))
             let keysLo = QWTensorValue(region: scratch.partials, offset: keyBytes,
                                        shape: QWTensorShape([nTG], .i32))
-            let slots = try QWGemmW4A8.encodeHeadStage1Argmax(
-                enc, hal: hal, weight: view, x: scratch.postNorm,
-                y: writeLogits ? scratch.draftLogits : nil,
-                keysHi: keysHi, keysLo: keysLo, dummyY: scratch.draftLogits,
-                rows: 1, vocabN: vocabulary,
-                logitScale: geometry.logitOutputMultiplier, softcap: softcap)
+            let slots = view.isSWAR
+                ? try QWGemmSWAR.encodeHeadStage1Argmax(
+                    enc, hal: hal, weight: view, x: scratch.postNorm,
+                    y: writeLogits ? scratch.draftLogits : nil,
+                    keysHi: keysHi, keysLo: keysLo, dummyY: scratch.draftLogits,
+                    rows: 1, vocabN: vocabulary,
+                    logitScale: geometry.logitOutputMultiplier, softcap: softcap)
+                : try QWGemmW4A8.encodeHeadStage1Argmax(
+                    enc, hal: hal, weight: view, x: scratch.postNorm,
+                    y: writeLogits ? scratch.draftLogits : nil,
+                    keysHi: keysHi, keysLo: keysLo, dummyY: scratch.draftLogits,
+                    rows: 1, vocabN: vocabulary,
+                    logitScale: geometry.logitOutputMultiplier, softcap: softcap)
             var slots32 = UInt32(slots)
             let psoArgmaxFin = try hal.pipeline("qwg_head_argmax_fin")
             enc.memoryBarrier(scope: .buffers)

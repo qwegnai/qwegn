@@ -186,13 +186,13 @@ final class QWStandardStreamingHost: @unchecked Sendable {
             indexerKNormIsRMS: mlaCfg?.indexerKNormIsRMS ?? false,
             softmaxScaleOverride: mlaCfg?.softmaxScale,
             oGateInQKV: firstMLAHasGate || (!firstMLAHasLinearGate && geometry.hybridMLAConfig == nil && mlaCfg?.outputGateMode == .elementWiseFromHidden),
-            hasSub2KVBL: false)
+            hasSub2KVBL: false, mzfMode: .auto)
         let mbsaOp = try QWMBSAAttnOperator.makeIfEnabled(
             hal: hal, geometry: geometry, attnLayers: attnL,
-            kvMode: kvMode, maxContext: maxContext, maxPrefillChunk: maxChunk)
+            kvMode: kvMode, maxContext: maxContext, maxPrefillChunk: maxChunk, mzfMode: .auto)
         let hcaOp = try QWHCAAttnOperator.makeIfEnabled(
             hal: hal, geometry: geometry, hcaLayers: hcaL,
-            maxContext: maxContext, maxPrefillChunk: maxChunk, lsaConfig: lsaOff, kvMode: kvMode)
+            maxContext: maxContext, maxPrefillChunk: maxChunk, lsaConfig: lsaOff, kvMode: kvMode, mzfMode: .auto)
 
         let plan = try QWEnginePlan(
             geometry: geometry, modelId: "layer-stream", geometryDigest: "layer-stream",

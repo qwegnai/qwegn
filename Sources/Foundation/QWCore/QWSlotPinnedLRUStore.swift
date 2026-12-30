@@ -3,76 +3,6 @@
 
 import Foundation
 
-/// The tier a prefix cache hit came from (`warm_ram` or `cold_ssd`).
-public enum QWPrefixCacheTier: String, Sendable {
-    case warmRAM = "warm_ram"
-    case coldSSD = "cold_ssd"
-}
-
-/// Byte budgets for the warm RAM and cold SSD prefix cache tiers.
-public struct QWPrefixCacheTiers: Sendable {
-    public let warmByteLimit: Int
-    public let ssdByteLimit: Int
-
-    public init(warmByteLimit: Int, ssdByteLimit: Int) {
-        self.warmByteLimit = warmByteLimit > 0 ? warmByteLimit : 0
-        self.ssdByteLimit = ssdByteLimit > 0 ? ssdByteLimit : 0
-    }
-
-    public var hasWarmTier: Bool { warmByteLimit > 0 }
-    public var hasColdTier: Bool { ssdByteLimit > 0 }
-    public var isEnabled: Bool { warmByteLimit > 0 || ssdByteLimit > 0 }
-}
-
-/// Deterministic FNV-1a-64 prefix hashing shared across warm RAM and cold SSD cache tiers.
-public enum QWPrefixHash {
-    public static func fnv1a64(tokens: ArraySlice<Int64>, modeTag: String, hasMTP: Bool) -> UInt64 {
-        var h: UInt64 = 0xcbf29ce484222325
-        let prime: UInt64 = 0x100000001b3
-        for b in modeTag.utf8 {
-            h ^= UInt64(b)
-            h = h &* prime
-        }
-        h ^= UInt64(hasMTP ? 1 : 0)
-        h = h &* prime
-        h ^= UInt64(bitPattern: Int64(tokens.count))
-        h = h &* prime
-        tokens.withUnsafeBufferPointer { buf in
-            for tok in buf {
-                let v = UInt64(bitPattern: tok)
-                h = (h ^ (v & 0xFF)) &* prime
-                h = (h ^ ((v >> 8) & 0xFF)) &* prime
-                h = (h ^ ((v >> 16) & 0xFF)) &* prime
-                h = (h ^ ((v >> 24) & 0xFF)) &* prime
-                h = (h ^ ((v >> 32) & 0xFF)) &* prime
-                h = (h ^ ((v >> 40) & 0xFF)) &* prime
-                h = (h ^ ((v >> 48) & 0xFF)) &* prime
-                h = (h ^ ((v >> 56) & 0xFF)) &* prime
-            }
-        }
-        return h
-    }
-
-    public static func fnv1a64(tokens: [Int], mode: String) -> UInt64 {
-        var hash: UInt64 = 0xcbf29ce484222325
-        let prime: UInt64 = 0x100000001b3
-        for byte in mode.utf8 {
-            hash ^= UInt64(byte)
-            hash = hash &* prime
-        }
-        hash ^= UInt64(bitPattern: Int64(tokens.count))
-        hash = hash &* prime
-        for t in tokens {
-            let v = UInt64(bitPattern: Int64(t))
-            hash ^= (v & 0xFF); hash = hash &* prime
-            hash ^= ((v >> 8) & 0xFF); hash = hash &* prime
-            hash ^= ((v >> 16) & 0xFF); hash = hash &* prime
-            hash ^= ((v >> 24) & 0xFF); hash = hash &* prime
-        }
-        return hash
-    }
-}
-
 /// Tier-0 in-place GPU KV continuation tracker per partition slot (`0..<maxSlots`).
 public struct QWResidentKVWatermarkTracker<Token: Equatable & Sendable>: Sendable {
     public var currentPartitionSlot: Int = 0
@@ -183,6 +113,7 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
         public let tokenCount: Int
         public let allowsSuffix: Bool
         public let rootHash: UInt64?
+        public let lastTouchedAt: Date
     }
 
     public static var defaultMaxSlots: Int { 8 }
@@ -193,6 +124,7 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
     private var _byteLimit: Int
     private var _entryLimit: Int
     public let rootPrefixTokenCount: Int
+    private let nowProvider: @Sendable () -> Date
 
     private var _entries: [Key: StoredEntry] = [:]
     private var _order: [Key] = []
@@ -230,11 +162,13 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
     }
 
     public init(byteLimit: Int, entryLimit: Int = Int.max,
-                maxSlots: Int = 8, rootPrefixTokenCount: Int = 128) {
+                maxSlots: Int = 8, rootPrefixTokenCount: Int = 128,
+                nowProvider: @escaping @Sendable () -> Date = { Date() }) {
         self._byteLimit = max(0, byteLimit)
         self._entryLimit = max(1, entryLimit)
         self._maxSlots = max(1, min(16, maxSlots))
         self.rootPrefixTokenCount = max(1, rootPrefixTokenCount)
+        self.nowProvider = nowProvider
     }
 
     public func ensureByteLimit(atLeast minimumBytes: Int) {
@@ -273,33 +207,15 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
                 clearMetadataLocked()
                 return (evicted, removed, _onEvict, _onRemove)
             }
-            while _entries.count > _entryLimit || _chargedBytes > _byteLimit {
-                guard let victim = _order.first(where: {
-                    !isProtectedLastKeyLocked($0) && !isSharedBaseKeyLocked($0) && !isBranchCheckpointLocked($0)
-                }) else { break }
-                if let item = evictKeyLocked(victim, removed: &removed) { evicted.append(item) }
-            }
-            evictBranchCheckpointsIfSufficientLocked(
-                neededBytes: max(0, _chargedBytes - _byteLimit),
-                neededEntries: max(0, _entries.count - _entryLimit),
-                excludingSlot: nil,
+            evictToMeetLimitsLocked(
+                targetBytes: _byteLimit,
+                targetEntries: _entryLimit,
+                activeSlot: nil,
+                preferShortVictims: false,
+                allowEvictingSharedBases: true,
                 removed: &removed,
                 evicted: &evicted
             )
-            while _entries.count > _entryLimit || _chargedBytes > _byteLimit {
-                guard let victim = _order.first(where: {
-                    !isSharedBaseKeyLocked($0) && !isBranchCheckpointLocked($0)
-                }) else { break }
-                if let item = evictKeyLocked(victim, removed: &removed) { evicted.append(item) }
-            }
-            while _entries.count > _entryLimit || _chargedBytes > _byteLimit {
-                guard let victim = _order.first(where: { !isSharedBaseKeyLocked($0) }) else { break }
-                if let item = evictKeyLocked(victim, removed: &removed) { evicted.append(item) }
-            }
-            while _entries.count > _entryLimit || _chargedBytes > _byteLimit {
-                guard let victim = _order.first else { break }
-                if let item = evictKeyLocked(victim, removed: &removed) { evicted.append(item) }
-            }
             return (evicted, removed, _onEvict, _onRemove)
         }
         notifyRemovals(pending.1, callback: pending.3)
@@ -493,6 +409,7 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
         slot: Int,
         history: [Int64],
         incomingBytes: Int,
+        allowSameTurnTailBase: Bool = true,
         isPrefixEntry: (Key, Int) -> Bool
     ) {
         let pending = lock.withLock { () -> ([(Key, StoredEntry)], [Key], ((Key, StoredEntry) -> Void)?, ((Key) -> Void)?) in
@@ -511,11 +428,19 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
                 _slotPriorTokenCount.removeValue(forKey: clampedSlot)
             }
             _slotLastTokens[clampedSlot] = history
+            let compactCeiling = max(1, incomingBytes / 4)
+            let maxUnpagedBaseBytes = 128 << 20
+            func canRetainSlotBase(_ key: Key, _ entry: StoredEntry) -> Bool {
+                if entry.charge <= compactCeiling || isBranchCheckpointLocked(key) { return true }
+                return allowSameTurnTailBase && entry.charge <= maxUnpagedBaseBytes
+                    && (history.count - entry.tokenCount) <= 12
+            }
             var keepBaseKey: Key? = nil
             var keepBaseTokens = 0
             if let baseKey = _slotBaseKey[clampedSlot],
                let baseEntry = _entries[baseKey],
                baseEntry.tokenCount > 0, baseEntry.tokenCount < history.count,
+               canRetainSlotBase(baseKey, baseEntry),
                isPrefixEntry(baseKey, baseEntry.tokenCount) {
                 keepBaseKey = baseKey
                 keepBaseTokens = baseEntry.tokenCount
@@ -524,11 +449,16 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
                 guard let entry = _entries[key],
                       entry.tokenCount > keepBaseTokens,
                       entry.tokenCount < history.count,
+                      canRetainSlotBase(key, entry),
                       isPrefixEntry(key, entry.tokenCount) else { continue }
                 keepBaseKey = key
                 keepBaseTokens = entry.tokenCount
             }
-            if let keepBaseKey { _slotBaseKey[clampedSlot] = keepBaseKey }
+            if let keepBaseKey {
+                _slotBaseKey[clampedSlot] = keepBaseKey
+            } else {
+                _slotBaseKey.removeValue(forKey: clampedSlot)
+            }
 
             var removed: [Key] = []
             for key in Array(_order) {
@@ -546,17 +476,27 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
                 if let k = forgetLocked(key) { removed.append(k) }
             }
 
+            let evicted = makeRoomLocked(
+                for: incomingBytes,
+                activeSlot: clampedSlot,
+                protectingBranch: { key in
+                    guard let entry = self._entries[key] else { return false }
+                    return entry.tokenCount > 0 && entry.tokenCount < history.count
+                        && isPrefixEntry(key, entry.tokenCount)
+                },
+                removed: &removed
+            )
             if let baseKey = keepBaseKey, !isSharedBaseKeyLocked(baseKey), _chargedBytes + incomingBytes > _byteLimit {
                 if let k = forgetLocked(baseKey) { removed.append(k) }
             }
-            let evicted = makeRoomLocked(for: incomingBytes, activeSlot: clampedSlot, removed: &removed)
             return (evicted, removed, _onEvict, _onRemove)
         }
         notifyRemovals(pending.1, callback: pending.3)
         notifyEvictions(pending.0, callback: pending.2)
     }
 
-    /// Multi-pass eviction preserving shared bases and tiny branch anchors unless branch eviction alone suffices.
+    /// Multi-pass eviction: unpinned non-branch entries first, then non-protected branch checkpoints incrementally,
+    /// then active slots (short slots first), preserving shared bases unless `allowEvictingSharedBases` is set.
     public func makeRoom(for incomingBytes: Int, activeSlot: Int? = nil) {
         let pending = lock.withLock { () -> ([(Key, StoredEntry)], [Key], ((Key, StoredEntry) -> Void)?, ((Key) -> Void)?) in
             var removed: [Key] = []
@@ -567,75 +507,127 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
         notifyEvictions(pending.0, callback: pending.2)
     }
 
-    private func evictBranchCheckpointsIfSufficientLocked(
-        neededBytes: Int,
-        neededEntries: Int,
-        excludingSlot: Int?,
+    private func evictToMeetLimitsLocked(
+        targetBytes: Int,
+        targetEntries: Int,
+        activeSlot: Int?,
+        preferShortVictims: Bool,
+        allowEvictingSharedBases: Bool,
+        protectingBranch: (Key) -> Bool = { _ in false },
         removed: inout [Key],
         evicted: inout [(Key, StoredEntry)]
     ) {
-        guard neededBytes > 0 || neededEntries > 0 else { return }
-        let candidates = _order.filter {
-            isBranchCheckpointLocked($0)
-                && !isProtectedLastKeyLocked($0, excludingSlot: excludingSlot)
-                && !isSharedBaseKeyLocked($0)
-        }
-        var branchBytes = 0
-        for key in candidates { branchBytes += _entries[key]?.charge ?? 0 }
-        guard branchBytes >= neededBytes, candidates.count >= neededEntries else { return }
-        var freedBytes = 0
-        var freedCount = 0
-        for victim in candidates {
-            guard freedBytes < neededBytes || freedCount < neededEntries else { break }
-            if let item = evictKeyLocked(victim, removed: &removed) {
-                evicted.append(item)
-                freedBytes += item.1.charge
-                freedCount += 1
-            }
-        }
-    }
-
-    private func makeRoomLocked(for incomingBytes: Int, activeSlot: Int?, removed: inout [Key]) -> [(Key, StoredEntry)] {
-        guard _byteLimit > 0, incomingBytes <= _byteLimit else { return [] }
-        var evicted: [(Key, StoredEntry)] = []
-        while _entries.count >= _entryLimit || _chargedBytes + incomingBytes > _byteLimit {
+        // Pass 1: unpinned, non-shared-base, non-branch entries (oldest first), protecting current lineage.
+        while _entries.count > targetEntries || _chargedBytes > targetBytes {
             guard let victim = _order.first(where: {
                 !isProtectedLastKeyLocked($0, excludingSlot: activeSlot)
                     && !isSharedBaseKeyLocked($0)
                     && !isBranchCheckpointLocked($0)
+                    && !protectingBranch($0)
             }) else { break }
             if let item = evictKeyLocked(victim, removed: &removed) { evicted.append(item) }
         }
-        evictBranchCheckpointsIfSufficientLocked(
-            neededBytes: max(0, _chargedBytes + incomingBytes - _byteLimit),
-            neededEntries: max(0, _entries.count - (_entryLimit - 1)),
-            excludingSlot: activeSlot,
+        // Pass 2: incrementally evict unrelated branch checkpoints before active slots, protecting current lineage.
+        while _entries.count > targetEntries || _chargedBytes > targetBytes {
+            guard let victim = _order.first(where: {
+                isBranchCheckpointLocked($0)
+                    && !isProtectedLastKeyLocked($0, excludingSlot: activeSlot)
+                    && !isSharedBaseKeyLocked($0)
+                    && !protectingBranch($0)
+            }) else { break }
+            if let item = evictKeyLocked(victim, removed: &removed) { evicted.append(item) }
+        }
+        // Pass 3: active slots (prefer short non-active slots first, then oldest unrelated non-shared-base).
+        while _entries.count > targetEntries || _chargedBytes > targetBytes {
+            let shortVictim = preferShortVictims ? _order.first { key in
+                !isSharedBaseKeyLocked(key)
+                    && !protectingBranch(key)
+                    && (_keySlot[key] != activeSlot && (_entries[key]?.tokenCount ?? 0) < 1024)
+            } : nil
+            let otherVictim = shortVictim ?? _order.first(where: {
+                !isSharedBaseKeyLocked($0) && !protectingBranch($0)
+            })
+            guard let victim = otherVictim ?? _order.first(where: { !isSharedBaseKeyLocked($0) }) else { break }
+            if let item = evictKeyLocked(victim, removed: &removed) { evicted.append(item) }
+        }
+        if allowEvictingSharedBases {
+            while _entries.count > targetEntries || _chargedBytes > targetBytes {
+                guard let victim = _order.first else { break }
+                if let item = evictKeyLocked(victim, removed: &removed) { evicted.append(item) }
+            }
+        }
+    }
+
+    private func makeRoomLocked(
+        for incomingBytes: Int,
+        activeSlot: Int?,
+        protectingBranch: (Key) -> Bool = { _ in false },
+        removed: inout [Key]
+    ) -> [(Key, StoredEntry)] {
+        guard _byteLimit > 0, incomingBytes <= _byteLimit else { return [] }
+        var evicted: [(Key, StoredEntry)] = []
+        evictToMeetLimitsLocked(
+            targetBytes: _byteLimit - incomingBytes,
+            targetEntries: max(0, _entryLimit - 1),
+            activeSlot: activeSlot,
+            preferShortVictims: true,
+            allowEvictingSharedBases: false,
+            protectingBranch: protectingBranch,
             removed: &removed,
             evicted: &evicted
         )
-        while _entries.count >= _entryLimit || _chargedBytes + incomingBytes > _byteLimit {
-            let shortVictim = _order.first { key in
-                !isSharedBaseKeyLocked(key) && !isBranchCheckpointLocked(key)
-                    && (_keySlot[key] != activeSlot && (_entries[key]?.tokenCount ?? 0) < 1024)
-            }
-            guard let victim = shortVictim ?? _order.first(where: {
-                !isSharedBaseKeyLocked($0) && !isBranchCheckpointLocked($0)
-            }) else { break }
-            if let item = evictKeyLocked(victim, removed: &removed) { evicted.append(item) }
-        }
-        while _entries.count >= _entryLimit || _chargedBytes + incomingBytes > _byteLimit {
-            guard let victim = _order.first(where: { !isSharedBaseKeyLocked($0) }) else { break }
-            if let item = evictKeyLocked(victim, removed: &removed) { evicted.append(item) }
-        }
         return evicted
     }
 
+    /// Evicts unpinned non-branch entries matching `predicate` (e.g., superseded ephemeral periodic checkpoints).
+    public func evictEphemeralMatching(_ predicate: (Key) -> Bool) {
+        let pending = lock.withLock { () -> ([(Key, StoredEntry)], [Key], ((Key, StoredEntry) -> Void)?, ((Key) -> Void)?) in
+            let victims = _order.filter { key in
+                _keySlot[key] == nil
+                    && !isSharedBaseKeyLocked(key)
+                    && !isBranchCheckpointLocked(key)
+                    && predicate(key)
+            }
+            guard !victims.isEmpty else { return ([], [], nil, nil) }
+            var evicted: [(Key, StoredEntry)] = []
+            var removed: [Key] = []
+            for key in victims {
+                if let item = evictKeyLocked(key, removed: &removed) {
+                    evicted.append(item)
+                }
+            }
+            return (evicted, removed, _onEvict, _onRemove)
+        }
+        notifyRemovals(pending.1, callback: pending.3)
+        if let onEvict = pending.2 {
+            for (k, entry) in pending.0 { onEvict(k, entry) }
+        }
+    }
+
     @discardableResult
-    public func evictOldest(excludingSlot: Int? = nil) -> Bool {
+    public func evictOldest(
+        excludingSlot: Int? = nil,
+        protecting: (Key) -> Bool = { _ in false }
+    ) -> Bool {
         let pending = lock.withLock { () -> ((Key, StoredEntry)?, [Key], ((Key, StoredEntry) -> Void)?, ((Key) -> Void)?) in
-            guard let victim = _order.first(where: {
-                !isProtectedLastKeyLocked($0, excludingSlot: excludingSlot) && !isSharedBaseKeyLocked($0)
-            }) ?? _order.first(where: { !isSharedBaseKeyLocked($0) }) else { return (nil, [], nil, nil) }
+            let nonBranch = _order.first {
+                !isProtectedLastKeyLocked($0, excludingSlot: excludingSlot)
+                    && !isSharedBaseKeyLocked($0)
+                    && !isBranchCheckpointLocked($0)
+                    && !protecting($0)
+            }
+            let branch = nonBranch == nil ? _order.first {
+                isBranchCheckpointLocked($0)
+                    && !isProtectedLastKeyLocked($0, excludingSlot: excludingSlot)
+                    && !isSharedBaseKeyLocked($0)
+                    && !protecting($0)
+            } : nil
+            let other = (nonBranch == nil && branch == nil) ? _order.first {
+                !isSharedBaseKeyLocked($0) && !protecting($0)
+            } : nil
+            guard let victim = nonBranch ?? branch ?? other ?? _order.first(where: { !isSharedBaseKeyLocked($0) }) else {
+                return (nil, [], nil, nil)
+            }
             var removed: [Key] = []
             return (evictKeyLocked(victim, removed: &removed), removed, _onEvict, _onRemove)
         }
@@ -656,7 +648,8 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
         rootHash: UInt64? = nil,
         history: [Int64]? = nil,
         isSharedBase: Bool = false,
-        isBranchCheckpoint: Bool = false
+        isBranchCheckpoint: Bool = false,
+        protectingBranch: (Key) -> Bool = { _ in false }
     ) -> Bool {
         let pending = lock.withLock { () -> (Bool, [(Key, StoredEntry)], [Key], ((Key, StoredEntry) -> Void)?, ((Key) -> Void)?) in
             guard _byteLimit > 0, charge <= _byteLimit else { return (false, [], [], nil, nil) }
@@ -671,11 +664,16 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
             }
             var removed: [Key] = []
             if let k = forgetLocked(key) { removed.append(k) }
-            let evicted = makeRoomLocked(for: charge, activeSlot: slot, removed: &removed)
+            let evicted = makeRoomLocked(
+                for: charge, activeSlot: slot, protectingBranch: protectingBranch, removed: &removed
+            )
             guard _entries.count < _entryLimit, _chargedBytes + charge <= _byteLimit else {
                 return (false, evicted, removed, _onEvict, _onRemove)
             }
-            _entries[key] = StoredEntry(value: value, charge: charge, tokenCount: tokenCount, allowsSuffix: allowsSuffix, rootHash: rootHash)
+            _entries[key] = StoredEntry(
+                value: value, charge: charge, tokenCount: tokenCount,
+                allowsSuffix: allowsSuffix, rootHash: rootHash, lastTouchedAt: nowProvider()
+            )
             _order.append(key)
             _chargedBytes += charge
             if isSharedBase {
@@ -715,13 +713,37 @@ public final class QWSlotPinnedLRUStore<Key: Hashable & Sendable, Value: Sendabl
     }
 
     private func touchLocked(_ key: Key) {
-        guard _entries[key] != nil else { return }
+        guard let existing = _entries[key] else { return }
+        _entries[key] = StoredEntry(
+            value: existing.value, charge: existing.charge, tokenCount: existing.tokenCount,
+            allowsSuffix: existing.allowsSuffix, rootHash: existing.rootHash, lastTouchedAt: nowProvider()
+        )
         _order.removeAll { $0 == key }
         _order.append(key)
         if let s = _keySlot[key] {
             touchCounter &+= 1
             _slotLastTouch[s] = touchCounter
         }
+    }
+
+    /// Evicts non-shared-base entries whose `lastTouchedAt` precedes `cutoff`, firing `onEvict` outside the lock.
+    @discardableResult
+    public func evictIdleEntries(olderThan cutoff: Date) -> Int {
+        let pending = lock.withLock { () -> ([(Key, StoredEntry)], [Key], ((Key, StoredEntry) -> Void)?, ((Key) -> Void)?) in
+            guard _byteLimit > 0, !_entries.isEmpty else { return ([], [], nil, nil) }
+            var evicted: [(Key, StoredEntry)] = []
+            var removed: [Key] = []
+            for key in Array(_order) {
+                guard !isSharedBaseKeyLocked(key),
+                      let entry = _entries[key],
+                      entry.lastTouchedAt < cutoff else { continue }
+                if let item = evictKeyLocked(key, removed: &removed) { evicted.append(item) }
+            }
+            return (evicted, removed, _onEvict, _onRemove)
+        }
+        notifyRemovals(pending.1, callback: pending.3)
+        notifyEvictions(pending.0, callback: pending.2)
+        return pending.0.count
     }
 
     public func forget(_ key: Key) {

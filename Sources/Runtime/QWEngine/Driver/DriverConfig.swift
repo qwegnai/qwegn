@@ -241,7 +241,7 @@ extension QWEngineDriver {
         let sharedAttnBytes = geometry.usesLatentOrCompressedAttention
             ? draftHeadArgmaxPartialsBytes(vocab: geometry.vocab)
             : QWAttnDecode.decodePartialsBytesBatched(
-                T: min(8, verifyRows), geometry: geometry, maxSplits: maxDecodeSplits)
+                T: min(16, verifyRows), geometry: geometry, maxSplits: maxDecodeSplits)
         let mtpLongExtra = maxTokens > 262_144
             ? verifyRows * partialsCarveBytes(geometry: geometry, maxTokens: maxTokens) : 0
         let mtpDraftScratchBytes = QWMTPDraftEncoder.allocationBytes(geometry: geometry)
@@ -602,7 +602,12 @@ extension QWEngineDriver {
         return swaBytes + compPendBytes + chunkScratch + idxWorkspace + (24 << 20)
     }
 
-    static func hcaPerTokenBytes(geometry: QWModelGeometry, kvMode: QWKVMode = .f16) -> Int {
+    static func hcaPerTokenBytes(
+        geometry: QWModelGeometry,
+        kvMode: QWKVMode = .f16,
+        mzfMode: QWMZFMode = .auto,
+        halCaps: QWDeviceCaps? = QWDeviceCaps.current
+    ) -> Int {
         guard let hca = geometry.hcaConfig, geometry.hcaLayerCount > 0 else { return 0 }
         let effKVMode = QWHCAAttnOperator.effectiveCompKVMode(hca: hca, requested: kvMode)
         let compRowBytes: Int = switch effKVMode {
@@ -610,7 +615,18 @@ extension QWEngineDriver {
         case .q8: hca.headDim + (hca.headDim / 32) * 2
         case .q4: hca.headDim / 2 + (hca.headDim / 32) * 4
         }
-        let idxBytes = hca.hasLearnedIndexer ? (max(32, hca.indexHeadDim) * 2) : (64 * 2)
+        let caps = halCaps ?? QWDeviceCaps.current
+        let effMZF = QWHCAAttnOperator.resolveMZFMode(
+            requested: mzfMode,
+            hca: hca,
+            isMetal4TensorCapable: caps?.isMetal4TensorCapable == true,
+            supportsSimdgroupMMA: caps?.supportsSimdgroupMMA == true
+        )
+        let idxBytes: Int = if hca.hasLearnedIndexer {
+            effMZF.usesPolarSidecars ? (hca.indexHeadDim / 2 + 2) : (max(32, hca.indexHeadDim) * 2)
+        } else {
+            64 * 2
+        }
         var total = 0
         for l in 0..<geometry.numLayers where geometry.isCompressedAttention(l) {
             guard hca.isKVSource(layer: l) else { continue }
@@ -641,8 +657,51 @@ extension QWEngineDriver {
         return qkv + q + blkList + blkCnt + tileList + tileCnt + attnLayerCount * 256 + 4096
     }
 
-    static func mbsaPerTokenBytes(geometry: QWModelGeometry, attnLayerCount: Int) -> Int {
-        guard geometry.blockSparseGQAConfig != nil, attnLayerCount > 0 else { return 0 }
-        return attnLayerCount * geometry.mbsaIndexerHeadDim * 2
+    static func mbsaPerTokenBytes(
+        geometry: QWModelGeometry,
+        attnLayerCount: Int,
+        mzfMode: QWMZFMode = .auto,
+        halCaps: QWDeviceCaps? = QWDeviceCaps.current
+    ) -> Int {
+        let caps = halCaps ?? QWDeviceCaps.current
+        return QWMBSAAttnOperator.perTokenSidecarBytes(
+            geometry: geometry, attnLayerCount: attnLayerCount,
+            isMetal4TensorCapable: caps?.isMetal4TensorCapable == true,
+            supportsSimdgroupMMA: caps?.supportsSimdgroupMMA == true,
+            explicitMZFMode: mzfMode
+        )
+    }
+
+    static func lsaFootprintBytes(
+        geometry: QWModelGeometry,
+        prefillChunkRows: Int,
+        maxTokens: Int,
+        lsaConfig: QWLSAConfig,
+        mzfMode: QWMZFMode = .auto,
+        halCaps: QWDeviceCaps? = QWDeviceCaps.current
+    ) -> (fixed: Int, perToken: Int) {
+        guard lsaConfig.isEnabled, !geometry.usesAnyMLA, geometry.hcaConfig == nil,
+              geometry.blockSparseGQAConfig == nil, geometry.lsaInputDim > 0 else {
+            return (0, 0)
+        }
+        let attnLayers = (0..<geometry.numVirtualLayers).filter { geometry.isVirtualLayerFullAttention($0) }
+        guard !attnLayers.isEmpty else { return (0, 0) }
+        let swList = attnLayers.map { geometry.virtualLayerSlidingWindow($0) }
+        let caps = halCaps ?? QWDeviceCaps.current
+        let m4 = caps?.isMetal4TensorCapable == true
+        let mma = caps?.supportsSimdgroupMMA == true
+        let effMZF: QWMZFMode? = mzfMode.isExplicitOverride ? mzfMode : nil
+        let fixed512 = QWLSAOperator.estimateRegionBytes(
+            geometry: geometry, lsaConfig: lsaConfig, attnLayers: attnLayers,
+            maxContext: 512, maxPrefillChunk: prefillChunkRows, layerSlidingWindows: swList,
+            mzfMode: effMZF, isMetal4TensorCapable: m4, supportsSimdgroupMMA: mma)
+        guard fixed512 > 0 else { return (0, 0) }
+        let refTok = max(65_536, maxTokens)
+        let refTotal = QWLSAOperator.estimateRegionBytes(
+            geometry: geometry, lsaConfig: lsaConfig, attnLayers: attnLayers,
+            maxContext: refTok, maxPrefillChunk: prefillChunkRows, layerSlidingWindows: swList,
+            mzfMode: effMZF, isMetal4TensorCapable: m4, supportsSimdgroupMMA: mma)
+        let delta = max(0, refTotal - fixed512)
+        return (fixed512, (delta + refTok - 1) / refTok)
     }
 }

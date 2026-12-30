@@ -104,37 +104,54 @@ final class QWMLAAttnOperatorTests: XCTestCase {
     func testIndexerStateCaptureRestoresPoolsAndOpenBlockRows() throws {
         let geo = try Self.mlaGeometry()
         let hal = try QWHal(geometry: geo)
-        let op = try QWMLAAttnOperator(hal: hal, geometry: geo, numAttnLayers: 2, maxContext: 512, maxPrefillChunk: 16)
-        let rowBytes = op.idxDim * 2
-        let base = op.region.pointer
-        func fill(_ seed: UInt8) {
-            for ls in op.layers {
-                for t in [ls.kPending, ls.gatePending, ls.pooledKeys] {
-                    let p = base.advanced(by: t.offset).assumingMemoryBound(to: UInt8.self)
-                    for i in 0..<t.bytes { p[i] = UInt8(truncatingIfNeeded: i &* 31 &+ Int(seed) &+ t.offset) }
+        for mzfMode in [QWMZFMode.off, QWMZFMode.polarNAX] {
+            let op = try QWMLAAttnOperator(
+                hal: hal, geometry: geo, numAttnLayers: 2, maxContext: 512, maxPrefillChunk: 16, mzfMode: mzfMode)
+            let rowBytes = op.idxDim * 2
+            let base = op.region.pointer
+            func fill(_ seed: UInt8) {
+                for ls in op.layers {
+                    for t in [ls.kPending, ls.gatePending, ls.pooledKeys] {
+                        let p = base.advanced(by: t.offset).assumingMemoryBound(to: UInt8.self)
+                        for i in 0..<t.bytes { p[i] = UInt8(truncatingIfNeeded: i &* 31 &+ Int(seed) &+ t.offset) }
+                    }
+                    if ls.pooledPolarRmsByteOff > 0 {
+                        let rp = base.advanced(by: ls.pooledKeys.offset + ls.pooledPolarRmsByteOff).assumingMemoryBound(to: UInt8.self)
+                        for i in 0..<(op.maxBlocks * 2) { rp[i] = UInt8(truncatingIfNeeded: i &* 19 &+ Int(seed)) }
+                    }
                 }
             }
-        }
-        func bytes(_ t: QWTensorValue, row: Int) -> [UInt8] {
-            let p = base.advanced(by: t.offset + row * rowBytes).assumingMemoryBound(to: UInt8.self)
-            return Array(UnsafeBufferPointer(start: p, count: rowBytes))
-        }
-        let position = 4 * 37 + 3
-        fill(1)
-        let expected = op.layers.map { ls in
-            (pools: (0..<(position / 4)).map { bytes(ls.pooledKeys, row: $0) },
-             k: (148..<position).map { bytes(ls.kPending, row: $0 & (op.ringCap - 1)) },
-             g: (148..<position).map { bytes(ls.gatePending, row: $0 & (op.ringCap - 1)) })
-        }
-        let data = op.captureIndexerState(position: position)
-        XCTAssertEqual(data.count, op.indexerStateBytes(position: position))
-        fill(99)
-        XCTAssertFalse(op.restoreIndexerState(data.dropLast(), position: position))
-        XCTAssertTrue(op.restoreIndexerState(data, position: position))
-        for (l, ls) in op.layers.enumerated() {
-            XCTAssertEqual((0..<(position / 4)).map { bytes(ls.pooledKeys, row: $0) }, expected[l].pools)
-            XCTAssertEqual((148..<position).map { bytes(ls.kPending, row: $0 & (op.ringCap - 1)) }, expected[l].k)
-            XCTAssertEqual((148..<position).map { bytes(ls.gatePending, row: $0 & (op.ringCap - 1)) }, expected[l].g)
+            func bytes(_ t: QWTensorValue, row: Int, width: Int) -> [UInt8] {
+                let p = base.advanced(by: t.offset + row * width).assumingMemoryBound(to: UInt8.self)
+                return Array(UnsafeBufferPointer(start: p, count: width))
+            }
+            func rmsBytes(_ ls: QWMLAAttnOperator.LayerState, count: Int) -> [UInt8] {
+                guard ls.pooledPolarRmsByteOff > 0 else { return [] }
+                let p = base.advanced(by: ls.pooledKeys.offset + ls.pooledPolarRmsByteOff).assumingMemoryBound(to: UInt8.self)
+                return Array(UnsafeBufferPointer(start: p, count: count * 2))
+            }
+            let position = 4 * 37 + 3
+            let pRows = position / 4
+            fill(1)
+            let expected = op.layers.map { ls in
+                let pW = ls.pooledPolarRmsByteOff > 0 ? 64 : rowBytes
+                return (pools: (0..<pRows).map { bytes(ls.pooledKeys, row: $0, width: pW) },
+                        rms: rmsBytes(ls, count: pRows),
+                        k: (148..<position).map { bytes(ls.kPending, row: $0 & (op.ringCap - 1), width: rowBytes) },
+                        g: (148..<position).map { bytes(ls.gatePending, row: $0 & (op.ringCap - 1), width: rowBytes) })
+            }
+            let data = op.captureIndexerState(position: position)
+            XCTAssertEqual(data.count, op.indexerStateBytes(position: position))
+            fill(99)
+            XCTAssertFalse(op.restoreIndexerState(data.dropLast(), position: position))
+            XCTAssertTrue(op.restoreIndexerState(data, position: position))
+            for (l, ls) in op.layers.enumerated() {
+                let pW = ls.pooledPolarRmsByteOff > 0 ? 64 : rowBytes
+                XCTAssertEqual((0..<pRows).map { bytes(ls.pooledKeys, row: $0, width: pW) }, expected[l].pools)
+                XCTAssertEqual(rmsBytes(ls, count: pRows), expected[l].rms)
+                XCTAssertEqual((148..<position).map { bytes(ls.kPending, row: $0 & (op.ringCap - 1), width: rowBytes) }, expected[l].k)
+                XCTAssertEqual((148..<position).map { bytes(ls.gatePending, row: $0 & (op.ringCap - 1), width: rowBytes) }, expected[l].g)
+            }
         }
     }
 
@@ -538,43 +555,55 @@ final class QWMLAAttnOperatorTests: XCTestCase {
     func testLiveSessionStashPreservesFullRingAndMTPLayerAcrossMod4AndDSA() throws {
         let geo = try Self.mlaGeometry()
         let hal = try QWHal(geometry: geo)
-        let op = try QWMLAAttnOperator(hal: hal, geometry: geo, numAttnLayers: 3, maxContext: 512, maxPrefillChunk: 16)
-        let base = op.region.pointer
+        for nopeMZF in [QWMZFMode.off, QWMZFMode.polarNAX] {
+            let op = try QWMLAAttnOperator(
+                hal: hal, geometry: geo, numAttnLayers: 3, maxContext: 512, maxPrefillChunk: 16, mzfMode: nopeMZF)
+            let base = op.region.pointer
 
-        func fillDeterministic(seed: UInt8) {
-            for (idx, ls) in op.layers.enumerated() {
-                for (tIdx, t) in [ls.pooledKeys, ls.kPending, ls.gatePending].enumerated() {
-                    let p = base.advanced(by: t.offset).assumingMemoryBound(to: UInt8.self)
-                    for i in 0..<t.bytes {
-                        p[i] = UInt8(truncatingIfNeeded: i &* 17 &+ Int(seed) &+ idx &* 31 &+ tIdx * 7)
+            func fillDeterministic(seed: UInt8) {
+                for (idx, ls) in op.layers.enumerated() {
+                    for (tIdx, t) in [ls.pooledKeys, ls.kPending, ls.gatePending].enumerated() {
+                        let p = base.advanced(by: t.offset).assumingMemoryBound(to: UInt8.self)
+                        for i in 0..<t.bytes {
+                            p[i] = UInt8(truncatingIfNeeded: i &* 17 &+ Int(seed) &+ idx &* 31 &+ tIdx * 7)
+                        }
+                    }
+                    if ls.pooledPolarRmsByteOff > 0 {
+                        let rp = base.advanced(by: ls.pooledKeys.offset + ls.pooledPolarRmsByteOff).assumingMemoryBound(to: UInt8.self)
+                        for i in 0..<(op.maxBlocks * 2) { rp[i] = UInt8(truncatingIfNeeded: i &* 23 &+ Int(seed) &+ idx * 11) }
                     }
                 }
             }
-        }
-        func snapshotBytes(_ t: QWTensorValue, byteCount: Int) -> [UInt8] {
-            let p = base.advanced(by: t.offset).assumingMemoryBound(to: UInt8.self)
-            return Array(UnsafeBufferPointer(start: p, count: byteCount))
-        }
-
-        let rowBytes = op.idxDim * 2
-        let ringBytes = op.ringCap * rowBytes
-        for (trunkPos, mtpPos) in [(16, 11), (19, 14)] {
-            fillDeterministic(seed: UInt8(trunkPos))
-            let expected = op.layers.enumerated().map { (i, ls) -> ([UInt8], [UInt8], [UInt8]) in
-                let p = (i == 2) ? mtpPos : trunkPos
-                return (snapshotBytes(ls.pooledKeys, byteCount: (p / 4) * rowBytes),
-                        snapshotBytes(ls.kPending, byteCount: ringBytes),
-                        snapshotBytes(ls.gatePending, byteCount: ringBytes))
+            func snapshotBytes(_ t: QWTensorValue, byteCount: Int, extraOff: Int = 0) -> [UInt8] {
+                let p = base.advanced(by: t.offset + extraOff).assumingMemoryBound(to: UInt8.self)
+                return Array(UnsafeBufferPointer(start: p, count: byteCount))
             }
-            let stash = op.captureLiveSessionStash(trunkPosition: trunkPos, mtpLayerIndex: 2, mtpPosition: mtpPos)
-            XCTAssertEqual(stash.count, op.liveSessionStashBytes(trunkPosition: trunkPos, mtpLayerIndex: 2, mtpPosition: mtpPos))
-            fillDeterministic(seed: 0xAA)
-            XCTAssertTrue(op.restoreLiveSessionStash(stash, trunkPosition: trunkPos, mtpLayerIndex: 2, mtpPosition: mtpPos))
-            for (i, ls) in op.layers.enumerated() {
-                let p = (i == 2) ? mtpPos : trunkPos
-                XCTAssertEqual(snapshotBytes(ls.pooledKeys, byteCount: (p / 4) * rowBytes), expected[i].0)
-                XCTAssertEqual(snapshotBytes(ls.kPending, byteCount: ringBytes), expected[i].1)
-                XCTAssertEqual(snapshotBytes(ls.gatePending, byteCount: ringBytes), expected[i].2)
+
+            let rowBytes = op.idxDim * 2
+            let ringBytes = op.ringCap * rowBytes
+            for (trunkPos, mtpPos) in [(16, 11), (19, 14)] {
+                fillDeterministic(seed: UInt8(trunkPos))
+                let expected = op.layers.enumerated().map { (i, ls) -> ([UInt8], [UInt8], [UInt8], [UInt8]) in
+                    let p = (i == 2) ? mtpPos : trunkPos
+                    let pW = ls.pooledPolarRmsByteOff > 0 ? 64 : rowBytes
+                    let rms = ls.pooledPolarRmsByteOff > 0 ? snapshotBytes(ls.pooledKeys, byteCount: (p / 4) * 2, extraOff: ls.pooledPolarRmsByteOff) : []
+                    return (snapshotBytes(ls.pooledKeys, byteCount: (p / 4) * pW), rms,
+                            snapshotBytes(ls.kPending, byteCount: ringBytes),
+                            snapshotBytes(ls.gatePending, byteCount: ringBytes))
+                }
+                let stash = op.captureLiveSessionStash(trunkPosition: trunkPos, mtpLayerIndex: 2, mtpPosition: mtpPos)
+                XCTAssertEqual(stash.count, op.liveSessionStashBytes(trunkPosition: trunkPos, mtpLayerIndex: 2, mtpPosition: mtpPos))
+                fillDeterministic(seed: 0xAA)
+                XCTAssertTrue(op.restoreLiveSessionStash(stash, trunkPosition: trunkPos, mtpLayerIndex: 2, mtpPosition: mtpPos))
+                for (i, ls) in op.layers.enumerated() {
+                    let p = (i == 2) ? mtpPos : trunkPos
+                    let pW = ls.pooledPolarRmsByteOff > 0 ? 64 : rowBytes
+                    XCTAssertEqual(snapshotBytes(ls.pooledKeys, byteCount: (p / 4) * pW), expected[i].0)
+                    let rms = ls.pooledPolarRmsByteOff > 0 ? snapshotBytes(ls.pooledKeys, byteCount: (p / 4) * 2, extraOff: ls.pooledPolarRmsByteOff) : []
+                    XCTAssertEqual(rms, expected[i].1)
+                    XCTAssertEqual(snapshotBytes(ls.kPending, byteCount: ringBytes), expected[i].2)
+                    XCTAssertEqual(snapshotBytes(ls.gatePending, byteCount: ringBytes), expected[i].3)
+                }
             }
         }
 
@@ -601,31 +630,46 @@ final class QWMLAAttnOperatorTests: XCTestCase {
         }
         """.data(using: .utf8)!
         let dsaGeo = QWModelGeometry(descriptor: try QWModelDescriptor.decode(configJSON: dsaCfg))
-        let dsaOp = try QWMLAAttnOperator(hal: hal, geometry: dsaGeo, numAttnLayers: 3, maxContext: 512, maxPrefillChunk: 32)
-        XCTAssertTrue(dsaOp.isDecoupledDSA)
-        let dsaBase = dsaOp.region.pointer
-        for (i, ls) in dsaOp.layers.enumerated() {
-            for t in [ls.pooledKeys, ls.kPeCache].compactMap({ $0 }) {
-                let p = dsaBase.advanced(by: t.offset).assumingMemoryBound(to: UInt8.self)
-                for j in 0..<t.bytes { p[j] = UInt8(truncatingIfNeeded: (j + i * 13) & 0xFF) }
+        for mzfMode in [QWMZFMode.off, QWMZFMode.full] {
+            let dsaOp = try QWMLAAttnOperator(
+                hal: hal, geometry: dsaGeo, numAttnLayers: 3, maxContext: 512, maxPrefillChunk: 32, mzfMode: mzfMode)
+            XCTAssertTrue(dsaOp.isDecoupledDSA)
+            let dsaBase = dsaOp.region.pointer
+            for (i, ls) in dsaOp.layers.enumerated() {
+                for t in [ls.pooledKeys, ls.kPeCache].compactMap({ $0 }) {
+                    let p = dsaBase.advanced(by: t.offset).assumingMemoryBound(to: UInt8.self)
+                    for j in 0..<t.bytes { p[j] = UInt8(truncatingIfNeeded: (j + i * 13) & 0xFF) }
+                }
             }
-        }
-        let dsaStash = dsaOp.captureLiveSessionStash(trunkPosition: 16, mtpLayerIndex: 2, mtpPosition: 10)
-        let expectedPools = (0..<3).map { i -> [UInt8] in
-            let pos = (i == 2) ? 10 : 16
-            let p = dsaBase.advanced(by: dsaOp.layers[i].pooledKeys.offset).assumingMemoryBound(to: UInt8.self)
-            return Array(UnsafeBufferPointer(start: p, count: pos * dsaOp.idxDim * 2))
-        }
-        for ls in dsaOp.layers {
-            for t in [ls.pooledKeys, ls.kPeCache].compactMap({ $0 }) {
-                memset(dsaBase.advanced(by: t.offset), 0, t.bytes)
+            let dsaStash = dsaOp.captureLiveSessionStash(trunkPosition: 16, mtpLayerIndex: 2, mtpPosition: 10)
+            let expectedPools = (0..<3).map { i -> ([UInt8], [UInt8]) in
+                let ls = dsaOp.layers[i]
+                let pos = (i == 2) ? 10 : 16
+                let p = dsaBase.advanced(by: ls.pooledKeys.offset).assumingMemoryBound(to: UInt8.self)
+                if ls.pooledPolarRmsByteOff > 0 {
+                    let nibs = Array(UnsafeBufferPointer(start: p, count: pos * 64))
+                    let rms = Array(UnsafeBufferPointer(start: p.advanced(by: ls.pooledPolarRmsByteOff), count: pos * 2))
+                    return (nibs, rms)
+                }
+                return (Array(UnsafeBufferPointer(start: p, count: pos * dsaOp.idxDim * 2)), [])
             }
-        }
-        XCTAssertTrue(dsaOp.restoreLiveSessionStash(dsaStash, trunkPosition: 16, mtpLayerIndex: 2, mtpPosition: 10))
-        for i in 0..<3 {
-            let pos = (i == 2) ? 10 : 16
-            let p = dsaBase.advanced(by: dsaOp.layers[i].pooledKeys.offset).assumingMemoryBound(to: UInt8.self)
-            XCTAssertEqual(Array(UnsafeBufferPointer(start: p, count: pos * dsaOp.idxDim * 2)), expectedPools[i])
+            for ls in dsaOp.layers {
+                for t in [ls.pooledKeys, ls.kPeCache].compactMap({ $0 }) {
+                    memset(dsaBase.advanced(by: t.offset), 0, t.bytes)
+                }
+            }
+            XCTAssertTrue(dsaOp.restoreLiveSessionStash(dsaStash, trunkPosition: 16, mtpLayerIndex: 2, mtpPosition: 10))
+            for i in 0..<3 {
+                let ls = dsaOp.layers[i]
+                let pos = (i == 2) ? 10 : 16
+                let p = dsaBase.advanced(by: ls.pooledKeys.offset).assumingMemoryBound(to: UInt8.self)
+                if ls.pooledPolarRmsByteOff > 0 {
+                    XCTAssertEqual(Array(UnsafeBufferPointer(start: p, count: pos * 64)), expectedPools[i].0)
+                    XCTAssertEqual(Array(UnsafeBufferPointer(start: p.advanced(by: ls.pooledPolarRmsByteOff), count: pos * 2)), expectedPools[i].1)
+                } else {
+                    XCTAssertEqual(Array(UnsafeBufferPointer(start: p, count: pos * dsaOp.idxDim * 2)), expectedPools[i].0)
+                }
+            }
         }
     }
 }

@@ -16,6 +16,7 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
     public let geometry: QWModelGeometry
     public let hcaConfig: QWModelDescriptor.HCAConfig
     public let lsaConfig: QWLSAConfig
+    public let mzfMode: QWMZFMode
     public let kvMode: QWKVMode
     internal let kvModeCode: UInt32
     public let compRowBytes: Int
@@ -77,6 +78,10 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
     public let idxQScratch: QWTensorValue?
     public let idxWScratch: QWTensorValue?
     internal let idxScoreScratch: QWTensorValue?
+    internal let topkPartScoresScratch: QWTensorValue?
+    internal let topkPartIdxScratch: QWTensorValue?
+    internal let zonoQScratch: QWTensorValue?
+    internal let zonoWScratch: QWTensorValue?
     public let candBlocksScratch: QWTensorValue?
     public let candBlockCountScratch: QWTensorValue?
     public let blockListScratch: QWTensorValue?
@@ -91,7 +96,17 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
     internal let psoIdxPrep: (any MTLComputePipelineState)?
     internal let psoIdxScoreL1: (any MTLComputePipelineState)?
     internal let psoIdxScoreL2: (any MTLComputePipelineState)?
+    internal let psoIdxScoreL1LM4: (any MTLComputePipelineState)?
+    internal let psoIdxScoreL2LM4: (any MTLComputePipelineState)?
+    internal let psoIdxScoreL1NAXLM4: (any MTLComputePipelineState)?
+    internal let psoIdxScoreL2NAXLM4: (any MTLComputePipelineState)?
     internal let psoIdxTopK: (any MTLComputePipelineState)?
+    internal let psoIdxTopKPart: (any MTLComputePipelineState)?
+    internal let psoIdxTopKMerge: (any MTLComputePipelineState)?
+    internal let psoEmeansClearBlk: (any MTLComputePipelineState)?
+    internal let psoEmeansScatterCandBlk: (any MTLComputePipelineState)?
+    internal let psoZonoPrep: (any MTLComputePipelineState)?
+    internal let psoZonoScoreNAXLM4: (any MTLComputePipelineState)?
     internal let psoAttnMMA: any MTLComputePipelineState
     internal let psoAttnNAX: (any MTLComputePipelineState)?
     internal let psoAttnNAXPrefill: (any MTLComputePipelineState)?
@@ -128,122 +143,13 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
     }
 
     public func truncatePosition(_ validPosition: Int) {
-        coarsePipeline?.truncatePosition(validPosition, poolShift: poolShift)
-    }
-
-    internal struct InPrepParams {
-        var T: UInt32
-        var pos0: UInt32
-        var qLoraRank: UInt32
-        var headDim: UInt32
-        var nopeDim: UInt32
-        var ropeDim: UInt32
-        var compressRatio: UInt32
-        var ringMask: UInt32
-        var rmsEps: Float
-        var mscale: Float
-    }
-
-    internal struct CompressParams {
-        var startBlock: UInt32
-        var numBlocks: UInt32
-        var compressRatio: UInt32
-        var headDim: UInt32
-        var nopeDim: UInt32
-        var ropeDim: UInt32
-        var ringMask: UInt32
-        var indexDim: UInt32
-        var rmsEps: Float
-        var mscale: Float
-        var hasLSA: UInt32
-    }
-
-    internal struct QPrepParams {
-        var T: UInt32
-        var pos0: UInt32
-        var qHeads: UInt32
-        var headDim: UInt32
-        var nopeDim: UInt32
-        var ropeDim: UInt32
-        var qUpStride: UInt32
-        var indexDim: UInt32
-        var rmsEps: Float
-        var mscale: Float
-    }
-
-    internal struct AttnParams {
-        var T: UInt32
-        var pos0: UInt32
-        var qHeads: UInt32
-        var headDim: UInt32
-        var qUpStride: UInt32
-        var compressRatio: UInt32
-        var slidingWindow: UInt32
-        var ringMask: UInt32
-        var compBudget: UInt32
-        var listStride: UInt32
-        var useBlockList: UInt32
-        var hasSink: UInt32
-    }
-
-    internal struct VhaInvRopeParams {
-        var T: UInt32
-        var pos0: UInt32
-        var qHeads: UInt32
-        var headDim: UInt32
-        var nopeDim: UInt32
-        var ropeDim: UInt32
-        var invMscale: Float
-        var hasVHA: UInt32
-    }
-
-    internal struct GroupedWoAParams {
-        var T: UInt32
-        var oGroups: UInt32
-        var oLoraRank: UInt32
-        var groupIn: UInt32
-        var qUpStride: UInt32
-        var oGateOffset: UInt32
-        var bits: UInt32
-        var group: UInt32
-        var isIncumbent: UInt32
-    }
-
-    internal struct IdxPrepParams {
-        var T: UInt32
-        var pos0: UInt32
-        var hidden: UInt32
-        var indexHeads: UInt32
-        var indexHeadDim: UInt32
-        var ropeDim: UInt32
-        var mscale: Float
-        var weightScale: Float
-    }
-
-    internal struct IdxScoreParams {
-        var batchRows: UInt32
-        var rowOffset: UInt32
-        var pos0: UInt32
-        var compressRatio: UInt32
-        var indexHeads: UInt32
-        var indexHeadDim: UInt32
-        var scoreStride: UInt32
-        var candStride: UInt32
-        var blockSize: UInt32
-        var maxCols: UInt32
-    }
-
-    internal struct IdxTopKParams {
-        var batchRows: UInt32
-        var rowOffset: UInt32
-        var pos0: UInt32
-        var compressRatio: UInt32
-        var scoreStride: UInt32
-        var outStride: UInt32
-        var candStride: UInt32
-        var topK: UInt32
-        var blockSize: UInt32
-        var mode: UInt32
+        if learnedIndexerAllocated, let cp = coarsePipeline {
+            for i in layers.indices where layers[i].isKVSource && layers[i].compressRatio.nonzeroBitCount == 1 {
+                cp.clampWatermark(layerIndex: i, pos0: max(0, validPosition), poolShift: layers[i].compressRatio.trailingZeroBitCount)
+            }
+        } else {
+            coarsePipeline?.truncatePosition(validPosition, poolShift: poolShift)
+        }
     }
 
     /// Resolves per-layer HCA compression ratio via physical layer (`hcaConfig.compressRatio(forLayer:)`) or HCA slot.
@@ -264,7 +170,8 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
                                      lsaConfig: QWLSAConfig = QWLSAConfig(),
                                      indexDim: Int = QWLSAConfig.defaultIndexDim,
                                      extraHcaLayers: Int = 0,
-                                     kvMode: QWKVMode = .f16) throws -> QWHCAAttnOperator? {
+                                     kvMode: QWKVMode = .f16,
+                                     mzfMode: QWMZFMode? = nil) throws -> QWHCAAttnOperator? {
         guard geometry.hcaConfig != nil, !hcaLayers.isEmpty else { return nil }
         return try QWHCAAttnOperator(
             hal: hal,
@@ -275,8 +182,38 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
             lsaConfig: lsaConfig,
             indexDim: indexDim,
             hcaLayers: hcaLayers,
-            kvMode: kvMode
+            kvMode: kvMode,
+            mzfMode: mzfMode
         )
+    }
+
+    /// Learned 128-dim HCA indexers (<= 64 heads) support MZF Polar-LM4 + NAX/MMA acceleration.
+    public static func supportsMZF(
+        hca: QWModelDescriptor.HCAConfig,
+        isMetal4TensorCapable: Bool = true,
+        supportsSimdgroupMMA: Bool = true
+    ) -> Bool {
+        QWMZFPolicy.hcaCapabilities(
+            hca: hca,
+            isMetal4TensorCapable: isMetal4TensorCapable,
+            supportsSimdgroupMMA: supportsSimdgroupMMA
+        ).supportsPolar
+    }
+
+    public static func resolveMZFMode(
+        requested: QWMZFMode,
+        hca: QWModelDescriptor.HCAConfig,
+        isMetal4TensorCapable: Bool = QWDeviceCaps.current?.isMetal4TensorCapable == true,
+        supportsSimdgroupMMA: Bool = QWDeviceCaps.current?.supportsSimdgroupMMA == true,
+        m1m4UMAPromote: Bool = false
+    ) -> QWMZFMode {
+        let caps = QWMZFPolicy.hcaCapabilities(
+            hca: hca,
+            isMetal4TensorCapable: isMetal4TensorCapable,
+            supportsSimdgroupMMA: supportsSimdgroupMMA,
+            m1m4UMAPromote: m1m4UMAPromote
+        )
+        return QWMZFMode.resolved(requested: requested, capabilities: caps)
     }
 
     /// High-compression HCA (`compressRatio >= 4`, e.g. `128:1`) stays lossless `f16`;
@@ -298,15 +235,23 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
                 indexDim: Int = QWLSAConfig.defaultIndexDim,
                 lsaBudgetBlocksOverride: Int? = nil,
                 hcaLayers: [Int]? = nil,
-                kvMode: QWKVMode = .f16) throws {
+                kvMode: QWKVMode = .f16,
+                mzfMode: QWMZFMode? = nil) throws {
         guard let hca = geometry.hcaConfig else {
             throw QWAllocError.outOfSpace(region: "hca-cache", asked: 0, free: 0)
         }
         let effKVMode = Self.effectiveCompKVMode(hca: hca, requested: kvMode)
+        let effMZFMode = Self.resolveMZFMode(
+            requested: mzfMode ?? lsaConfig.mzfMode,
+            hca: hca,
+            isMetal4TensorCapable: hal.caps.isMetal4TensorCapable,
+            supportsSimdgroupMMA: hal.caps.supportsSimdgroupMMA
+        )
         self.hal = hal
         self.geometry = geometry
         self.hcaConfig = hca
         self.lsaConfig = lsaConfig
+        self.mzfMode = effMZFMode
         self.kvMode = effKVMode
         self.kvModeCode = effKVMode == .q8 ? 1 : (effKVMode == .q4 ? 2 : 0)
         self.maxContext = max(64, maxContext)
@@ -395,15 +340,49 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
             self.psoIdxScoreL1 = try hal.pipeline("qwg_hca_idx_score_l1")
             self.psoIdxScoreL2 = try hal.pipeline("qwg_hca_idx_score_l2")
             self.psoIdxTopK = try hal.pipeline("qwg_hca_idx_topk")
+            self.psoIdxTopKPart = try hal.pipeline("qwg_hca_idx_topk_part")
+            self.psoIdxTopKMerge = try hal.pipeline("qwg_hca_idx_topk_merge")
+            self.psoEmeansClearBlk = try hal.pipeline("qwg_hca_emeans_clear_blk_scores")
+            self.psoEmeansScatterCandBlk = try hal.pipeline("qwg_hca_emeans_scatter_cand_blocks")
+            if effMZFMode.usesPolarSidecars {
+                self.psoIdxScoreL1LM4 = try hal.pipeline("qwg_hca_mzf_idx_score_l1_lm4")
+                self.psoIdxScoreL2LM4 = try hal.pipeline("qwg_hca_mzf_idx_score_l2_lm4")
+                self.psoIdxScoreL1NAXLM4 = hal.caps.isMetal4TensorCapable
+                    ? try hal.pipeline("qwg_hca_mzf_idx_score_l1_nax_lm4") : nil
+                self.psoIdxScoreL2NAXLM4 = hal.caps.isMetal4TensorCapable
+                    ? try hal.pipeline("qwg_hca_mzf_idx_score_l2_nax_lm4") : nil
+                let canZono = hal.caps.isMetal4TensorCapable && hca.indexHeadDim == 128
+                    && hca.indexHeads > 16 && hca.indexHeads <= 64
+                self.psoZonoPrep = canZono ? try hal.pipeline("qwg_mla_mzf_zonocone_prep") : nil
+                self.psoZonoScoreNAXLM4 = canZono ? try hal.pipeline("qwg_mla_mzf_score_zonocone8_nax_lm4") : nil
+            } else {
+                self.psoIdxScoreL1LM4 = nil
+                self.psoIdxScoreL2LM4 = nil
+                self.psoIdxScoreL1NAXLM4 = nil
+                self.psoIdxScoreL2NAXLM4 = nil
+                self.psoZonoPrep = nil
+                self.psoZonoScoreNAXLM4 = nil
+            }
         } else {
             self.psoIdxPrep = nil
             self.psoIdxScoreL1 = nil
             self.psoIdxScoreL2 = nil
+            self.psoIdxScoreL1LM4 = nil
+            self.psoIdxScoreL2LM4 = nil
+            self.psoIdxScoreL1NAXLM4 = nil
+            self.psoIdxScoreL2NAXLM4 = nil
             self.psoIdxTopK = nil
+            self.psoIdxTopKPart = nil
+            self.psoIdxTopKMerge = nil
+            self.psoEmeansClearBlk = nil
+            self.psoEmeansScatterCandBlk = nil
+            self.psoZonoPrep = nil
+            self.psoZonoScoreNAXLM4 = nil
         }
         self.psoAttnMMA = try hal.pipeline("qwg_hca_attn_mma")
-        self.psoAttnNAX = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_hca_attn_nax") : nil
-        self.psoAttnNAXPrefill = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_hca_attn_nax_prefill") : nil
+        let hcaKVCode = UInt8(min(2, max(0, self.kvModeCode)))
+        self.psoAttnNAX = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_hca_attn_nax", kvModeCode: hcaKVCode) : nil
+        self.psoAttnNAXPrefill = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_hca_attn_nax_prefill", kvModeCode: hcaKVCode) : nil
         self.psoAttnCombine = try hal.pipeline("qwg_hca_attn_combine")
         self.psoVhaInvRope = try hal.pipeline("qwg_hca_vha_invrope")
         self.psoVhaInvRopeNAX = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_hca_vha_invrope_nax") : nil
@@ -440,26 +419,37 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
 
         let needLearnedIdx = hca.hasLearnedIndexer
         self.learnedIndexerAllocated = needLearnedIdx
+        let needLearnedEmeans = needLearnedIdx
+            && hca.indexHeadDim == 128
+            && hca.indexHeads <= 64
+            && self.maxCompBlocks > Self.hcaFlatScoreCap
+            && ProcessInfo.processInfo.environment["QW_HCA_EMEANS"] != "0"
         let needLsa = !needLearnedIdx
             && (lsaConfig.mode != .off)
             && (self.compressRatio.nonzeroBitCount == 1)
             && (self.maxCompBlocks > self.compBudget)
         self.lsaAllocated = needLsa
-        let loadedCoarse = needLsa
-            ? try QWCoarseSelectionPipeline.LoadedPipelines.load(hal: hal, variant: .lsa)
-            : nil
-        if let rawEnv = ProcessInfo.processInfo.environment["QW_HCA_EMEANS"]?.lowercased() {
-            self.emeansCoarseEnabled = needLsa && rawEnv != "0" && rawEnv != "false" && rawEnv != "off"
+        let loadedCoarse: QWCoarseSelectionPipeline.LoadedPipelines?
+        if needLearnedEmeans {
+            loadedCoarse = try QWCoarseSelectionPipeline.LoadedPipelines.load(hal: hal, variant: .mla)
+        } else if needLsa {
+            loadedCoarse = try QWCoarseSelectionPipeline.LoadedPipelines.load(hal: hal, variant: .lsa)
         } else {
-            self.emeansCoarseEnabled = needLsa
+            loadedCoarse = nil
+        }
+        if let rawEnv = ProcessInfo.processInfo.environment["QW_HCA_EMEANS"]?.lowercased() {
+            self.emeansCoarseEnabled = (needLsa || needLearnedEmeans) && rawEnv != "0" && rawEnv != "false" && rawEnv != "off"
+        } else {
+            self.emeansCoarseEnabled = needLsa || needLearnedEmeans
         }
 
         let candBlocksMax = max(1, hca.candidateTopKBlocks)
         let candSlotCap = candBlocksMax * max(1, hca.candidateBlockSize)
         self.candStride = needLearnedIdx ? max(16, (candBlocksMax + 15) & ~15) : 0
-        self.idxScoreStride = needLearnedIdx ? max(64, max(self.maxCompBlocks, candSlotCap)) : 0
+        let cappedL1ScoreCols = needLearnedEmeans ? min(self.maxCompBlocks, Self.hcaFlatScoreCap) : self.maxCompBlocks
+        self.idxScoreStride = needLearnedIdx ? max(64, max(cappedL1ScoreCols, candSlotCap)) : 0
         self.idxBatchRows = needLearnedIdx
-            ? max(1, min(self.maxPrefillChunk, (32 * 1024 * 1024) / max(256, self.idxScoreStride * 4)))
+            ? max(1, min(self.maxPrefillChunk, (8 * 1024 * 1024) / max(256, self.idxScoreStride * 4)))
             : 0
 
         var cursor = 0
@@ -470,9 +460,10 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
             return off
         }
 
-        let maxMacros = needLsa
-            ? QWCoarsePoolIndex.maxMacros(forMaxContext: self.maxContext, poolShift: self.poolShift)
-            : 0
+        let minPositiveShift = minRatio > 1 ? minRatio.trailingZeroBitCount : 0
+        let maxMacros = needLearnedEmeans
+            ? QWCoarsePoolIndex.maxMacros(forMaxContext: self.maxContext, poolShift: minPositiveShift)
+            : (needLsa ? QWCoarsePoolIndex.maxMacros(forMaxContext: self.maxContext, poolShift: self.poolShift) : 0)
         let dummyOff = reserve(256)
 
         var physToHca: [Int: Int] = [:]
@@ -489,6 +480,7 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
             let scPend: Int
             let comp: Int
             let pooled: Int
+            let pooledPolarRmsOff: Int
             let csr: QWCoarseSelectionPipeline.CSROffsets
         }
         var layerOffs: [LayerOffs] = []
@@ -504,13 +496,28 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
             let kvPendOff = isSrc ? reserve(self.ringCap * self.headDim * 4) : dummyOff
             let scPendOff = (isSrc && ratio > 1) ? reserve(self.ringCap * self.headDim * 4) : dummyOff
             let compOff = isSrc ? reserve(layerSlots * self.compRowBytes) : dummyOff
-            let pOff = (isSrc && (needLsa || needLearnedIdx)) ? reserve(layerSlots * self.indexDim * 2) : 0
+            let pOff: Int
+            let pPolarRmsOff: Int
+            if isSrc && needLearnedIdx && effMZFMode.usesPolarSidecars {
+                let slab = QWPolarSlabLayout.alignedSlab(rows: layerSlots, dim: self.indexDim)
+                pOff = reserve(slab.totalBytes)
+                pPolarRmsOff = slab.scaleByteOff
+            } else if isSrc && (needLsa || needLearnedIdx) {
+                pOff = reserve(layerSlots * self.indexDim * 2)
+                pPolarRmsOff = 0
+            } else {
+                pOff = 0
+                pPolarRmsOff = 0
+            }
+            let layerMacros = (isSrc && needLearnedEmeans && ratio.nonzeroBitCount == 1)
+                ? QWCoarsePoolIndex.maxMacros(forMaxContext: self.maxContext, poolShift: ratio.trailingZeroBitCount)
+                : (isSrc && needLsa ? maxMacros : 0)
             let csr = QWCoarseSelectionPipeline.CSROffsets.reserve(
-                enabled: isSrc && needLsa, maxMacros: maxMacros, indexDim: self.indexDim, reserve: reserve)
+                enabled: layerMacros > 0, maxMacros: layerMacros, indexDim: self.indexDim, reserve: reserve)
             layerOffs.append(LayerOffs(
                 phys: phys, ratio: ratio, isKVSource: isSrc, kvSourceHca: srcHca,
                 paddedSlots: layerSlots, swa: swaOff, kvPend: kvPendOff, scPend: scPendOff,
-                comp: compOff, pooled: pOff, csr: csr
+                comp: compOff, pooled: pOff, pooledPolarRmsOff: pPolarRmsOff, csr: csr
             ))
         }
 
@@ -535,6 +542,13 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
         let idxQOff = needLearnedIdx ? reserve(maxT * hca.indexHeads * hca.indexHeadDim * 2) : 0
         let idxWOff = needLearnedIdx ? reserve(maxT * hca.indexHeads * 4) : 0
         let idxScoreOff = needLearnedIdx ? reserve(self.idxBatchRows * self.idxScoreStride * 4) : 0
+        let maxTopKPartPerRow = 8 * min(2048, max(hca.indexTopK, hca.candidateTopKBlocks))
+        let topkPartRows = min(Self.topKMultiTGBatchCap, max(1, self.idxBatchRows))
+        let topkPartScoresOff = needLearnedIdx ? reserve(topkPartRows * maxTopKPartPerRow * 4) : 0
+        let topkPartIdxOff = needLearnedIdx ? reserve(topkPartRows * maxTopKPartPerRow * 4) : 0
+        let hasZono = needLearnedIdx && self.psoZonoPrep != nil
+        let zonoQOff = hasZono ? reserve(maxT * 8 * 128 * 2) : 0
+        let zonoWOff = hasZono ? reserve(maxT * 8 * 4) : 0
         let hasCand = needLearnedIdx && hca.candidateSourceLayerId != nil
         let candBlocksOff = hasCand ? reserve(maxT * self.candStride * 4) : 0
         let candCountOff = hasCand ? reserve(maxT * 4) : 0
@@ -542,9 +556,10 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
         let listOff = needLists ? reserve(maxT * self.listStride * 4) : 0
         let countOff = needLists ? reserve(maxT * 4) : 0
         let maxClusters = maxMacros * QWCoarsePoolIndex.clustersPerMacro
+        let activeCandCap = needLearnedEmeans ? Self.learnedEmeansCandCap : Self.emeansCandCap
         let coarseScratchOffs = QWCoarseSelectionPipeline.ScratchOffsets.reserve(
-            enabled: needLsa, maxBatchRows: self.selectBatchRows,
-            maxClusters: maxClusters, candCap: Self.emeansCandCap, reserve: reserve)
+            enabled: needLsa || needLearnedEmeans, maxBatchRows: self.selectBatchRows,
+            maxClusters: maxClusters, candCap: activeCandCap, reserve: reserve)
 
         let totalBytes = max(4096, cursor)
         guard let buf = hal.device.makeBuffer(length: totalBytes, options: .storageModeShared) else {
@@ -580,12 +595,23 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
             let o = layerOffs[i]
             let srcO = (o.ratio > 0 && !o.isKVSource && o.kvSourceHca < layerOffs.count) ? layerOffs[o.kvSourceHca] : o
             let slots = max(1, srcO.paddedSlots)
-            let csr: QWCoarsePoolIndex.LayerCSR? = (srcO.isKVSource && needLsa)
-                ? srcO.csr.makeLayerCSR(region: reg, maxMacros: maxMacros, indexDim: self.indexDim)
+            let srcMacros = (srcO.isKVSource && needLearnedEmeans && srcO.ratio.nonzeroBitCount == 1)
+                ? QWCoarsePoolIndex.maxMacros(forMaxContext: self.maxContext, poolShift: srcO.ratio.trailingZeroBitCount)
+                : ((srcO.isKVSource && needLsa) ? maxMacros : 0)
+            let csr: QWCoarsePoolIndex.LayerCSR? = srcMacros > 0
+                ? srcO.csr.makeLayerCSR(region: reg, maxMacros: srcMacros, indexDim: self.indexDim)
                 : nil
-            let pKeys: QWTensorValue? = (srcO.isKVSource && (needLsa || needLearnedIdx))
-                ? QWTensorValue(region: reg, offset: srcO.pooled, shape: QWTensorShape([slots, self.indexDim], .f16))
-                : nil
+            let pKeys: QWTensorValue?
+            if srcO.isKVSource && needLearnedIdx && srcO.pooledPolarRmsOff > 0 {
+                pKeys = QWTensorValue(
+                    region: reg, offset: srcO.pooled,
+                    shape: QWTensorShape([(srcO.pooledPolarRmsOff + slots * 2) / 2], .f16)
+                )
+            } else if srcO.isKVSource && (needLsa || needLearnedIdx) {
+                pKeys = QWTensorValue(region: reg, offset: srcO.pooled, shape: QWTensorShape([slots, self.indexDim], .f16))
+            } else {
+                pKeys = nil
+            }
             let compShape = effKVMode == .f16
                 ? QWTensorShape([slots, self.headDim], .f16)
                 : QWTensorShape([slots * (self.compRowBytes / 2)], .f16)
@@ -601,6 +627,7 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
                 compScorePend: QWTensorValue(region: reg, offset: srcO.scPend, shape: QWTensorShape([self.ringCap, self.headDim], .f32)),
                 compKV: QWTensorValue(region: reg, offset: srcO.comp, shape: compShape),
                 pooledKeys: pKeys,
+                pooledPolarRmsByteOff: srcO.pooledPolarRmsOff,
                 coarseCSR: csr
             ))
         }
@@ -623,16 +650,32 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
             self.idxQScratch = QWTensorValue(region: reg, offset: idxQOff, shape: QWTensorShape([maxT, hca.indexHeads * hca.indexHeadDim], .f16))
             self.idxWScratch = QWTensorValue(region: reg, offset: idxWOff, shape: QWTensorShape([maxT, hca.indexHeads], .f32))
             self.idxScoreScratch = QWTensorValue(region: reg, offset: idxScoreOff, shape: QWTensorShape([self.idxBatchRows, self.idxScoreStride], .f32))
+            self.topkPartScoresScratch = QWTensorValue(region: reg, offset: topkPartScoresOff, shape: QWTensorShape([topkPartRows, maxTopKPartPerRow], .i32))
+            self.topkPartIdxScratch = QWTensorValue(region: reg, offset: topkPartIdxOff, shape: QWTensorShape([topkPartRows, maxTopKPartPerRow], .i32))
+            self.zonoQScratch = hasZono ? QWTensorValue(region: reg, offset: zonoQOff, shape: QWTensorShape([maxT, 8 * 128], .f16)) : nil
+            self.zonoWScratch = hasZono ? QWTensorValue(region: reg, offset: zonoWOff, shape: QWTensorShape([maxT, 8], .f32)) : nil
             self.candBlocksScratch = hasCand ? QWTensorValue(region: reg, offset: candBlocksOff, shape: QWTensorShape([maxT, self.candStride], .i32)) : nil
             self.candBlockCountScratch = hasCand ? QWTensorValue(region: reg, offset: candCountOff, shape: QWTensorShape([maxT], .i32)) : nil
             self.blockListScratch = QWTensorValue(region: reg, offset: listOff, shape: QWTensorShape([maxT, self.listStride], .i32))
             self.blockCountScratch = QWTensorValue(region: reg, offset: countOff, shape: QWTensorShape([maxT], .i32))
-            self.coarsePipeline = nil
+            if let loadedCoarse, needLearnedEmeans {
+                let cScratch = coarseScratchOffs.makeScratch(
+                    region: reg, maxBatchRows: self.selectBatchRows,
+                    maxClusters: maxClusters, candCap: activeCandCap)
+                self.coarsePipeline = QWCoarseSelectionPipeline(
+                    variant: .mla, loaded: loadedCoarse, scratch: cScratch, layerCount: numHcaLayers)
+            } else {
+                self.coarsePipeline = nil
+            }
         } else if let loadedCoarse, needLsa {
             self.qIdxScratch = QWTensorValue(region: reg, offset: qIdxOff, shape: QWTensorShape([maxT, self.indexDim], .f16))
             self.idxQScratch = nil
             self.idxWScratch = nil
             self.idxScoreScratch = nil
+            self.topkPartScoresScratch = nil
+            self.topkPartIdxScratch = nil
+            self.zonoQScratch = nil
+            self.zonoWScratch = nil
             self.candBlocksScratch = nil
             self.candBlockCountScratch = nil
             self.blockListScratch = QWTensorValue(region: reg, offset: listOff, shape: QWTensorShape([maxT, self.listStride], .i32))
@@ -647,6 +690,10 @@ public final class QWHCAAttnOperator: @unchecked Sendable {
             self.idxQScratch = nil
             self.idxWScratch = nil
             self.idxScoreScratch = nil
+            self.topkPartScoresScratch = nil
+            self.topkPartIdxScratch = nil
+            self.zonoQScratch = nil
+            self.zonoWScratch = nil
             self.candBlocksScratch = nil
             self.candBlockCountScratch = nil
             self.blockListScratch = nil

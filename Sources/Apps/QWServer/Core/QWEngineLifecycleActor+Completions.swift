@@ -192,21 +192,13 @@ extension QWEngineLifecycleActor {
         let videoInputs = request.extractVideoInputs()
         guard !imageUrls.isEmpty || !videoInputs.isEmpty else { return encoded.tokens.count }
         try validateRequestCapabilities(request)
-        let policy = QWImageDecodePolicy(
-            allowDataURLs: true,
-            allowLocalImagePaths: config.allowLocalImagePaths,
-            allowRemoteImageURLs: config.allowRemoteImageURLs
+        let mmTurn = try await prepareMultimodalInput(
+            promptTokens: encoded.tokens,
+            imageUrls: imageUrls,
+            videoInputs: videoInputs,
+            loaded: loaded,
+            config: config
         )
-        let mmTurn = try await visionCoordinator.withLock {
-            try await QWImageDecoder.prepareMultimodalTurn(
-                promptTokens: encoded.tokens,
-                imageUrls: imageUrls,
-                videoInputs: videoInputs,
-                hiddenDim: loaded.descriptor.hidden,
-                visionBackend: loaded.visionBackend,
-                policy: policy
-            )
-        }
         return mmTurn.tokens.count
     }
 
@@ -359,6 +351,8 @@ extension QWEngineLifecycleActor {
                 }
             }
 
+            let telemetry = QWEngineTelemetryRegistry.shared
+            telemetry.beginPrefill(promptTokens: promptTokens.count)
             let genReq = QWModelGenerationRequest(
                 promptTokens: promptTokens,
                 maxNewTokens: maxNew,
@@ -367,25 +361,57 @@ extension QWEngineLifecycleActor {
                 collectLogprobs: collectLP,
                 topLogprobsCount: topLPCount,
                 onTokenLogprob: lpCallback,
-                exactSpeculation: sampling.hasExplicitSeed,
+                exactSpeculation: sampling.hasExplicitSeed || sampling.isGreedy,
                 usePrefixCache: usePrefixCache,
-                cacheSalt: cacheSalt
+                cacheSalt: cacheSalt,
+                onPrefillProgress: { completed, total in
+                    telemetry.updatePrefillProgress(completedTokens: completed, totalTokens: total)
+                }
             )
 
             if localPreparing {
                 localPreparing = false
                 QWBatchAdmissionCounter.endPreparing()
             }
-            let metrics = try await withCheckedThrowingContinuation { cont in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    do {
-                        let m = try loaded.modelBackend.generate(request: genReq, config: config, onToken: tokenCallback)
-                        cont.resume(returning: m)
-                    } catch {
-                        cont.resume(throwing: error)
+            let metrics: QWModelCompletionMetrics
+            do {
+                metrics = try await withCheckedThrowingContinuation { cont in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        do {
+                            let m = try loaded.modelBackend.generate(request: genReq, config: config, onToken: tokenCallback)
+                            cont.resume(returning: m)
+                        } catch {
+                            cont.resume(throwing: error)
+                        }
                     }
                 }
+            } catch {
+                telemetry.resetToIdle()
+                throw error
             }
+
+            let ttftMs = metrics.firstTokenSec.map { $0 * 1000.0 }
+            let decodedTokens = metrics.tokens.count > 1 ? metrics.tokens.count - 1 : metrics.tokens.count
+            let decodeTokPerSec = metrics.decodeSec.flatMap { $0 > 0 && decodedTokens > 0 ? Double(decodedTokens) / $0 : nil }
+            if metrics.cacheActive {
+                telemetry.recordCacheLookup(hitTier: metrics.cacheTier, matchedTokens: metrics.cacheHitTokens)
+                telemetry.updateCacheUsage(
+                    warmBytes: metrics.warmCacheBytes, warmLimit: metrics.warmLimitBytes ?? config.cacheConfig.warmByteLimit,
+                    ssdBytes: metrics.ssdCacheBytes, ssdLimit: metrics.ssdLimitBytes ?? config.cacheConfig.ssdByteLimit
+                )
+            }
+            telemetry.endRequest(
+                tokensIn: promptTokens.count,
+                tokensOut: metrics.tokens.count,
+                cachedTokens: metrics.cacheHitTokens,
+                prefillSec: metrics.prefillSec,
+                decodeSec: metrics.decodeSec,
+                ttftSec: metrics.firstTokenSec
+            )
+            telemetry.updateContext(
+                active: promptTokens.count + metrics.tokens.count,
+                capacity: metrics.activeContextCapacity
+            )
 
             let snap = capture.finishAndSnapshot()
             let completionCount = metrics.tokens.count
@@ -412,7 +438,10 @@ extension QWEngineLifecycleActor {
 
             return CompletionExecutionChoice(
                 index: choiceIdx, text: finalChoiceText, finishReason: finishReason,
-                promptTokens: promptTokens.count, completionTokens: completionCount, logprobs: finalLogprobs
+                promptTokens: promptTokens.count, completionTokens: completionCount, logprobs: finalLogprobs,
+                ttftMs: ttftMs, decodeTokPerSec: decodeTokPerSec,
+                cacheHitTokens: metrics.cacheHitTokens, cacheTier: metrics.cacheTier,
+                cacheActive: metrics.cacheActive, speculativeSummary: metrics.speculativeSummary
             )
         }
 
@@ -458,7 +487,17 @@ extension QWEngineLifecycleActor {
             }
         }
 
-        return CompletionExecutionResult(choices: choices, totalPromptTokens: totalIn, totalCompletionTokens: totalOut)
+        let primaryChoice = choices.first
+        let totalCacheHits = choices.reduce(0) { $0 + $1.cacheHitTokens }
+        let anyCacheActive = choices.contains { $0.cacheActive }
+        let cacheTier = choices.compactMap(\.cacheTier).first
+        let specSummary = choices.compactMap(\.speculativeSummary).first
+        return CompletionExecutionResult(
+            choices: choices, totalPromptTokens: totalIn, totalCompletionTokens: totalOut,
+            ttftMs: primaryChoice?.ttftMs, decodeTokPerSec: primaryChoice?.decodeTokPerSec,
+            cacheHitTokens: totalCacheHits, cacheTier: cacheTier,
+            cacheActive: anyCacheActive, speculativeSummary: specSummary
+        )
     }
 
     nonisolated private static func isValidRemoteTokenizerToken(_ token: String, tokenizer tok: QWTokenizer) -> Bool {

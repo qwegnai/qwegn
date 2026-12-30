@@ -153,6 +153,7 @@ final class QWIHCTests: XCTestCase {
             enc.setBuffer(ctrlBuf, offset: 0, index: 2); enc.setBuffer(outBuf, offset: 0, index: 3)
             enc.setBuffer(split.partials, offset: 0, index: 4)
             enc.setBytes(&uH, length: 4, index: 5); enc.setBytes(&uI, length: 4, index: 6)
+            enc.setBuffer(gBuf, offset: 0, index: 7); enc.setBytes(&uE, length: 4, index: 8)
             enc.dispatchThreadgroups(MTLSize(width: parts, height: rows, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             enc.memoryBarrier(scope: .buffers)
@@ -185,6 +186,7 @@ final class QWIHCTests: XCTestCase {
             enc.setBytes(&uH, length: 4, index: 6); enc.setBytes(&uE, length: 4, index: 7)
             enc.setBytes(&uP, length: 4, index: 8); enc.setBytes(&uI, length: 4, index: 9)
             enc.setBuffer(outBuf, offset: 0, index: 10); enc.setBytes(&uR, length: 4, index: 11)
+            enc.setBuffer(gBuf, offset: 0, index: 12); enc.setBytes(&uE, length: 4, index: 13)
             enc.dispatchThreadgroups(MTLSize(width: (rows + 7) / 8, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()

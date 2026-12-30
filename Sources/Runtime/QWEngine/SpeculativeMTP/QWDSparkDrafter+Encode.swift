@@ -8,6 +8,7 @@ import QWGEMM
 import QWHead
 import QWHAL
 import QWMTP
+import QWNorm
 
 extension QWDSparkDrafter {
     func makeProposeEncoder(_ cb: any MTLCommandBuffer) throws -> any MTLComputeCommandEncoder {
@@ -18,16 +19,22 @@ extension QWDSparkDrafter {
         return enc
     }
 
+    func activeTrunkRows(forDraftLimit draftLimit: Int) -> Int {
+        min(config.blockSize, max(1, config.sampleOffset + draftLimit))
+    }
+
     func encodeBlockAndBaseLogits(
         _ encRef: inout any MTLComputeCommandEncoder,
         cb: any MTLCommandBuffer,
         driver: QWEngineDriver,
         slot: SessionSlot,
         pos0: Int,
+        trunkRows: Int? = nil,
         headRows: Int? = nil
     ) throws {
-        try encodeBlockTrunk(&encRef, cb: cb, driver: driver, slot: slot, pos0: pos0)
-        let rows = (config.sampleOffset == 0) ? min(config.blockSize, headRows ?? config.blockSize) : config.blockSize
+        let activeB = min(config.blockSize, max(1, trunkRows ?? headRows ?? config.blockSize))
+        try encodeBlockTrunk(&encRef, cb: cb, driver: driver, slot: slot, pos0: pos0, trunkRows: activeB)
+        let rows = min(activeB, headRows ?? activeB)
         try encodeHeadNormAndProjection(encRef, driver: driver, rows: rows)
         encRef.memoryBarrier(scope: .buffers)
     }
@@ -37,25 +44,41 @@ extension QWDSparkDrafter {
         cb: any MTLCommandBuffer,
         driver: QWEngineDriver,
         slot: SessionSlot,
-        pos0: Int
+        pos0: Int,
+        trunkRows: Int? = nil
     ) throws {
         var enc = encRef
         defer { encRef = enc }
 
-        let B = config.blockSize
+        let B = min(config.blockSize, max(1, trunkRows ?? config.blockSize))
         let H = weights.hidden
         let aGeo = weights.attnGeometry
+        let subRows = B < config.blockSize
+        let xRows = subRows ? blkX.slice(byteOffset: 0, count: B * H, dtype: .f16) : blkX
+        let ln1Rows = subRows ? blkLn1.slice(byteOffset: 0, count: B * H, dtype: .f16) : blkLn1
+        let ln2Rows = subRows ? blkLn2.slice(byteOffset: 0, count: B * H, dtype: .f16) : blkLn2
+        let o16Rows = subRows ? blkO16.slice(byteOffset: 0, count: B * H, dtype: .f16) : blkO16
+        let dn16Rows = subRows ? blkDn16.slice(byteOffset: 0, count: B * H, dtype: .f16) : blkDn16
+        let dn32Rows = subRows ? blkDn32.slice(byteOffset: 0, count: B * H, dtype: .f32) : blkDn32
+        let headHiddenRows = subRows ? blkHeadHidden.slice(byteOffset: 0, count: B * H, dtype: .f16) : blkHeadHidden
 
         useResources(on: enc)
         if let embedTable = driver.mtpDeviceEmbedding {
             enc.useResource(embedTable.buffer, usage: .read)
             try embedTable.encodeRows(enc, tokensBuffer: promptToksBuf, tokensByteOffset: 0,
-                                      rows: B, destination: blkX)
+                                      rows: B, destination: xRows)
+            if targetGeometry.useUnitEmbedNorm {
+                enc.memoryBarrier(scope: .buffers)
+                try QWNorm.encodeUnitRMSNorm(
+                    enc, hal: hal, x: xRows, out: xRows,
+                    rows: B, hidden: H, eps: targetGeometry.rmsEps
+                )
+            }
         }
 
         let hasMHC = targetGeometry.mhcConfig != nil && weights.layers.first?.mhc != nil
         if hasMHC, let mhcStream = blkMhcStream {
-            try driver.encodeMHCEnter(enc, x: blkX, stream: mhcStream, controls: blkMhcControls, rows: B)
+            try driver.encodeMHCEnter(enc, x: xRows, stream: mhcStream, controls: blkMhcControls, rows: B)
             enc.memoryBarrier(scope: .buffers)
         }
 
@@ -64,23 +87,23 @@ extension QWDSparkDrafter {
             if let mhc = lw.mhc, let mhcStream = blkMhcStream, let mhcControls = blkMhcControls {
                 try driver.encodeMHCRouterNorm(
                     enc, stream: mhcStream, w: mhc.attnW, b: mhc.attnB,
-                    gamma: lw.ln1, controls: mhcControls, out: blkLn1,
-                    rows: B, mergeBranchOut: i > 0 ? blkDn16 : nil
+                    gamma: lw.ln1, controls: mhcControls, out: ln1Rows,
+                    rows: B, mergeBranchOut: i > 0 ? dn16Rows : nil
                 )
             } else if i == 0 {
-                try driver.encodeRMSNormFast(enc, x: blkX, gamma: lw.ln1, out: blkLn1, rows: B)
+                try driver.encodeRMSNormFast(enc, x: xRows, gamma: lw.ln1, out: ln1Rows, rows: B)
             } else {
                 try driver.encodeRMSNormResidualFast(
-                    enc, x: blkDn16, gamma: lw.ln1, out: blkLn1, residual: blkX,
+                    enc, x: dn16Rows, gamma: lw.ln1, out: ln1Rows, residual: xRows,
                     rows: B, rowParallel: false
                 )
             }
             enc.memoryBarrier(scope: .buffers)
 
             try encodeMatrixProj(enc, driver: driver, m: B, n: aGeo.qLoraRank, k: H,
-                                 x: blkLn1, w: lw.qDownProj, y16: blkQDownRaw)
+                                 x: ln1Rows, w: lw.qDownProj, y16: blkQDownRaw)
             try encodeMatrixProj(enc, driver: driver, m: B, n: aGeo.headDim, k: H,
-                                 x: blkLn1, w: lw.kvProj, y16: blkKVRaw)
+                                 x: ln1Rows, w: lw.kvProj, y16: blkKVRaw)
             enc.memoryBarrier(scope: .buffers)
 
             let qNormFlags: UInt32 = 1 | (lw.qUpGateProj.isRotated ? 2 : 0)
@@ -103,18 +126,25 @@ extension QWDSparkDrafter {
             enc.memoryBarrier(scope: .buffers)
 
             try encodeMatrixProj(enc, driver: driver, m: B, n: H, k: aGeo.zOutStride,
-                                 x: blkZGated, w: lw.oProj, y16: blkO16)
+                                 x: blkZGated, w: lw.oProj, y16: o16Rows)
             enc.memoryBarrier(scope: .buffers)
 
+            let canBridgeMoE = lw.moe != nil && lw.moe?.coldStreamer == nil
+                && !QWMoEChain.coldTimingProxy && driver.mhcSplit != nil && B <= QWMHCSplitRouter.maxRows
+            let moeBridge = (canBridgeMoE ? blkMoe : nil).map {
+                (xRot32: $0.xRot32.slice(byteOffset: 0, count: B * H, dtype: .f32),
+                 xPlain32: $0.xPlain32.slice(byteOffset: 0, count: B * H, dtype: .f32),
+                 skipRot32: false)
+            }
             if let mhc = lw.mhc, let mhcStream = blkMhcStream, let mhcControls = blkMhcControls {
                 try driver.encodeMHCRouterNorm(
                     enc, stream: mhcStream, w: mhc.ffnW, b: mhc.ffnB,
-                    gamma: lw.ln2, controls: mhcControls, out: blkLn2,
-                    rows: B, mergeBranchOut: blkO16, moeBridge: nil
+                    gamma: lw.ln2, controls: mhcControls, out: ln2Rows,
+                    rows: B, mergeBranchOut: o16Rows, moeBridge: moeBridge
                 )
             } else {
                 try driver.encodeRMSNormResidualFast(
-                    enc, x: blkO16, gamma: lw.ln2, out: blkLn2, residual: blkX,
+                    enc, x: o16Rows, gamma: lw.ln2, out: ln2Rows, residual: xRows,
                     rows: B, rowParallel: false
                 )
             }
@@ -124,21 +154,24 @@ extension QWDSparkDrafter {
                 let prevEnc = enc
                 try QWMoEChain.encode(
                     enc: &enc, hal: hal, moe: moe, s: s,
-                    x16: blkLn2, dn32: blkDn32, dn16: blkDn16,
-                    rows: B, geometry: draftGeometry, cb: cb, skipOut32: true
+                    x16: ln2Rows, dn32: dn32Rows, dn16: dn16Rows,
+                    rows: B, geometry: draftGeometry,
+                    cb: cb, skipOut32: true,
+                    preBridgedF32: moeBridge.map { (plain: $0.xPlain32, rotated: $0.xRot32) }
                 )
                 if enc !== prevEnc { useResources(on: enc) }
             } else if let gu = lw.denseGateUp, let dn = lw.denseDown, let act16 = blkDenseAct16 {
+                let actRows = subRows ? act16.slice(byteOffset: 0, count: B * dn.k, dtype: .f16) : act16
                 try driver.gemmBatchedH16SwiGLU(
-                    enc, m: B, i: dn.k, k: H, x: blkLn2, wQ4: gu, out16: act16,
+                    enc, m: B, i: dn.k, k: H, x: ln2Rows, wQ4: gu, out16: actRows,
                     swigluClamp: draftGeometry.routedSwiGLUClamp(layer: i)
                 )
                 enc.memoryBarrier(scope: .buffers)
                 if dn.isRotated && !gu.isInt8NAX && !gu.isSWAR {
-                    driver.encodeFwht32Fast(enc, x: act16, count: B * dn.k)
+                    driver.encodeFwht32Fast(enc, x: actRows, count: B * dn.k)
                     enc.memoryBarrier(scope: .buffers)
                 }
-                try encodeMatrixProj(enc, driver: driver, m: B, n: H, k: dn.k, x: act16, w: dn, y16: blkDn16)
+                try encodeMatrixProj(enc, driver: driver, m: B, n: H, k: dn.k, x: actRows, w: dn, y16: dn16Rows)
             }
             enc.memoryBarrier(scope: .buffers)
 
@@ -146,31 +179,31 @@ extension QWDSparkDrafter {
                 if let _ = lw.mhc, let mhcStream = blkMhcStream, let mhcControls = blkMhcControls,
                    let cw = weights.mhcContractW, let cbW = weights.mhcContractB {
                     try driver.encodeMHCMerge(
-                        enc, stream: mhcStream, branchOut: blkDn16, controls: mhcControls,
-                        xOut: blkX, nextGamma: lw.ln2, nextNormOut: blkLn2,
+                        enc, stream: mhcStream, branchOut: dn16Rows, controls: mhcControls,
+                        xOut: xRows, nextGamma: lw.ln2, nextNormOut: ln2Rows,
                         rows: B, isLeave: false,
                         sinkhornIters: targetGeometry.mhcConfig?.iterations ?? 20, hasNextNorm: false
                     )
                     enc.memoryBarrier(scope: .buffers)
                     try driver.encodeMHCExitHead(
                         enc, stream: mhcStream, headW: cw, headB: cbW,
-                        normGamma: weights.finalNorm, outNorm: blkHeadHidden,
+                        normGamma: weights.finalNorm, outNorm: headHiddenRows,
                         rows: B, applyNorm: false
                     )
                 } else if let _ = lw.mhc, let mhcStream = blkMhcStream, let mhcControls = blkMhcControls {
                     try driver.encodeMHCMerge(
-                        enc, stream: mhcStream, branchOut: blkDn16, controls: mhcControls,
-                        xOut: blkHeadHidden, nextGamma: weights.finalNorm, nextNormOut: blkHeadNorm,
+                        enc, stream: mhcStream, branchOut: dn16Rows, controls: mhcControls,
+                        xOut: headHiddenRows, nextGamma: weights.finalNorm, nextNormOut: blkHeadNorm,
                         rows: B, isLeave: true,
                         sinkhornIters: targetGeometry.mhcConfig?.iterations ?? 20, hasNextNorm: false
                     )
                 } else {
                     try driver.encodeRMSNormResidualFast(
-                        enc, x: blkDn16, gamma: lw.ln2, out: blkLn2, residual: blkX,
+                        enc, x: dn16Rows, gamma: lw.ln2, out: ln2Rows, residual: xRows,
                         rows: B, rowParallel: false
                     )
                     enc.memoryBarrier(scope: .buffers)
-                    try QWVerifyWindow.encodeCopy(enc, hal: hal, source: blkX, destination: blkHeadHidden)
+                    try QWVerifyWindow.encodeCopy(enc, hal: hal, source: xRows, destination: headHiddenRows)
                 }
                 enc.memoryBarrier(scope: .buffers)
             }
@@ -225,52 +258,52 @@ extension QWDSparkDrafter {
         let yOut = rows < config.blockSize
             ? baseLogits.slice(byteOffset: 0, count: rows * vocab, dtype: .f32)
             : baseLogits
-        let cap = targetGeometry.finalLogitSoftcapping ?? 0.0
+        let logitScale = targetGeometry.logitOutputMultiplier
         if let dh = weights.draftHead {
             switch dh {
             case .quantized(let view):
                 if rows == 1 {
-                    if let hw = QWHeadWeight(
-                        blocks: view.blocks, n: view.n, k: view.k,
-                        bits: view.bits, groupSize: view.groupSize,
-                        isRotated: view.isRotated, isIncumbentContainer: view.isIncumbentContainer,
-                        isSHVQ: view.isSHVQ
-                    ) {
-                        try QWHead.encodeQ4g(enc, hal: hal, weight: hw, x: xIn, gs: gsIn, y: yOut, softcap: cap)
-                    } else {
-                        throw QWHeadError.badShape("invalid DSpark draft_head weight")
-                    }
+                    try QWHead.encodeQ4g(enc, hal: hal, weight: view, x: xIn, gs: gsIn, y: yOut,
+                                         softcap: 0.0, logitScale: logitScale)
                 } else {
                     try QWHead.encodeBatched(enc, hal: hal, view: view, x: xIn, gs: gsIn, y: yOut, m: rows,
-                                             preferNAX: rows >= 7, softcap: cap)
+                                             preferNAX: hal.caps.supportsSimdgroupMMA && rows >= 5,
+                                             softcap: 0.0, logitScale: logitScale)
                 }
             case .bf16(let w, let n, _):
                 try QWHead.encodeBF16(enc, hal: hal, w: w, x: xIn, y: yOut,
-                                      geometry: draftGeometry, M: rows, N: n, softcap: cap)
+                                      geometry: draftGeometry, M: rows, N: n,
+                                      softcap: 0.0, logitScale: logitScale)
             }
             return
         }
         switch driver.headStorage {
         case .q4g(let hw):
             if rows == 1 {
-                try driver.head.encode(enc, storage: driver.headStorage, x: xIn, gs: gsIn, y: yOut, softcap: cap)
+                try driver.head.encode(enc, storage: driver.headStorage, x: xIn, gs: gsIn, y: yOut,
+                                       softcap: 0.0, logitScale: logitScale)
             } else {
                 try QWHead.encodeBatched(enc, hal: hal, view: hw, x: xIn, gs: gsIn, y: yOut, m: rows,
-                                         preferNAX: rows >= 7, softcap: cap)
+                                         preferNAX: hal.caps.supportsSimdgroupMMA && rows >= 5,
+                                         softcap: 0.0, logitScale: logitScale)
             }
         case .bf16(let w):
             try QWHead.encodeBF16(enc, hal: hal, w: w, x: xIn, y: yOut,
-                                  geometry: targetGeometry, M: rows, N: vocab, softcap: cap)
+                                  geometry: targetGeometry, M: rows, N: vocab,
+                                  softcap: 0.0, logitScale: logitScale)
         case .f16(let w):
             try QWHead.encodeF16(enc, hal: hal, w: w, x: xIn, y: yOut,
-                                 geometry: targetGeometry, M: rows, N: vocab, softcap: cap)
+                                 geometry: targetGeometry, M: rows, N: vocab,
+                                 softcap: 0.0, logitScale: logitScale)
         }
     }
 
     func encodeGreedyMarkovSteps(
         _ enc: any MTLComputeCommandEncoder,
-        count: Int
+        count: Int,
+        computeConfidence: Bool? = nil
     ) throws {
+        let emitConf = computeConfidence ?? schedulerEnabled
         let sampleOff = config.sampleOffset
         let baseByteOff = sampleOff * weights.vocab * 4
         let baseSlice = baseLogits.slice(byteOffset: baseByteOff, count: count * weights.vocab, dtype: .f32)
@@ -294,7 +327,7 @@ extension QWDSparkDrafter {
             enc.setBytes(&mp, length: MemoryLayout<DSparkMarkovParams>.stride, index: 6)
             enc.dispatchThreadgroups(MTLSize(width: argmaxPartCount, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            if schedulerEnabled, weights.confidenceHead != nil {
+            if emitConf, weights.confidenceHead != nil {
                 encodeConfidenceDot(enc, stepIdx: j, hiddenRowIdx: sampleOff + j)
             }
             enc.memoryBarrier(scope: .buffers)
@@ -548,7 +581,8 @@ extension QWDSparkDrafter {
         }
         var encBlock = try makeProposeEncoder(blockCB)
         do {
-            try encodeBlockTrunk(&encBlock, cb: blockCB, driver: driver, slot: slot, pos0: pos0)
+            try encodeBlockTrunk(&encBlock, cb: blockCB, driver: driver, slot: slot, pos0: pos0,
+                                 trunkRows: headRows)
         } catch {
             encBlock.endEncoding()
             throw error
@@ -570,7 +604,8 @@ extension QWDSparkDrafter {
         let encMarkov = try makeProposeEncoder(markovCB)
         do {
             useResources(on: encMarkov)
-            try encodeGreedyMarkovSteps(encMarkov, count: draftLimit)
+            try encodeGreedyMarkovSteps(encMarkov, count: draftLimit,
+                                        computeConfidence: schedulerEnabled && journalBuffer == nil)
         } catch {
             encMarkov.endEncoding()
             throw error

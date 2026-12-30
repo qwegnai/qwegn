@@ -462,11 +462,14 @@ extension QWDFlashDrafter {
 
     private static func kvBQuantSpec(
         _ w: DFlashLinearWeight
-    ) -> (kind: UInt32, bits: UInt32, group: UInt32, sub2: Bool, slice: QWFPBufferSlice) {
+    ) throws -> (kind: UInt32, bits: UInt32, group: UInt32, sub2: Bool, slice: QWFPBufferSlice) {
         switch w {
         case .bf16(let bank):
             return (3, 16, 1, false, bank.weights)
         case .quant(let view):
+            if view.isInt8NAX || view.isSWAR {
+                throw QWDFlashError.state("DFlash MLA kv_b_proj does not support \(view.formatName)")
+            }
             let slice = QWFPBufferSlice(view.blocks)
             if view.isSHVQ {
                 let isSub2 = (view.bits == 1 || view.bits == 15)
@@ -575,7 +578,7 @@ extension QWDFlashDrafter {
 
             try encodeLinearMatmul(enc, weight: lw.qbProj, input: sc.qLat, output: sc.qFull, rows: M); bar()
 
-            let kvBSpec = Self.kvBQuantSpec(lw.kvBProj)
+            let kvBSpec = try Self.kvBQuantSpec(lw.kvBProj)
             var qbp = DFlashMLAQBMetalParams(
                 qHeads: UInt32(qHeads), nopeDim: UInt32(nopeDim), ropeDim: UInt32(ropeDim),
                 vHeadDim: UInt32(vDim), kvLoraRank: UInt32(kvLora), mRows: UInt32(M),

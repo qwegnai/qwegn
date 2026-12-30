@@ -218,5 +218,8 @@ final class FNPrefixCacheWiringTests: XCTestCase {
         XCTAssertLessThan(promiseDone.lowerBound, finishFinalize.lowerBound)
         XCTAssertLessThan(finishFinalize.lowerBound, postDecode.lowerBound)
         XCTAssertTrue(schedSrc.contains("job.session.deferredPrefixSave = nil"))
+
+        let trunkSrc = try Self.read("Sources/Runtime/QWEngine/Core/QWTrunkExecutor.swift")
+        XCTAssertTrue(trunkSrc.contains("var supportsInterleavedSolo: Bool { batchMaxSlots >= 2 }"))
     }
 }

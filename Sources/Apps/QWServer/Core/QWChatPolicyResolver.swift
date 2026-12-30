@@ -114,6 +114,12 @@ public enum QWChatPolicyResolver {
         "high": 4096, "xhigh": 8192, "max": 8192, "maximum": 8192, "deep": 8192,
     ]
 
+    private static let templateEffortSafetyCaps: [String: Int] = [
+        "low": 1024, "min": 1024, "minimal": 1024, "light": 1024, "fast": 1024, "quick": 1024,
+        "medium": 2048, "mid": 2048, "med": 2048, "normal": 2048,
+        "high": 6144, "xhigh": 10240, "max": 10240, "maximum": 10240, "deep": 10240,
+    ]
+
     public static func thinkingCap(forEffort raw: String?) -> Int? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !trimmed.isEmpty else {
@@ -270,22 +276,29 @@ public enum QWChatPolicyResolver {
     public static func resolveAutoSamplingBucket(
         from routeRes: QWRouteTurnResult,
         hasTools: Bool,
-        confidenceThreshold: Double = 0.70
+        confidenceThreshold: Double = 0.70,
+        baseTemperature: Double? = nil
     ) -> AutoSamplingBucket? {
         guard routeRes.mode != .off else { return nil }
         guard routeRes.confidence >= confidenceThreshold else { return nil }
+        if let base = baseTemperature, base <= 0.0 || base >= 0.8 {
+            return nil
+        }
         let dom = routeRes.domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let diff = routeRes.difficulty.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let raw: AutoSamplingBucket
         if hasTools || dom == "code" || dom == "math" || dom == "tool" {
-            return AutoSamplingBucket(temperature: 0.2, topP: 0.95, label: "precise")
+            raw = AutoSamplingBucket(temperature: 0.2, topP: 0.95, label: "precise")
+        } else if dom == "creative" {
+            raw = AutoSamplingBucket(temperature: 0.8, topP: 0.95, label: "creative")
+        } else if diff == "deep" {
+            raw = AutoSamplingBucket(temperature: 0.5, topP: 0.95, label: "reasoning")
+        } else {
+            raw = AutoSamplingBucket(temperature: 0.4, topP: 0.95, label: "balanced")
         }
-        if dom == "creative" {
-            return AutoSamplingBucket(temperature: 0.8, topP: 0.95, label: "creative")
-        }
-        if diff == "deep" {
-            return AutoSamplingBucket(temperature: 0.5, topP: 0.95, label: "reasoning")
-        }
-        return AutoSamplingBucket(temperature: 0.4, topP: 0.95, label: "balanced")
+        guard let base = baseTemperature else { return raw }
+        let floor = min(base, (base * 0.7 * 100.0).rounded() / 100.0)
+        return AutoSamplingBucket(temperature: max(raw.temperature, floor), topP: raw.topP, label: raw.label)
     }
 
     public static func normalizeReasoningEffort(
@@ -360,12 +373,22 @@ public enum QWChatPolicyResolver {
         return defaultValue
     }
 
-    public static func reservedThinkingBudget(maxNewTokens: Int, clampedFallback: Bool = false) -> Int? {
+    public static func reservedThinkingBudget(
+        maxNewTokens: Int,
+        clampedFallback: Bool = false,
+        hasActiveTools: Bool = false
+    ) -> Int? {
         let maxNew = max(0, maxNewTokens)
         if maxNew <= 32 {
             return clampedFallback ? max(1, maxNew / 2) : nil
         }
-        return max(16, maxNew - min(256, max(16, maxNew / 4)))
+        let reserve: Int
+        if (hasActiveTools && maxNew >= 2048) || maxNew >= 4096 {
+            reserve = min(2048, max(1024, maxNew / 8))
+        } else {
+            reserve = min(256, max(16, maxNew / 4))
+        }
+        return max(16, maxNew - reserve)
     }
 
     public static func resolveThinkingPolicy(
@@ -374,26 +397,30 @@ public enum QWChatPolicyResolver {
         defaultMaxTokens: Int,
         modelMaxLength: Int? = nil,
         overrideMaxNewTokens: Int? = nil,
-        templateHandlesReasoningEffort: Bool = false
+        templateHandlesReasoningEffort: Bool = false,
+        defaultReasoningEffort: String? = nil
     ) -> QWChatThinkingPolicy {
         guard effectiveEnableThinking(for: request, defaultValue: defaultEnableThinking) else {
             return QWChatThinkingPolicy(shouldThink: false, thinkingBudget: nil)
         }
         let fmtType = request.responseFormatType
         let isJsonFormat = fmtType == "json_object" || fmtType == "json_schema"
+        let hasActiveTools = !(request.allActiveTools?.isEmpty ?? true) && !request.isToolChoiceNone
         let maxNew = max(
             0,
             overrideMaxNewTokens ?? request.maxTokens ?? request.maxCompletionTokens ?? modelMaxLength ?? defaultMaxTokens
         )
-        let reserved = reservedThinkingBudget(maxNewTokens: maxNew)
-        if request.reasoningBudget == nil,
-           !templateHandlesReasoningEffort,
-           let raw = request.rawReasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           let cap = effortThinkingCaps[raw] {
-            let budget = reserved.map { min(cap, $0) } ?? max(1, min(cap, maxNew / 2))
-            return QWChatThinkingPolicy(shouldThink: true, thinkingBudget: budget)
+        let reserved = reservedThinkingBudget(maxNewTokens: maxNew, hasActiveTools: hasActiveTools)
+        if request.reasoningBudget == nil && reserved == nil && !request.hasExplicitThinkingSetting && !isJsonFormat {
+            return QWChatThinkingPolicy(shouldThink: false, thinkingBudget: nil)
         }
         if request.reasoningBudget == nil {
+            let effortSource = request.rawReasoningEffort ?? (templateHandlesReasoningEffort ? defaultReasoningEffort : nil)
+            if let raw = effortSource?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               let cap = templateHandlesReasoningEffort ? templateEffortSafetyCaps[raw] : effortThinkingCaps[raw] {
+                let budget = reserved.map { min(cap, $0) } ?? max(1, min(cap, maxNew / 2))
+                return QWChatThinkingPolicy(shouldThink: true, thinkingBudget: budget)
+            }
             if !request.hasExplicitThinkingSetting || isJsonFormat {
                 if let reserved {
                     return QWChatThinkingPolicy(shouldThink: true, thinkingBudget: reserved)
@@ -416,7 +443,8 @@ public enum QWChatPolicyResolver {
         supportsThinkingTags: Bool,
         thinkingExplicitlyDisabled: Bool = false,
         overrideMaxNewTokens: Int? = nil,
-        templateHandlesReasoningEffort: Bool = false
+        templateHandlesReasoningEffort: Bool = false,
+        defaultReasoningEffort: String? = nil
     ) -> QWChatStreamPolicy {
         let hasActiveTools = !(request.allActiveTools?.isEmpty ?? true) && !request.isToolChoiceNone
         let fmtType = request.responseFormatType
@@ -427,7 +455,8 @@ public enum QWChatPolicyResolver {
             defaultMaxTokens: defaultMaxTokens,
             modelMaxLength: modelMaxLength,
             overrideMaxNewTokens: overrideMaxNewTokens,
-            templateHandlesReasoningEffort: templateHandlesReasoningEffort
+            templateHandlesReasoningEffort: templateHandlesReasoningEffort,
+            defaultReasoningEffort: defaultReasoningEffort
         )
         let shouldThink = thinking.shouldThink && supportsThinkingTags && !thinkingExplicitlyDisabled
         let thinkingBudget = (supportsThinkingTags && !thinkingExplicitlyDisabled) ? thinking.thinkingBudget : nil
@@ -563,25 +592,31 @@ public enum QWChatPolicyResolver {
         vocabularySize: Int,
         supportsTokenConstraints: Bool
     ) -> (any QWTokenConstraint)? {
-        let fmtType = request.responseFormatType
-        let isJsonFormat = fmtType == "json_schema" || fmtType == "json_object"
         if !didHealPeel, prepared.shouldThink, request.reasoningBudget == nil,
-           (!request.hasExplicitThinkingSetting || isJsonFormat),
            clampedMaxNew < requestedMaxNew,
-           let clampedBudget = reservedThinkingBudget(maxNewTokens: clampedMaxNew, clampedFallback: true),
-           let constraint = makeThinkingBudgetConstraint(
-               maxThinkingTokens: clampedBudget,
-               endThinkTokenId: prepared.endThinkTokenId,
-               endThinkCloseTag: prepared.endThinkCloseTag,
-               startsInThinking: prepared.startsInThinking,
-               openThinkTokenId: prepared.openThinkTokenId,
-               vocabularySize: vocabularySize,
-               tokenizer: tokenizer,
-               supportsTokenConstraints: supportsTokenConstraints,
-               inner: prepared.innerConstraint,
-               emitPostEndThinkNewlines: prepared.innerConstraint == nil
+           let clampedBudget = reservedThinkingBudget(
+               maxNewTokens: clampedMaxNew,
+               clampedFallback: true,
+               hasActiveTools: prepared.hasActiveTools
            ) {
-            return constraint
+            if let existing = prepared.thinkingBudget, clampedBudget >= existing {
+                return healConstraint
+            }
+            let effectiveBudget = prepared.thinkingBudget.map { min($0, clampedBudget) } ?? clampedBudget
+            if let constraint = makeThinkingBudgetConstraint(
+                maxThinkingTokens: effectiveBudget,
+                endThinkTokenId: prepared.endThinkTokenId,
+                endThinkCloseTag: prepared.endThinkCloseTag,
+                startsInThinking: prepared.startsInThinking,
+                openThinkTokenId: prepared.openThinkTokenId,
+                vocabularySize: vocabularySize,
+                tokenizer: tokenizer,
+                supportsTokenConstraints: supportsTokenConstraints,
+                inner: prepared.innerConstraint,
+                emitPostEndThinkNewlines: prepared.innerConstraint == nil
+            ) {
+                return constraint
+            }
         }
         return healConstraint
     }
@@ -648,7 +683,8 @@ public enum QWChatPolicyResolver {
         totalPromptTokens: Int? = nil,
         firstVisualTokenOffset: Int,
         isConstrainedJson: Bool,
-        hasExplicitSeed: Bool
+        hasExplicitSeed: Bool,
+        isGreedy: Bool = false
     ) -> QWChatCachePolicy {
         let usePrefixCache = request.effectiveCachePrompt
         let cacheSalt = request.effectiveCacheSalt
@@ -661,7 +697,7 @@ public enum QWChatPolicyResolver {
         } else {
             retainPrefixLength = nil
         }
-        let exactSpeculation = isConstrainedJson || hasExplicitSeed || request.effectiveExactSpeculation
+        let exactSpeculation = isConstrainedJson || hasExplicitSeed || isGreedy || request.effectiveExactSpeculation
         return QWChatCachePolicy(
             usePrefixCache: usePrefixCache,
             cacheSalt: cacheSalt,

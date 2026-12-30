@@ -481,7 +481,6 @@ final class QWDSparkDrafter: @unchecked Sendable {
             _ = try hal.pipeline(name)
         }
         try warm("qwg_fwht32_f16")
-        try warm("qwg_multimax_f32")
         try warm("qwg_gemv_q4g_dx_h16_t4")
         for specName in [
             "qwg_spec_stats", "qwg_spec_stats_fin", "qwg_spec_collect_trunc",
@@ -679,6 +678,7 @@ final class QWDSparkDrafter: @unchecked Sendable {
             throw QWEngineDriverError.state("DSpark draftLimit must be >= 1")
         }
         let B = config.blockSize
+        let trunkRows = activeTrunkRows(forDraftLimit: draftLimit)
         let pPtr = promptToksBuf.contents().assumingMemoryBound(to: Int32.self)
         let seqPtr = tokSeqBuf.contents().assumingMemoryBound(to: Int32.self)
         pPtr[0] = Int32(anchorToken)
@@ -690,13 +690,13 @@ final class QWDSparkDrafter: @unchecked Sendable {
         seqPtr[B] = 0
 
         if driver.mtpDeviceEmbedding == nil, let copyEmbedRow {
-            for r in 0..<B {
+            for r in 0..<trunkRows {
                 let rowVal = blkX.slice(byteOffset: r * weights.hidden * 2, count: weights.hidden, dtype: .f16)
                 try copyEmbedRow(Int(pPtr[r]), rowVal)
             }
         }
 
-        let headRows = (config.sampleOffset == 0) ? draftLimit : B
+        let headRows = trunkRows
         if Self.stageProfileEnabled {
             let profiled = try encodeGreedyProfiledCBs(
                 driver: driver, slot: slot, pos0: pos0, draftLimit: draftLimit,
@@ -713,8 +713,8 @@ final class QWDSparkDrafter: @unchecked Sendable {
         var enc = try makeProposeEncoder(cb)
         do {
             try encodeBlockAndBaseLogits(&enc, cb: cb, driver: driver, slot: slot, pos0: pos0,
-                                         headRows: headRows)
-            try encodeGreedyMarkovSteps(enc, count: draftLimit)
+                                         trunkRows: trunkRows, headRows: headRows)
+            try encodeGreedyMarkovSteps(enc, count: draftLimit, computeConfidence: schedulerEnabled && journalBuffer == nil)
         } catch {
             enc.endEncoding()
             throw error

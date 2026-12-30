@@ -595,7 +595,9 @@ METAL_FUNC void qw_moe_down_shared_combine_w4a8_impl(
 {
     const uint n0 = tg.x * 16u;
     if (n0 >= N) return;
-    const uint t = tg.y;
+    const uint numGroups = (E >> 11u) & 0x1Fu;
+    const uint t = (numGroups > 0u) ? (tg.y / numGroups) : tg.y;
+    const uint targetGroup = (numGroups > 0u) ? (tg.y % numGroups) : 0u;
     const uint routes = E & 0xFFu;
     const uint residentE = (E >> 16u) & 0x3FFFu;
     const uint filterMode = E >> 30u;
@@ -614,62 +616,35 @@ METAL_FUNC void qw_moe_down_shared_combine_w4a8_impl(
     const uint fn = ((qid & 2u) | (lane & 1u)) * 4u;
 
     float acc0 = 0.0f, acc1 = 0.0f;
-    if (routes >= 4u) {
-        // Hoist route weight `wk` outside the K-group loop and reuse the prefetched G64/G128 dot helper.
+    if (routes >= 4u || routeOutput) {
         for (uint r = sgi; r < routes; r += 4u) {
             const int rawExpSigned = ids[t * routes + r];
             if (rawExpSigned < 0) continue;
-            const uint rawExpert = uint(rawExpSigned) & 0xFFFFu;
+            const uint rawExpUnsigned = uint(rawExpSigned);
+            if (numGroups > 0u && ((rawExpUnsigned >> 16u) & 0x7Fu) != targetGroup) continue;
+            const uint rawExpert = rawExpUnsigned & 0xFFFFu;
             const bool isCold = (residentE > 0u) && (rawExpert >= residentE);
             if ((filterMode == 1u && isCold) || (filterMode == 2u && !isCold)) continue;
             const float wk = routeOutput ? 1.0f : weights[t * routes + r];
-            if (wk == 0.0f) continue;
+            if (!routeOutput && wk == 0.0f) continue;
 
             const uint expert = isCold ? (rawExpert - residentE) : rawExpert;
             device const Tile16_IntNAX<BITS, SUBS>* wRow =
                 (isCold ? coldW : W) + size_t(expert) * expTiles + size_t(tileIdx) * Kg;
-            device const float* xRow = x + size_t(tokenIndexedX ? t : (t * routes + r)) * K + fn;
-            float r0 = 0.0f, r1 = 0.0f;
-            if constexpr (SUBS == 2u || SUBS == 4u) {
-                uint4 w8[SUBS]; uint2 w4[SUBS];
-                #pragma unroll
-                for (uint s = 0u; s < SUBS; ++s) {
-                    if constexpr (BITS == 8u) w8[s] = wRow[0].qs[s][lane];
-                    else w4[s] = wRow[0].qs[s][lane];
-                }
-                half2 sb0 = wRow[0].sb[fm], sb1 = wRow[0].sb[fm + 8u];
-                _Pragma("clang loop unroll(disable)")
-                for (uint g = 0u; g < Kg; ++g) {
-                    uint4 nw8[SUBS]; uint2 nw4[SUBS];
-                    half2 nsb0 = sb0, nsb1 = sb1;
-                    if ((g + 1u) < Kg) {
-                        #pragma unroll
-                        for (uint s = 0u; s < SUBS; ++s) {
-                            if constexpr (BITS == 8u) nw8[s] = wRow[g + 1u].qs[s][lane];
-                            else nw4[s] = wRow[g + 1u].qs[s][lane];
-                        }
-                        nsb0 = wRow[g + 1u].sb[fm]; nsb1 = wRow[g + 1u].sb[fm + 8u];
-                    }
-                    float dot0 = 0.0f, dot1 = 0.0f, xSum = 0.0f;
-                    device const float* xf = xRow + size_t(g) * GRP;
-                    #pragma unroll
-                    for (uint s = 0u; s < SUBS; ++s) {
-                        qw_moe_w4a16_accum_sub<BITS, SUBS>(w8[s], w4[s], xf + (s << 5u), dot0, dot1, xSum);
-                    }
-                    qw_moe_w4a16_fold_sb<BITS>(dot0, dot1, xSum, sb0, sb1, r0, r1);
-                    #pragma unroll
-                    for (uint s = 0u; s < SUBS; ++s) { w8[s] = nw8[s]; w4[s] = nw4[s]; }
-                    sb0 = nsb0; sb1 = nsb1;
+            device const float* xRow = x + size_t(tokenIndexedX ? t : (t * routes + r)) * K;
+            const float2 r01 = qw_moe_w4a16_tile16_dot_slice<BITS, SUBS>(wRow, xRow, 0u, Kg, lane, fm, fn);
+            if (routeOutput) {
+                if (fn == 0u) {
+                    const size_t rBase = size_t(t * routes + r) * N;
+                    if (n0 + fm < N) out[rBase + n0 + fm] = r01.x;
+                    if (n0 + fm + 8u < N) out[rBase + n0 + fm + 8u] = r01.y;
                 }
             } else {
-                _Pragma("clang loop unroll(disable)")
-                for (uint g = 0u; g < Kg; ++g) {
-                    qw_moe_w4a16_tile16_group_acc<BITS, SUBS>(wRow + g, xRow + size_t(g) * GRP, lane, fm, r0, r1);
-                }
+                acc0 = fma(wk, r01.x, acc0);
+                acc1 = fma(wk, r01.y, acc1);
             }
-            acc0 = fma(wk, r0, acc0);
-            acc1 = fma(wk, r1, acc1);
         }
+        if (routeOutput) return;
     } else {
         const uint totalWork = routes * Kg;
         for (uint work = sgi; work < totalWork; work += 4u) {
@@ -677,10 +652,12 @@ METAL_FUNC void qw_moe_down_shared_combine_w4a8_impl(
             const uint g = work - r * Kg;
             const int rawExpSigned = ids[t * routes + r];
             if (rawExpSigned < 0) continue;
-            const uint rawExpert = uint(rawExpSigned) & 0xFFFFu;
+            const uint rawExpUnsigned = uint(rawExpSigned);
+            if (numGroups > 0u && ((rawExpUnsigned >> 16u) & 0x7Fu) != targetGroup) continue;
+            const uint rawExpert = rawExpUnsigned & 0xFFFFu;
             const bool isCold = (residentE > 0u) && (rawExpert >= residentE);
             if ((filterMode == 1u && isCold) || (filterMode == 2u && !isCold)) continue;
-            const float wk = routeOutput ? 1.0f : weights[t * routes + r];
+            const float wk = weights[t * routes + r];
             if (wk == 0.0f) continue;
 
             const uint expert = isCold ? (rawExpert - residentE) : rawExpert;
@@ -692,18 +669,20 @@ METAL_FUNC void qw_moe_down_shared_combine_w4a8_impl(
             acc0 = fma(wk, r0, acc0);
             acc1 = fma(wk, r1, acc1);
         }
+        acc0 += simd_shuffle_xor(acc0, ushort(1));
+        acc0 += simd_shuffle_xor(acc0, ushort(8));
+        acc1 += simd_shuffle_xor(acc1, ushort(1));
+        acc1 += simd_shuffle_xor(acc1, ushort(8));
     }
-    acc0 += simd_shuffle_xor(acc0, ushort(1));
-    acc0 += simd_shuffle_xor(acc0, ushort(8));
-    acc1 += simd_shuffle_xor(acc1, ushort(1));
-    acc1 += simd_shuffle_xor(acc1, ushort(8));
     if (fn == 0u) {
         tgSum[sgi * 16u + fm] = acc0;
         tgSum[sgi * 16u + fm + 8u] = acc1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sgi == 0u && fn == 0u) {
-        const float gVal = skipShared ? 0.0f : gate[t];
+        const uint outRow = (numGroups > 0u) ? tg.y : t;
+        const bool effSkip = skipShared || (numGroups > 0u);
+        const float gVal = (filterMode == 2u || effSkip) ? 0.0f : gate[t];
         const uint cols[2] = {n0 + fm, n0 + fm + 8u};
         const uint offs[2] = {fm, fm + 8u};
         for (uint i = 0u; i < 2u; ++i) {
@@ -711,11 +690,13 @@ METAL_FUNC void qw_moe_down_shared_combine_w4a8_impl(
             if (col >= N) continue;
             const uint o = offs[i];
             float val = tgSum[o] + tgSum[16u + o] + tgSum[32u + o] + tgSum[48u + o];
-            if (!skipShared) {
+            const size_t idx = size_t(outRow) * N + col;
+            if (filterMode == 2u) {
+                val = val + out[idx];
+            } else if (!effSkip) {
 #pragma clang fp contract(off)
-                val = val + (gVal * shared[size_t(t) * N + col]);
+                val = val + (gVal * shared[idx]);
             }
-            const size_t idx = size_t(t) * N + col;
             out[idx] = val;
             if (writeOut16) {
                 if (outBF16) ((device bfloat*)out16)[idx] = qwg_moe_f32_to_bf16(val);

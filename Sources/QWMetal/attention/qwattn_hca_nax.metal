@@ -8,6 +8,7 @@
 #include "mlx/backend/metal/kernels/steel/defines.h"
 #include "mlx/backend/metal/kernels/steel/utils/integral_constant.h"
 #include "mlx/backend/metal/kernels/steel/gemm/nax.h"
+#include "qw_geometry_constants.metalh"
 using namespace metal;
 using namespace mlx::steel;
 
@@ -49,29 +50,73 @@ struct DSparkNAXAttnParams {
 typedef BaseNAXFrag::dtype_frag_t<half>  hca_hfrag;
 typedef BaseNAXFrag::dtype_frag_t<float> hca_ffrag;
 
-static inline size_t qw_hca_nax_comp_row_bytes(uint hd, uint kvMode) {
-    if (kvMode == 1u) return (size_t)hd + (size_t)(hd >> 5u) * 2u;
-    if (kvMode == 2u) return (size_t)(hd >> 1u) + (size_t)(hd >> 5u) * 4u;
-    return (size_t)hd * 2u;
+template <uint KV_MODE>
+METAL_FUNC size_t qw_hca_nax_comp_row_bytes_t(uint hd) {
+    if constexpr (KV_MODE == 1u) return (size_t)hd + (size_t)(hd >> 5u) * 2u;
+    else if constexpr (KV_MODE == 2u) return (size_t)(hd >> 1u) + (size_t)(hd >> 5u) * 4u;
+    else return (size_t)hd * 2u;
 }
 
-static inline half4 qw_hca_nax_load_comp4(device const char* row, uint col, uint hd, uint kvMode) {
-    if (kvMode == 1u) {
+template <uint KV_MODE>
+METAL_FUNC half4 qw_hca_nax_load_comp4_t(device const char* row, uint col, uint hd) {
+    if constexpr (KV_MODE == 1u) {
         const char4 q = *(device const char4*)(row + col);
         const half sc = *(device const half*)(row + hd + (col >> 5u) * 2u);
         return half4(q) * sc;
-    }
-    if (kvMode == 2u) {
+    } else if constexpr (KV_MODE == 2u) {
         const uchar2 b = *(device const uchar2*)(row + (col >> 1u));
         const half2 sb = *(device const half2*)(row + (hd >> 1u) + (col >> 5u) * 4u);
         const half4 q = half4(half(b.x & 0x0Fu), half(b.x >> 4u), half(b.y & 0x0Fu), half(b.y >> 4u));
         return fma(q, half4(sb.x), half4(sb.y));
+    } else {
+        return *(device const half4*)(row + col * 2u);
     }
-    return *(device const half4*)(row + col * 2u);
+}
+
+METAL_FUNC hca_hfrag qw_hca_nax_load_qf(
+    device const half* q0, uint h0, uint qHeads, short sm, short d
+) {
+    hca_hfrag qfd;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 2; i++) {
+        const bool validH = (h0 + uint(sm + i * 8)) < qHeads;
+        const half4 v = validH ? *(device const half4*)(q0 + (size_t)i * 8u * HCA_NAX_DIM + d * 16)
+                               : half4(0.0h);
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; j++) qfd[i * 4 + j] = v[j];
+    }
+    return qfd;
+}
+
+template <uint KV_MODE>
+METAL_FUNC hca_hfrag qw_hca_nax_load_kf(
+    device const char* r0, device const char* r1,
+    uint compMask, short f, uint dimCol, short d
+) {
+    hca_hfrag kfd;
+    device const char* rows[2] = {r0, r1};
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 2; i++) {
+        half4 v = half4(0.0h);
+        if (rows[i]) {
+            if constexpr (KV_MODE > 0u) {
+                if ((compMask & (1u << uint(f * 2 + i))) != 0u) {
+                    v = qw_hca_nax_load_comp4_t<KV_MODE>(rows[i], dimCol + uint(d) * 16u, HCA_NAX_DIM);
+                } else {
+                    v = *(device const half4*)(((device const half*)rows[i]) + d * 16);
+                }
+            } else {
+                v = *(device const half4*)(((device const half*)rows[i]) + d * 16);
+            }
+        }
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; j++) kfd[i * 4 + j] = v[j];
+    }
+    return kfd;
 }
 
 // Grid: (T, (qHeads + 31) / 32, nSplit) or prefill ((qHeads + 31) / 32, T, 1), TG: (256, 1, 1).
-template <bool DSPARK_SWA = false>
+template <bool DSPARK_SWA = false, uint KV_MODE = 0u>
 METAL_FUNC void qw_hca_attn_nax_run(
     device const half*     qUpGate,
     device const char*     compKV,
@@ -111,8 +156,8 @@ METAL_FUNC void qw_hca_attn_nax_run(
         slots = nCompSlots + ((pos + 1u) - swaStart);
     }
     const bool hasSink = (p.hasSink & 1u) != 0u;
-    const uint kvMode = DSPARK_SWA ? 0u : ((p.hasSink >> 8u) & 3u);
-    const size_t compRowBytes = qw_hca_nax_comp_row_bytes(HCA_NAX_DIM, kvMode);
+    constexpr uint EFF_KV = DSPARK_SWA ? 0u : KV_MODE;
+    const size_t compRowBytes = qw_hca_nax_comp_row_bytes_t<EFF_KV>(HCA_NAX_DIM);
     const float scale2 = rsqrt(float(HCA_NAX_DIM)) * 1.4426950408889634f;
 
     uint sBegin = 0u, sEnd = slots;
@@ -125,23 +170,8 @@ METAL_FUNC void qw_hca_attn_nax_run(
     const short2 sc = BaseNAXFrag::get_coord();
     const short sm = sc.y, sn = sc.x;
     const uint dimCol = sg_d * HCA_NAX_DSG + uint(sn);
-
-    hca_hfrag qf[8];
-    {
-        device const half* q0 = qUpGate + (size_t)t * p.qUpStride
-            + (size_t)(h0 + uint(sm)) * HCA_NAX_DIM + dimCol;
-        STEEL_PRAGMA_UNROLL
-        for (short d = 0; d < 8; d++) {
-            STEEL_PRAGMA_UNROLL
-            for (short i = 0; i < 2; i++) {
-                const bool validH = (h0 + uint(sm + i * 8)) < p.qHeads;
-                const half4 v = validH ? *(device const half4*)(q0 + (size_t)i * 8u * HCA_NAX_DIM + d * 16)
-                                       : half4(0.0h);
-                STEEL_PRAGMA_UNROLL
-                for (short j = 0; j < 4; j++) qf[d][i * 4 + j] = v[j];
-            }
-        }
-    }
+    device const half* q0 = qUpGate + (size_t)t * p.qUpStride
+        + (size_t)(h0 + uint(sm)) * HCA_NAX_DIM + dimCol;
 
     hca_ffrag oacc[8];
     STEEL_PRAGMA_UNROLL
@@ -164,53 +194,50 @@ METAL_FUNC void qw_hca_attn_nax_run(
 
     device const int* rowList = DSPARK_SWA ? nullptr : (blockList + (size_t)t * p.listStride);
     for (uint s0 = sBegin; s0 < sEnd; s0 += HCA_NAX_BK) {
-        hca_hfrag kf[2][8];
+        device const char* rowPtrs[2][2];
+        uint compMask = 0u;
         STEEL_PRAGMA_UNROLL
         for (short f = 0; f < 2; f++) {
             STEEL_PRAGMA_UNROLL
             for (short i = 0; i < 2; i++) {
                 const uint slot = s0 + uint(f * 16 + sm + i * 8);
-                device const half* src = nullptr;
-                device const char* compRow = nullptr;
+                device const char* ptr = nullptr;
                 if (slot < sEnd) {
                     if constexpr (DSPARK_SWA) {
                         if (slot < nCompSlots) {
                             const uint ringIdx = (swaStart + slot) % p.ringMask;
-                            src = ((device const half*)compKV) + (size_t)ringIdx * HCA_NAX_DIM + dimCol;
+                            ptr = (device const char*)(((device const half*)compKV) + (size_t)ringIdx * HCA_NAX_DIM + dimCol);
                         } else {
-                            src = swaKV + (size_t)(slot - nCompSlots) * HCA_NAX_DIM + dimCol;
+                            ptr = (device const char*)(swaKV + (size_t)(slot - nCompSlots) * HCA_NAX_DIM + dimCol);
                         }
                     } else if (slot < nCompSlots) {
                         const int rawC = sparseComp ? rowList[slot] : int(slot);
                         if (rawC >= 0) {
                             const uint cIdx = uint(rawC);
-                            if (kvMode == 0u) {
-                                src = ((device const half*)compKV) + (size_t)cIdx * HCA_NAX_DIM + dimCol;
+                            if constexpr (EFF_KV == 0u) {
+                                ptr = (device const char*)(((device const half*)compKV) + (size_t)cIdx * HCA_NAX_DIM + dimCol);
                             } else {
-                                compRow = compKV + (size_t)cIdx * compRowBytes;
+                                ptr = compKV + (size_t)cIdx * compRowBytes;
+                                compMask |= (1u << uint(f * 2 + i));
                             }
                         }
                     } else {
                         const uint swaPos = swaStart + (slot - nCompSlots);
-                        src = swaKV + (size_t)(swaPos & p.ringMask) * HCA_NAX_DIM + dimCol;
+                        ptr = (device const char*)(swaKV + (size_t)(swaPos & p.ringMask) * HCA_NAX_DIM + dimCol);
                     }
                 }
-                STEEL_PRAGMA_UNROLL
-                for (short d = 0; d < 8; d++) {
-                    const half4 v = src ? *(device const half4*)(src + d * 16)
-                        : (compRow ? qw_hca_nax_load_comp4(compRow, dimCol + uint(d) * 16u, HCA_NAX_DIM, kvMode)
-                                   : half4(0.0h));
-                    STEEL_PRAGMA_UNROLL
-                    for (short j = 0; j < 4; j++) kf[f][d][i * 4 + j] = v[j];
-                }
+                rowPtrs[f][i] = ptr;
             }
         }
 
         hca_ffrag s[2] = {hca_ffrag(0.0f), hca_ffrag(0.0f)};
-        STEEL_PRAGMA_UNROLL
+        STEEL_PRAGMA_NO_UNROLL
         for (short d = 0; d < 8; d++) {
-            BaseNAXFrag::mma(s[0], s[1], qf[d], metal::false_type{},
-                             kf[0][d], kf[1][d], metal::true_type{});
+            const hca_hfrag qfd = qw_hca_nax_load_qf(q0, h0, p.qHeads, sm, d);
+            const hca_hfrag kf0 = qw_hca_nax_load_kf<EFF_KV>(rowPtrs[0][0], rowPtrs[0][1], compMask, 0, dimCol, d);
+            const hca_hfrag kf1 = qw_hca_nax_load_kf<EFF_KV>(rowPtrs[1][0], rowPtrs[1][1], compMask, 1, dimCol, d);
+            BaseNAXFrag::mma(s[0], s[1], qfd, metal::false_type{},
+                             kf0, kf1, metal::true_type{});
         }
         if (s0 > sBegin) threadgroup_barrier(mem_flags::mem_threadgroup);
         STEEL_PRAGMA_UNROLL
@@ -274,12 +301,30 @@ METAL_FUNC void qw_hca_attn_nax_run(
         }
 
         // Gathered K frags are reused directly as the V operand (K = V).
-        STEEL_PRAGMA_UNROLL
+        STEEL_PRAGMA_NO_UNROLL
         for (short f = 0; f < 2; f++) {
-            STEEL_PRAGMA_UNROLL
-            for (short pr = 0; pr < 4; pr++) {
-                BaseNAXFrag::mma(oacc[2 * pr], oacc[2 * pr + 1], pf[f], metal::false_type{},
-                                 kf[f][2 * pr], kf[f][2 * pr + 1], metal::false_type{});
+            const hca_hfrag pff = (f == 0) ? pf[0] : pf[1];
+            device const char* r0 = (f == 0) ? rowPtrs[0][0] : rowPtrs[1][0];
+            device const char* r1 = (f == 0) ? rowPtrs[0][1] : rowPtrs[1][1];
+            {
+                const hca_hfrag kfA = qw_hca_nax_load_kf<EFF_KV>(r0, r1, compMask, f, dimCol, 0);
+                const hca_hfrag kfB = qw_hca_nax_load_kf<EFF_KV>(r0, r1, compMask, f, dimCol, 1);
+                BaseNAXFrag::mma(oacc[0], oacc[1], pff, metal::false_type{}, kfA, kfB, metal::false_type{});
+            }
+            {
+                const hca_hfrag kfA = qw_hca_nax_load_kf<EFF_KV>(r0, r1, compMask, f, dimCol, 2);
+                const hca_hfrag kfB = qw_hca_nax_load_kf<EFF_KV>(r0, r1, compMask, f, dimCol, 3);
+                BaseNAXFrag::mma(oacc[2], oacc[3], pff, metal::false_type{}, kfA, kfB, metal::false_type{});
+            }
+            {
+                const hca_hfrag kfA = qw_hca_nax_load_kf<EFF_KV>(r0, r1, compMask, f, dimCol, 4);
+                const hca_hfrag kfB = qw_hca_nax_load_kf<EFF_KV>(r0, r1, compMask, f, dimCol, 5);
+                BaseNAXFrag::mma(oacc[4], oacc[5], pff, metal::false_type{}, kfA, kfB, metal::false_type{});
+            }
+            {
+                const hca_hfrag kfA = qw_hca_nax_load_kf<EFF_KV>(r0, r1, compMask, f, dimCol, 6);
+                const hca_hfrag kfB = qw_hca_nax_load_kf<EFF_KV>(r0, r1, compMask, f, dimCol, 7);
+                BaseNAXFrag::mma(oacc[6], oacc[7], pff, metal::false_type{}, kfA, kfB, metal::false_type{});
             }
         }
     }
@@ -322,8 +367,17 @@ kernel void qwg_hca_attn_nax(
 ) {
     if (tg.x >= p.T || tg.y * 32u >= p.qHeads) return;
     threadgroup float sPart[2u * 4u * 16u * 32u];
-    qw_hca_attn_nax_run(qUpGate, compKV, swaKV, blockList, blockCount, attnSink, outBuf, partML, p,
-                        tg.x, tg.y * 32u, tg.z, ntg.z, sg, lane, sPart);
+    const uint effKV = (QW_KV_MODE_SPEC < 3u) ? QW_KV_MODE_SPEC : ((p.hasSink >> 8u) & 3u);
+    if (effKV == 0u) {
+        qw_hca_attn_nax_run<false, 0u>(qUpGate, compKV, swaKV, blockList, blockCount, attnSink, outBuf, partML, p,
+                                       tg.x, tg.y * 32u, tg.z, ntg.z, sg, lane, sPart);
+    } else if (effKV == 1u) {
+        qw_hca_attn_nax_run<false, 1u>(qUpGate, compKV, swaKV, blockList, blockCount, attnSink, outBuf, partML, p,
+                                       tg.x, tg.y * 32u, tg.z, ntg.z, sg, lane, sPart);
+    } else {
+        qw_hca_attn_nax_run<false, 2u>(qUpGate, compKV, swaKV, blockList, blockCount, attnSink, outBuf, partML, p,
+                                       tg.x, tg.y * 32u, tg.z, ntg.z, sg, lane, sPart);
+    }
 }
 
 // Head-major + heavy-first prefill grid: ((qHeads + 31) / 32, T, 1), TG: (256, 1, 1).
@@ -344,8 +398,17 @@ kernel void qwg_hca_attn_nax_prefill(
     if (tg.y >= p.T || tg.x * 32u >= p.qHeads) return;
     threadgroup float sPart[2u * 4u * 16u * 32u];
     const uint t = p.T - 1u - tg.y;
-    qw_hca_attn_nax_run(qUpGate, compKV, swaKV, blockList, blockCount, attnSink, outBuf, partML, p,
-                        t, tg.x * 32u, 0u, 1u, sg, lane, sPart);
+    const uint effKV = (QW_KV_MODE_SPEC < 3u) ? QW_KV_MODE_SPEC : ((p.hasSink >> 8u) & 3u);
+    if (effKV == 0u) {
+        qw_hca_attn_nax_run<false, 0u>(qUpGate, compKV, swaKV, blockList, blockCount, attnSink, outBuf, partML, p,
+                                       t, tg.x * 32u, 0u, 1u, sg, lane, sPart);
+    } else if (effKV == 1u) {
+        qw_hca_attn_nax_run<false, 1u>(qUpGate, compKV, swaKV, blockList, blockCount, attnSink, outBuf, partML, p,
+                                       t, tg.x * 32u, 0u, 1u, sg, lane, sPart);
+    } else {
+        qw_hca_attn_nax_run<false, 2u>(qUpGate, compKV, swaKV, blockList, blockCount, attnSink, outBuf, partML, p,
+                                       t, tg.x * 32u, 0u, 1u, sg, lane, sPart);
+    }
 }
 
 // DSpark SWA ring + bidirectional block KV attention on NAX: ((qHeads + 31) / 32, B, 1), TG: (256, 1, 1).
@@ -366,7 +429,7 @@ kernel void qwg_dspark_block_hca_attn_nax(
         dp.B, dp.pos0, dp.qHeads, dp.headDim, dp.qUpStride, 1u,
         dp.slidingWindow, max(1u, dp.ringSize), 0u, 0u, dp.swaMaskMode, dp.hasSink
     };
-    qw_hca_attn_nax_run<true>(qUpGate, (device const char*)swaKV, blkKV, nullptr, nullptr, attnSink, attOut, nullptr, p,
-                              tg.y, tg.x * 32u, 0u, 1u, sg, lane, sPart);
+    qw_hca_attn_nax_run<true, 0u>(qUpGate, (device const char*)swaKV, blkKV, nullptr, nullptr, attnSink, attOut, nullptr, p,
+                                  tg.y, tg.x * 32u, 0u, 1u, sg, lane, sPart);
 }
 #endif // !defined(QW_DISABLE_NAX)

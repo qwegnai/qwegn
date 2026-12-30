@@ -14,20 +14,141 @@ import QWMTP
 
 extension QWHyperStreamRuntime {
     /// Geometry-derived prefill activation arena budget for up to `maxRows` tokens.
-    static func prefillActivationBytes(descriptor: QWModelDescriptor, maxRows: Int, capacity: Int = 4096) -> Int {
-        FNGPUScratch.MemoryBudget.prefillActivationBytes(descriptor: descriptor, maxRows: maxRows, capacity: capacity)
+    static func prefillActivationBytes(
+        descriptor: QWModelDescriptor, maxRows: Int, capacity: Int = 4096,
+        capQSAScoresForEmeans: Bool = false
+    ) -> Int {
+        FNGPUScratch.MemoryBudget.prefillActivationBytes(
+            descriptor: descriptor, maxRows: maxRows, capacity: capacity,
+            capQSAScoresForEmeans: capQSAScoresForEmeans
+        )
+    }
+
+    var hasEmeansQSA: Bool { layerRecords.contains { $0.attnState?.lsaClusters?.isEmeans == true } }
+
+    /// Allocates QSA `e-means-4096` CSR above `262K` (decoupling native-indexer `e-means` from synthetic GQA `--lsa-mode` when MZF-KV is active).
+    static func shouldAllocateQSAClusters(
+        descriptor d: QWModelDescriptor, lsaConfig: QWLSAConfig, mzfMode: QWMZFMode, kvCap: Int
+    ) -> Bool {
+        let idxD = d.indexerHeadDim ?? 0, idxH = d.indexerHeads ?? 0
+        guard idxH > 0, idxD > 0, idxD <= 256, idxD % 4 == 0 else { return false }
+        if ProcessInfo.processInfo.environment["QW_QSA_EMEANS"]?.lowercased() == "0" { return false }
+        if lsaConfig.mode == .qsaCluster { return true }
+        return (mzfMode != .off || lsaConfig.mode == .auto) && kvCap > QWLSAConfig.qsaAutoDecodeClusterThresholdTokens
+    }
+
+    /// Resolves HyperStream startup MZF mode with full scratch/PLE/safety-aware M1-M4 `.auto -> .polarNAX` promotion.
+    static func resolveStartupMZFMode(
+        descriptor desc: QWModelDescriptor, halCaps: QWDeviceCaps, lsaConfig: QWLSAConfig,
+        subSampledQSABudget: Bool, resolvedKVMode: FNKVStorageMode, useDFlash: Bool,
+        hasNativeMTPCandidate: Bool,
+        dflashFootprint: (nativeMTPWeightBytes: Int, dflashWeightBytes: Int, dflashScratchBytes: Int),
+        estCap: Int, prefillRows: Int, resolvedMaxSessions: Int,
+        rawWeightsEstimate: Int, rawPackDiskBytes: Int, isTightMemoryHost: Bool, admitAvailBytes: Int
+    ) -> (mode: QWMZFMode, perTokBytes: Int, minKVBytes: Int) {
+        var mode = FNGPUAttnDecodeState.effectiveRuntimeMZFMode(
+            descriptor: desc, isMetal4TensorCapable: halCaps.isMetal4TensorCapable,
+            supportsSimdgroupMMA: halCaps.supportsSimdgroupMMA,
+            explicit: lsaConfig.mzfMode, subSampledBudget: subSampledQSABudget)
+        var perTok = FNGPUDFlash.adjustedPerTokenKVBytes(
+            resolvedKVMode.perTokenBytes(descriptor: desc, mzfMode: mode), usesDFlash: useDFlash, descriptor: desc)
+        var minKV = estCap * perTok
+        if mode == .off, !halCaps.isMetal4TensorCapable, halCaps.supportsSimdgroupMMA,
+           !lsaConfig.mzfMode.isExplicitOverride, admitAvailBytes > 0 {
+            let prelimWeights = useDFlash
+                ? max(512 << 20, rawWeightsEstimate - dflashFootprint.nativeMTPWeightBytes + dflashFootprint.dflashWeightBytes)
+                : rawWeightsEstimate
+            let prelimDisk = (useDFlash && rawPackDiskBytes > 0)
+                ? max(512 << 20, rawPackDiskBytes - dflashFootprint.nativeMTPWeightBytes + dflashFootprint.dflashWeightBytes)
+                : rawPackDiskBytes
+            let weightsFloor = max(prelimWeights, prelimDisk)
+            let slots = min(FNGPUBatchScheduler.maxSlots, resolvedMaxSessions)
+            let baseScratch = fixedRuntimeScratchBytes(
+                descriptor: desc, hasMTP: hasNativeMTPCandidate, hasDFlash: useDFlash,
+                dflashScratchBytes: dflashFootprint.dflashScratchBytes, capacity: estCap,
+                maxSlots: slots, hasVerifyStack: useDFlash || hasNativeMTPCandidate, mzfMode: .off)
+            let capEmeans = shouldAllocateQSAClusters(
+                descriptor: desc, lsaConfig: lsaConfig, mzfMode: .off, kvCap: estCap)
+            let prefillCap = prefillActivationBytes(
+                descriptor: desc, maxRows: prefillRows, capacity: estCap, capQSAScoresForEmeans: capEmeans)
+            let ngramOverhead = desc.pleModuleIndices.isEmpty ? 0 : QWHyperStreamRuntime.ngramRowCacheBytes
+            let safetyBytes = isTightMemoryHost ? (1536 << 20) : (256 << 20)
+            var mzfTotal: Int = weightsFloor + baseScratch + prefillCap
+            mzfTotal += ngramOverhead + safetyBytes + minKV
+            if mzfTotal > admitAvailBytes {
+                let promoted = FNGPUAttnDecodeState.effectiveRuntimeMZFMode(
+                    descriptor: desc, isMetal4TensorCapable: false, supportsSimdgroupMMA: true,
+                    explicit: nil, subSampledBudget: subSampledQSABudget, m1m4UMAPromote: true)
+                if promoted.usesPolarSidecars {
+                    mode = promoted
+                    perTok = FNGPUDFlash.adjustedPerTokenKVBytes(
+                        resolvedKVMode.perTokenBytes(descriptor: desc, mzfMode: mode), usesDFlash: useDFlash, descriptor: desc)
+                    minKV = estCap * perTok
+                }
+            }
+        }
+        return (mode, perTok, minKV)
+    }
+
+    /// Selects the NVMe-optimal cold-MoE prefill chunk and matching `FNGPUColdPlanning.Plan` on HyperStream trunks.
+    static func resolveColdPrefillChunkAndPlan(
+        descriptor desc: QWModelDescriptor, fused3D: FNGPUColdPlanning.Fused3DInfo?, prelimNeedsCold: Bool,
+        requestedChunk: Int, estCap: Int, fullWeightsAdjusted: Int, fnFixedScratchEstimate: Int,
+        capEmeansEst: Bool, requestedResidentExperts: Int?, admitAvailBytes: Int, minKVBytes: Int,
+        isTightMemoryHost: Bool
+    ) -> (chunk: Int, maxPrefillCapBytes: Int, coldPlan: FNGPUColdPlanning.Plan?) {
+        let ngramOverhead = desc.pleModuleIndices.isEmpty ? 0 : QWHyperStreamRuntime.ngramRowCacheBytes
+        let safetyBytes = isTightMemoryHost ? (1536 << 20) : (256 << 20)
+        func makeColdPlan(forChunk rows: Int, resOverride: Int?) -> (Int, FNGPUColdPlanning.Plan?) {
+            let capBytes = prefillActivationBytes(
+                descriptor: desc, maxRows: rows, capacity: estCap, capQSAScoresForEmeans: capEmeansEst)
+            let plan = fused3D.map { info in
+                FNGPUColdPlanning.plan(
+                    totalWeightsBytes: fullWeightsAdjusted, totalExpertBytes: info.totalExpertBytes,
+                    perExpertBytes: info.perExpertBytes, moeLayers: info.moeLayers,
+                    totalExperts: info.totalExperts, topK: info.topK,
+                    requestedResidentExperts: resOverride, availableBytes: admitAvailBytes,
+                    fixedOverheadBytes: fnFixedScratchEstimate + ngramOverhead + capBytes,
+                    minKVBytes: minKVBytes, safetyMarginBytes: safetyBytes)
+            }
+            return (capBytes, plan)
+        }
+        guard prelimNeedsCold, let info = fused3D else {
+            let (capBytes, plan) = makeColdPlan(forChunk: requestedChunk, resOverride: requestedResidentExperts)
+            return (requestedChunk, capBytes, plan)
+        }
+        if let opt = QWEngineDriver.optimalColdMoEPrefillChunk(
+            requestedChunk: requestedChunk, maxTokens: estCap,
+            totalExperts: info.totalExperts, topK: info.topK, minResidentExperts: info.topK,
+            residentExpertsForChunk: { candChunk in
+                let (capB, plan) = makeColdPlan(forChunk: candChunk, resOverride: requestedResidentExperts)
+                guard let plan else { return nil }
+                var totalNeed: Int = plan.effectiveWeightsBytes + fnFixedScratchEstimate + ngramOverhead
+                totalNeed += capB + minKVBytes + safetyBytes
+                let fits = admitAvailBytes <= 0 || (totalNeed <= admitAvailBytes)
+                return fits ? plan.residentExperts : nil
+            }
+        ) {
+            let (capBytes, plan) = makeColdPlan(forChunk: opt.chunk, resOverride: opt.residentExperts)
+            return (opt.chunk, capBytes, plan)
+        }
+        let fallback = min(requestedChunk, 512)
+        let (capBytes, plan) = makeColdPlan(forChunk: fallback, resOverride: requestedResidentExperts)
+        return (fallback, capBytes, plan)
     }
 
     /// Geometry-derived total fixed non-KV scratch bytes for HyperStream UMA admission planning.
     static func fixedRuntimeScratchBytes(
         descriptor: QWModelDescriptor, hasMTP: Bool, hasDFlash: Bool,
         dflashScratchBytes: Int, capacity: Int, maxSlots: Int = 4,
-        hasVerifyStack: Bool? = nil
+        hasVerifyStack: Bool? = nil, mzfMode: QWMZFMode = .off,
+        speculativeRings: Bool = false
     ) -> Int {
         FNGPUScratch.MemoryBudget.fixedRuntimeScratchBytes(
             descriptor: descriptor, hasMTP: hasMTP, hasDFlash: hasDFlash,
             dflashScratchBytes: dflashScratchBytes, capacity: capacity,
-            maxSlots: maxSlots, hasVerifyStack: hasVerifyStack)
+            maxSlots: maxSlots, hasVerifyStack: hasVerifyStack, mzfMode: mzfMode,
+            speculativeRings: speculativeRings)
     }
 
     /// Computes actual resident GPU weight bytes from the checkpoint rather than a static placeholder.
@@ -108,9 +229,11 @@ extension QWHyperStreamRuntime {
         let firstRec = layerRecords[0]
         let sharedAttn = layerRecords.compactMap(\.attn).first
         let sharedGDN = layerRecords.compactMap(\.gdn).first
+        let hasEmeansQSA = layerRecords.contains { $0.attnState?.lsaClusters?.isEmeans == true }
         let pscr = try FNGPUScratch(arena: arena, T: rows, hidden: hidden, hc: hc, lowrank: firstRec.lowrank,
                                     ffn: firstRec.weights.ffn, ple: firstRec.weights.ple,
-                                    gdn: sharedGDN, attn: sharedAttn, extraEmbedDim: maxPLEDim, maxCapacity: capacity)
+                                    gdn: sharedGDN, attn: sharedAttn, extraEmbedDim: maxPLEDim, maxCapacity: capacity,
+                                    capQSAScoresForEmeans: hasEmeansQSA)
         var prefillSlots: [FNGPUPrefillStack.Slot] = []
         for rec in layerRecords {
             let pleBuf = try rec.weights.ple.map { try arena.activationsRegion().allocate(QWTensorShape([rows * $0.embedDim], .f32)) }
@@ -124,8 +247,15 @@ extension QWHyperStreamRuntime {
                                      gpuPLETable: gpuPLETable)
     }
 
-    /// Dynamic prefill ceiling: respects configured `maxPrefillRows`.
-    var dynamicMaxPrefillRows: Int { max(32, maxPrefillRows) }
+    /// Dynamic prefill ceiling: respects configured `maxPrefillRows` and partitioned `indexK` ring bounds.
+    var dynamicMaxPrefillRows: Int {
+        let base = max(32, maxPrefillRows)
+        if currentPartitionTotalSlots > 1 && mzfMode.usesPolarSidecars
+            && capacity > QWQSACacheState.mzfMaxRingRows {
+            return min(base, 2_048)
+        }
+        return base
+    }
 
     func ensurePrefillStack(rows: Int, allowShrink: Bool = true) throws -> FNGPUPrefillStack {
         let cap = dynamicMaxPrefillRows
@@ -135,18 +265,22 @@ extension QWHyperStreamRuntime {
             cached.stack.setActiveRows(rows)
             return cached.stack
         }
-        let neededBytes = Self.prefillActivationBytes(descriptor: descriptor, maxRows: allocRows, capacity: capacity)
+        let capEmeans = hasEmeansQSA
+        let neededBytes = Self.prefillActivationBytes(
+            descriptor: descriptor, maxRows: allocRows, capacity: capacity, capQSAScoresForEmeans: capEmeans)
         let pArena: QWArena
         if let existing = prefillArena, existing.regionSizes.act >= neededBytes,
            !(evictPrefillScratch && allowShrink
-             && existing.regionSizes.act > Self.prefillActivationBytes(descriptor: descriptor, maxRows: 1024, capacity: capacity)
+             && existing.regionSizes.act > Self.prefillActivationBytes(
+                 descriptor: descriptor, maxRows: 1024, capacity: capacity, capQSAScoresForEmeans: capEmeans)
              && allocRows <= 512) {
             existing.activationsSub.reset()
             pArena = existing
         } else {
             cachedPrefill = nil; prefillArena = nil
             let arenaRows = !evictPrefillScratch ? cap : allocRows
-            let arenaBytes = Self.prefillActivationBytes(descriptor: descriptor, maxRows: arenaRows, capacity: capacity)
+            let arenaBytes = Self.prefillActivationBytes(
+                descriptor: descriptor, maxRows: arenaRows, capacity: capacity, capQSAScoresForEmeans: capEmeans)
             let created = try QWArena(hal: hal, weights: 0, activations: arenaBytes, kv: 0, gdnStates: 0, keepAlive: false)
             created.prefault()
             prefillArena = created; pArena = created
@@ -193,8 +327,8 @@ extension QWHyperStreamRuntime {
         let isCheckpointEnd = (targetEnd != nil && pos + rows == limitPos && limitPos < history.count)
         let runHeadNow = isLast || (isCheckpointEnd && !skipCheckpointHead)
         let runMTP = (session.useSpec || (hasPrefixCacheTier && session.usePrefixCache)) && mtp != nil
-        let runDFlash = isSingleStreamDFlashSlot
-            && (session.useSpec || (hasPrefixCacheTier && session.usePrefixCache)) && dflash != nil
+        let runDFlash = canUseDFlashOnCurrentSlot
+            && (session.useSpec || (isSingleStreamDFlashSlot && hasPrefixCacheTier && session.usePrefixCache)) && dflash != nil
         session.lastRows = rows
         if rows == 1 {
             // Same single-row staging: the id goes into head.token, the gather runs on-device.
@@ -202,7 +336,7 @@ extension QWHyperStreamRuntime {
             session.headToken = Int(history[pos])
             let prefix = Array(history.prefix(pos + 1))
             let df = runDFlash ? dflash : nil
-            let dfSlot = df?.sessionSlots.first
+            let dfSlot = df != nil ? activeDFlashSlot : nil
             if let streamIn = subchunk.visualStreamIn {
                 session.lastArgmax = try decodeStack.forwardToken(
                     history: prefix, streamIn: streamIn, head: head, readStream: false,
@@ -253,7 +387,7 @@ extension QWHyperStreamRuntime {
         let nextChunkPos: Int? = (nextRows > 1 && nextRows <= prefillStack.maxRows) ? (pos + rows) : nil
         let fusedMTP = runMTP ? mtp : nil
         let fusedDFlash = runDFlash ? dflash : nil
-        let fusedDFlashSlot = fusedDFlash?.sessionSlots.first
+        let fusedDFlashSlot = fusedDFlash != nil ? activeDFlashSlot : nil
         if let streamIn = subchunk.visualStreamIn {
             session.lastArgmax = try prefillStack.forward(history: history, streamIn: streamIn, head: head,
                                                           startPos: pos, readStream: false, runHead: runHeadNow,
@@ -418,12 +552,12 @@ extension QWHyperStreamRuntime {
         } else {
             highWaterPos = max(highWaterPos, prevWater)
             wipeSessionState(overwriteTokens: history.count)
-            dflash?.sessionSlots.first?.validStart = 0
+            activeDFlashSlot?.validStart = 0
             session.dflashCacheOffset = 0
             session.dflashPendingCtxPos = 0
             session.dflashPendingCtxCount = 0
             residentKVHasMTP = (session.useSpec || canUsePrefixCache)
-                && (mtp != nil || (isSingleStreamDFlashSlot && dflash != nil))
+                && (mtp != nil || (canUseDFlashOnCurrentSlot && dflash != nil))
         }
         session.prefillProgressBasePos = session.prefillPos
         let firstVis = session.visualSpans.map(\.tokenOffset).min() ?? history.count
@@ -458,7 +592,7 @@ extension QWHyperStreamRuntime {
         for (idx, retainLen) in points.enumerated() where session.prefillPos < retainLen {
             let baseSlice = cacheHistory.prefix(retainLen)
             let baseHash = Self.fnPrefixHash(tokens: baseSlice, kvMode: kvMode, hasMTP: hasMTP,
-                                              dflashMarker: activeDFlashPrefixMarker)
+                                              dflashMarker: activeEffectivePrefixMarker)
             let baseName = String(format: "fn_entry_%016llx_%d.qwcache", baseHash, retainLen)
             guard !hasPrefixCacheEntry(named: baseName, cacheDir: prefixCacheDirectory) else { continue }
             let baseLimit = min(limit, retainLen)
@@ -487,7 +621,8 @@ extension QWHyperStreamRuntime {
 
     /// Runs the prefill up to the core's chunk and returns the first generated token.
     public func encodePrefillChunk(_ session: inout FNGPUSessionData,
-                                    chunk: Range<Int>, runsHead: Bool) throws -> Int {
+                                    chunk: Range<Int>, runsHead: Bool,
+                                    strictSliceLimit: Bool = false) throws -> Int {
         let history = session.history
         let cacheHistory = QWVisualSpan.saltedCacheHistory(
             history: history, visualSpans: session.visualSpans, cacheSalt: session.cacheSalt
@@ -516,12 +651,22 @@ extension QWHyperStreamRuntime {
             try prefillPendingRetainPoints(&session, history: history, cacheHistory: cacheHistory,
                                            limit: limit, runsHead: runsHead, stepChunk: stepChunk, gpuSec: &gpuSec)
         }
-        while session.prefillPos < limit {
-            guard FNGPUPrefillStack.deferredSubchunkRows(
-                pos: session.prefillPos, limit: limit, runsHead: runsHead, totalCount: history.count,
-                stepChunk: stepChunk, hidden: hidden, hc: hc, visualSpans: session.visualSpans
-            ) != nil else { break }
-            try prefillChunk(&session, history: history, cacheHistory: cacheHistory, chunkSize: stepChunk, gpuSec: &gpuSec)
+        if strictSliceLimit && !runsHead {
+            while session.prefillPos < limit {
+                let sliceChunk = min(stepChunk, max(1, limit - session.prefillPos))
+                try prefillChunk(
+                    &session, history: history, cacheHistory: cacheHistory,
+                    chunkSize: sliceChunk, nextChunkLimitPos: limit, nextChunkSize: sliceChunk, gpuSec: &gpuSec
+                )
+            }
+        } else {
+            while session.prefillPos < limit {
+                guard FNGPUPrefillStack.deferredSubchunkRows(
+                    pos: session.prefillPos, limit: limit, runsHead: runsHead, totalCount: history.count,
+                    stepChunk: stepChunk, hidden: hidden, hc: hc, visualSpans: session.visualSpans
+                ) != nil else { break }
+                try prefillChunk(&session, history: history, cacheHistory: cacheHistory, chunkSize: stepChunk, gpuSec: &gpuSec)
+            }
         }
         if runsHead && session.prefillPos >= history.count && !session.hasFirstToken {
             session.prefillGPUSec = gpuSec
@@ -572,14 +717,15 @@ extension QWHyperStreamRuntime {
                     &session, token: token, vStack: vStack, mtp: mtp,
                     stopIDs: stopIDs, remainingMaxNew: remainingMaxNew)
             }
-            if isSingleStreamDFlashSlot, let dflash {
+            if canUseDFlashOnCurrentSlot, let dflash {
                 return try FNGPUDFlash.step(
                     self, session: &session, token: token, vStack: vStack, dflash: dflash,
                     stopIDs: stopIDs, remainingMaxNew: remainingMaxNew)
             }
         }
-        let activeDFlash = isSingleStreamDFlashSlot ? dflash : nil
-        let dflashSlot = activeDFlash?.sessionSlots.first
+        let dflashContiguous = session.dflashCacheOffset == session.history.count
+        let activeDFlash = (canUseDFlashOnCurrentSlot && dflashContiguous) ? dflash : nil
+        let dflashSlot = activeDFlash != nil ? activeDFlashSlot : nil
         let preContextUpdate = FNGPUDFlash.consumePendingContextUpdate(&session, slot: dflashSlot, dflash: activeDFlash)
         // The gather reads the token from the device, so the token to feed is
         // staged before the step runs.

@@ -17,6 +17,8 @@ public struct QWHalPipelineSpec: Hashable, Sendable {
     public let hasSoftcap: Bool
     public let tile16DirectBias: Bool?
     public let swigluRotated: Bool?
+    public let polarKPe: Bool
+    public let kvModeCode: UInt8?
 
     public init(
         name: String,
@@ -30,7 +32,9 @@ public struct QWHalPipelineSpec: Hashable, Sendable {
         aqRowBucket: UInt8 = 0,
         hasSoftcap: Bool = false,
         tile16DirectBias: Bool? = nil,
-        swigluRotated: Bool? = nil
+        swigluRotated: Bool? = nil,
+        polarKPe: Bool = false,
+        kvModeCode: UInt8? = nil
     ) {
         self.name = name
         self.isAQ4 = isAQ4
@@ -44,6 +48,8 @@ public struct QWHalPipelineSpec: Hashable, Sendable {
         self.hasSoftcap = hasSoftcap
         self.tile16DirectBias = tile16DirectBias
         self.swigluRotated = swigluRotated
+        self.polarKPe = polarKPe
+        self.kvModeCode = kvModeCode
     }
 }
 
@@ -99,6 +105,8 @@ extension QWHal {
         let hasSoftcap: Bool
         let tile16DirectBias: Bool?
         let swigluRotated: Bool?
+        let polarKPe: Bool
+        let kvModeCode: UInt8?
     }
 
     func resolvePipelineSpec(_ spec: QWHalPipelineSpec) -> ResolvedPipelineSpec {
@@ -107,15 +115,17 @@ extension QWHal {
         let effSR: Bool? = (spec.swigluRotated != nil && spec.swigluRotated != defRot) ? spec.swigluRotated : nil
         let dbTag = effDB.map { $0 ? "#db=1" : "#db=0" } ?? ""
         let srTag = effSR.map { $0 ? "#sr=1" : "#sr=0" } ?? ""
+        let pkTag = spec.polarKPe ? "#pk" : ""
+        let kvTag = spec.kvModeCode.map { "#kv\($0)" } ?? ""
         if let dr = spec.fcDrafterRotated, let hr = spec.fcHeadRotated,
            (dr != defRot || hr != defRot) {
-            let key = "\(spec.name)#dr=\(dr ? 1 : 0)#hr=\(hr ? 1 : 0)\(dbTag)\(srTag)"
+            let key = "\(spec.name)#dr=\(dr ? 1 : 0)#hr=\(hr ? 1 : 0)\(dbTag)\(srTag)\(pkTag)\(kvTag)"
             return ResolvedPipelineSpec(
                 key: key, name: spec.name, isAQ4: false, customClamp: nil,
                 fcDrafterRotated: dr, fcHeadRotated: hr,
                 gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride,
                 aqSingleRow: false, aqRowBucket: 0, hasSoftcap: false,
-                tile16DirectBias: effDB, swigluRotated: effSR
+                tile16DirectBias: effDB, swigluRotated: effSR, polarKPe: spec.polarKPe, kvModeCode: spec.kvModeCode
             )
         }
         if spec.gdnNormSigmoid != nil || spec.gdnGateScale != nil {
@@ -124,13 +134,13 @@ extension QWHal {
             if effSig != gdnNormSigmoidOverride || effScale != gdnGateScaleOverride {
                 let sigTag = effSig.map { $0 ? "1" : "0" } ?? "d"
                 let scaleTag = effScale.map { String($0.bitPattern, radix: 16) } ?? "d"
-                let key = "\(spec.name)#gsig=\(sigTag)#gsc=\(scaleTag)\(dbTag)\(srTag)"
+                let key = "\(spec.name)#gsig=\(sigTag)#gsc=\(scaleTag)\(dbTag)\(srTag)\(pkTag)\(kvTag)"
                 return ResolvedPipelineSpec(
                     key: key, name: spec.name, isAQ4: false, customClamp: nil,
                     fcDrafterRotated: nil, fcHeadRotated: nil,
                     gdnNormSigmoid: effSig, gdnGateScale: effScale,
                     aqSingleRow: false, aqRowBucket: 0, hasSoftcap: false,
-                    tile16DirectBias: effDB, swigluRotated: effSR
+                    tile16DirectBias: effDB, swigluRotated: effSR, polarKPe: spec.polarKPe, kvModeCode: spec.kvModeCode
                 )
             }
         }
@@ -138,7 +148,7 @@ extension QWHal {
         let aqTag = spec.isAQ4 ? "#aq4" : ""
         let m1Tag = spec.aqSingleRow ? "#m1" : (effBucket > 0 ? "#m\(effBucket)" : "")
         let scTag = spec.hasSoftcap ? "#sc" : ""
-        let baseKey = "\(spec.name)\(aqTag)\(m1Tag)\(scTag)\(dbTag)\(srTag)"
+        let baseKey = "\(spec.name)\(aqTag)\(m1Tag)\(scTag)\(dbTag)\(srTag)\(pkTag)\(kvTag)"
         let defaultLim = Float(geometry.swigluLimit ?? 0.0)
         if let clamp = spec.swigluClamp, clamp.limit > 0 {
             if clamp.limit == defaultLim && !clamp.postSilu {
@@ -147,7 +157,7 @@ extension QWHal {
                     fcDrafterRotated: nil, fcHeadRotated: nil,
                     gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride,
                     aqSingleRow: spec.aqSingleRow, aqRowBucket: effBucket, hasSoftcap: spec.hasSoftcap,
-                    tile16DirectBias: effDB, swigluRotated: effSR
+                    tile16DirectBias: effDB, swigluRotated: effSR, polarKPe: spec.polarKPe, kvModeCode: spec.kvModeCode
                 )
             }
             let key = "\(baseKey)#sw=\(clamp.limit.bitPattern)\(clamp.postSilu ? "p" : "r")"
@@ -156,7 +166,7 @@ extension QWHal {
                 fcDrafterRotated: nil, fcHeadRotated: nil,
                 gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride,
                 aqSingleRow: spec.aqSingleRow, aqRowBucket: effBucket, hasSoftcap: spec.hasSoftcap,
-                tile16DirectBias: effDB, swigluRotated: effSR
+                tile16DirectBias: effDB, swigluRotated: effSR, polarKPe: spec.polarKPe, kvModeCode: spec.kvModeCode
             )
         } else if spec.swigluClamp != nil, defaultLim > 0 {
             return ResolvedPipelineSpec(
@@ -165,7 +175,7 @@ extension QWHal {
                 fcDrafterRotated: nil, fcHeadRotated: nil,
                 gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride,
                 aqSingleRow: spec.aqSingleRow, aqRowBucket: effBucket, hasSoftcap: spec.hasSoftcap,
-                tile16DirectBias: effDB, swigluRotated: effSR
+                tile16DirectBias: effDB, swigluRotated: effSR, polarKPe: spec.polarKPe, kvModeCode: spec.kvModeCode
             )
         }
         return ResolvedPipelineSpec(
@@ -173,7 +183,7 @@ extension QWHal {
             fcDrafterRotated: nil, fcHeadRotated: nil,
             gdnNormSigmoid: gdnNormSigmoidOverride, gdnGateScale: gdnGateScaleOverride,
             aqSingleRow: spec.aqSingleRow, aqRowBucket: effBucket, hasSoftcap: spec.hasSoftcap,
-            tile16DirectBias: effDB, swigluRotated: effSR
+            tile16DirectBias: effDB, swigluRotated: effSR, polarKPe: spec.polarKPe, kvModeCode: spec.kvModeCode
         )
     }
 
@@ -192,7 +202,9 @@ extension QWHal {
             lowGPR: caps.registerBudgetTier == .gpr96Pro,
             hasSoftcap: resolved.hasSoftcap,
             tile16DirectBias: resolved.tile16DirectBias,
-            swigluRotated: resolved.swigluRotated
+            swigluRotated: resolved.swigluRotated,
+            polarKPe: resolved.polarKPe,
+            kvModeCode: resolved.kvModeCode
         )
         let fn: any MTLFunction
         do {

@@ -159,7 +159,7 @@ kernel void qwg_spec_stats(
     const uint row = tg.y, repSlot = repSlotBase + row;
     const uint repCount = (hasRepMask != 0u) ? min(repCounts[repSlot], QW_SPEC_MAX_REP) : 0u;
     threadgroup uint sRep[QW_SPEC_MAX_REP];
-    threadgroup atomic_uint sBloom[16];
+    threadgroup atomic_uint sBloom[QW_SPEC_BLOOM_WORDS];
     qw_spec_init_rep_mask(repTokens, repSlot, repCount, tid, sRep, sBloom);
 
     device const float* rowLogits = logits + (size_t)row * vocab;
@@ -342,7 +342,7 @@ kernel void qwg_spec_collect_trunc(
     const uint repSlot = repSlotBase + row;
     const uint repCount = (hasRepMask != 0u) ? min(repCounts[repSlot], QW_SPEC_MAX_REP) : 0u;
     threadgroup uint sRep[QW_SPEC_MAX_REP];
-    threadgroup atomic_uint sBloom[16];
+    threadgroup atomic_uint sBloom[QW_SPEC_BLOOM_WORDS];
     qw_spec_init_rep_mask(repTokens, repSlot, repCount, tid, sRep, sBloom);
 
     device const float* rowLogits = logits + (size_t)row * vocab;

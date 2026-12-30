@@ -129,7 +129,11 @@ public enum QWGemmFP {
                 "qwg_moe_nax_gemm_nvfp4_g16",
                 "qwg_moe_nax_gemm_nvfp4_g16_swiglu",
                 "qwg_moe_nax_gemm_mxfp8_g32",
-                "qwg_moe_nax_gemm_mxfp8_g32_swiglu"
+                "qwg_moe_nax_gemm_mxfp8_g32_swiglu",
+                "qwg_moe_nax_gemm_mxfp4_g32",
+                "qwg_moe_nax_gemm_mxfp4_g32_swiglu",
+                "qwg_moe_nax_gemm_bf16",
+                "qwg_moe_nax_gemm_bf16_swiglu"
             ])
         } else if hal.caps.supportsSimdgroupMMA {
             names.append(contentsOf: [
@@ -139,7 +143,11 @@ public enum QWGemmFP {
                 "qwg_moe_sg_gemm_nvfp4_g16",
                 "qwg_moe_sg_gemm_nvfp4_g16_swiglu",
                 "qwg_moe_sg_gemm_mxfp8_g32",
-                "qwg_moe_sg_gemm_mxfp8_g32_swiglu"
+                "qwg_moe_sg_gemm_mxfp8_g32_swiglu",
+                "qwg_moe_sg_gemm_mxfp4_g32",
+                "qwg_moe_sg_gemm_mxfp4_g32_swiglu",
+                "qwg_moe_sg_gemm_bf16",
+                "qwg_moe_sg_gemm_bf16_swiglu"
             ])
         }
         try hal.prewarm(specs: names.map { QWHalPipelineSpec(name: $0) })

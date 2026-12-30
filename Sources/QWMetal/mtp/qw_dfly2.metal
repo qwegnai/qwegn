@@ -3,6 +3,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "../include/qw_fastmath_safe.metalh"
+#include "../include/qw_mla_params.metalh"
 using namespace metal;
 
 struct DFlyFuse012Params {
@@ -21,6 +22,7 @@ struct DFlyBlockAttnParams {
     uint  hasSink;
     uint  denseCtxLen; // > 0: attend target positions 0..<denseCtxLen directly
     float scale;
+    uint  kPePolarScaleByteOff;
 };
 
 struct DFlyKVRopePrepParams {
@@ -271,7 +273,7 @@ static inline void qw_dfly_mla_block_attn_impl(
                 }
             }
             for (uint r = ti; r < p.ropeDim; r += 128u) {
-                const float kp = float(kPeCache[(size_t)peRow * p.ropeDim + r]);
+                const float kp = qw_mla_dsa_load_kpe_scalar(kPeCache, peRow, p.ropeDim, r, p.kPePolarScaleByteOff);
                 #pragma unroll
                 for (uint sl = 0u; sl < 4u; ++sl) {
                     if (sl < sCnt) {
@@ -376,7 +378,9 @@ static inline void qw_dfly_mla_block_attn_impl(
             const bool lo = (d < halfRank);
             part += float(qaRow[d]) * qw_dfly_load_kv_scalar(lo ? kPool : vPool, lo ? pgK : pgV, pageOff, lo ? d : (d - halfRank), halfRank, KV_MODE);
         }
-        for (uint r = ti; r < p.ropeDim; r += 128u) part += float(qrRow[r]) * float(kPeCache[(size_t)peRow * p.ropeDim + r]);
+        for (uint r = ti; r < p.ropeDim; r += 128u) {
+            part += float(qrRow[r]) * qw_mla_dsa_load_kpe_scalar(kPeCache, peRow, p.ropeDim, r, p.kPePolarScaleByteOff);
+        }
         const float sgSum = simd_sum(part);
         if (lane == 0u) tgRed[0][0][sg] = sgSum;
         threadgroup_barrier(mem_flags::mem_threadgroup);

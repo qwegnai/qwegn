@@ -44,6 +44,22 @@ extension QWHyperStreamRuntime {
         if inFlight { drainSSDWriteQueue() }
     }
 
+    static func hasAnyInFlightColdWrite() -> Bool {
+        ssdInFlightLock.withLock { !ssdInFlightCounts.isEmpty }
+    }
+
+    static func hasInFlightColdWriteLongerThan(_ minExclusive: Int, maxTokens: Int) -> Bool {
+        ssdInFlightLock.withLock {
+            for (name, count) in ssdInFlightCounts where count > 0 {
+                if let len = FNPrefixWarmStore.tokenCount(in: name),
+                   len > minExclusive && len <= maxTokens {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
     /// The cache's own size on disk: how many saved prefixes the directory holds and how many bytes they take.
     static func diskState(in dir: URL) -> (entries: Int, bytes: Int)? {
         QWPrefixColdStore.diskState(in: dir, filePrefix: "fn_entry_", pathExtension: "qwcache", syncQueue: ssdWriteQueue)
@@ -133,13 +149,46 @@ extension QWHyperStreamRuntime {
         return QWPrefixHash.fnv1a64(tokens: tokens, modeTag: modeTag, hasMTP: hasMTP)
     }
 
-    func kvModeCode(_ mode: FNKVStorageMode) -> UInt32 {
-        switch mode {
-        case .f32: return 0
-        case .f16: return 1
-        case .q8:  return 2
-        case .q4:  return 3
+    var usesMZFPolarSidecars: Bool { mzfMode.usesPolarSidecars }
+
+    func composePrefixMarker(dflashMarker: String?) -> String? {
+        switch (dflashMarker, usesMZFPolarSidecars) {
+        case (let df?, true):  return "\(df)+mzf_polar"
+        case (let df?, false): return df
+        case (nil, true):      return "mzf_polar"
+        case (nil, false):     return nil
         }
+    }
+
+    var activeEffectivePrefixMarker: String? {
+        composePrefixMarker(dflashMarker: activeDFlashPrefixMarker)
+    }
+
+    func allEffectivePrefixMarkers() -> [String?] {
+        let base = composePrefixMarker(dflashMarker: nil)
+        if let df = dflashPrefixMarker { return [composePrefixMarker(dflashMarker: df), base] }
+        return [base]
+    }
+
+    func candidatePrefixMarkers() -> [String?] {
+        let raw: [String?] = {
+            if isSingleStreamDFlashSlot {
+                return dflashPrefixMarker.map { [$0, nil] } ?? [nil]
+            }
+            if let marker = dflashPrefixMarker { return [nil, marker] }
+            return [nil]
+        }()
+        return raw.map { composePrefixMarker(dflashMarker: $0) }
+    }
+
+    func kvModeCode(_ mode: FNKVStorageMode) -> UInt32 {
+        let code: UInt32 = switch mode {
+        case .f32: 0
+        case .f16: 1
+        case .q8:  2
+        case .q4:  3
+        }
+        return usesMZFPolarSidecars ? (code | 0x100) : code
     }
 
     struct FNRestoreRejection {
@@ -215,14 +264,8 @@ extension QWHyperStreamRuntime {
         let candidateMTPFlags: [Bool] = (useSpec && mtp != nil)
             ? [true]
             : (mtp != nil ? (primaryHasMTP ? [true, false] : [false, true]) : [false, true])
-        let candidateMarkers: [String?] = {
-            if isSingleStreamDFlashSlot {
-                return dflashPrefixMarker.map { [$0, nil] } ?? [nil]
-            }
-            if let marker = dflashPrefixMarker { return [nil, marker] }
-            return [nil]
-        }()
-        var diskSnapshot: [FNPrefixDiskEntry]? = nil
+        let candidateMarkers: [String?] = candidatePrefixMarkers()
+        var diskSnapshot = FNColdDiskSnapshot()
         var diagnostics = FNRestoreDiagnostics()
         var hit: FNRestoredPrefix? = nil
         defer {
@@ -252,7 +295,7 @@ extension QWHyperStreamRuntime {
     private func lookupWarmPrefixTier(
         history: [Int64], rawHist: [Int64],
         candidateMarkers: [String?], candidateMTPFlags: [Bool], allowExact: Bool,
-        cacheDir: URL?, diskSnapshot: inout [FNPrefixDiskEntry]?, gpuSec: inout Double,
+        cacheDir: URL?, diskSnapshot: inout FNColdDiskSnapshot, gpuSec: inout Double,
         diagnostics: inout FNRestoreDiagnostics
     ) throws -> FNRestoredPrefix? {
         guard let warm = prefixCacheWarmStore else { return nil }
@@ -293,17 +336,33 @@ extension QWHyperStreamRuntime {
             }
         }
         warmCandidates.sort { $0.hit.matchedTokens > $1.hit.matchedTokens }
+        var probedColdCeiling = allowExact ? (history.count + 1) : history.count
         for cand in warmCandidates {
+            let candLen = cand.hit.matchedTokens
+            if prefixCacheSSDByteLimit > 0, let cacheDir, candLen < probedColdCeiling - 1 {
+                let probeExact = allowExact && probedColdCeiling > history.count
+                if let coldBetter = try lookupColdPrefixTier(
+                    history: history, rawHist: rawHist, candidateMarkers: candidateMarkers,
+                    candidateMTPFlags: candidateMTPFlags, allowExact: probeExact,
+                    cacheDir: cacheDir, diskSnapshot: &diskSnapshot, gpuSec: &gpuSec,
+                    diagnostics: &diagnostics,
+                    minTokensExclusive: candLen, maxTokensInclusive: probedColdCeiling - 1,
+                    syncOnlyAbove: candLen
+                ) {
+                    return coldBetter
+                }
+                probedColdCeiling = candLen + 1
+            }
             let expectedToks = cand.hit.isUnsaltedSharedBase
-                ? rawHist.prefix(cand.hit.matchedTokens)
-                : history.prefix(cand.hit.matchedTokens)
+                ? rawHist.prefix(candLen)
+                : history.prefix(candLen)
             let rHash = FNPrefixWarmStore.rootHash(history: Array(expectedToks), kvMode: kvMode,
                                                    hasMTP: cand.hasMTP, dflashMarker: cand.marker)
             var localRej: FNRestoreRejection?
-            if var restored = try attemptCandidateRestore(tier: "warm RAM", tokenCount: cand.hit.matchedTokens, diagnostics: &diagnostics, { rej in
+            if var restored = try attemptCandidateRestore(tier: "warm RAM", tokenCount: candLen, diagnostics: &diagnostics, { rej in
                 let out = try restorePrefix(data: cand.hit.value, expectedTokens: expectedToks,
                                             hasMTP: cand.hasMTP, isExact: false,
-                                            nextTokenAfterPrefix: Int32(rawHist[cand.hit.matchedTokens]),
+                                            nextTokenAfterPrefix: Int32(rawHist[candLen]),
                                             rootHash: rHash, cacheDir: cacheDir,
                                             diskSnapshot: &diskSnapshot, gpuSec: &gpuSec,
                                             rejection: &rej)
@@ -324,12 +383,18 @@ extension QWHyperStreamRuntime {
     private func lookupColdPrefixTier(
         history: [Int64], rawHist: [Int64],
         candidateMarkers: [String?], candidateMTPFlags: [Bool], allowExact: Bool,
-        cacheDir: URL, diskSnapshot: inout [FNPrefixDiskEntry]?, gpuSec: inout Double,
-        diagnostics: inout FNRestoreDiagnostics
+        cacheDir: URL, diskSnapshot: inout FNColdDiskSnapshot, gpuSec: inout Double,
+        diagnostics: inout FNRestoreDiagnostics,
+        minTokensExclusive: Int = 0, maxTokensInclusive: Int = Int.max,
+        syncOnlyAbove: Int? = nil
     ) throws -> FNRestoredPrefix? {
-        if diskSnapshot == nil { diskSnapshot = snapshotColdPrefixEntries(in: cacheDir) }
-        guard let entries = diskSnapshot, !entries.isEmpty else { return nil }
-        if allowExact {
+        let maxBound = min(history.count, maxTokensInclusive)
+        let shouldSync = syncOnlyAbove.map {
+            Self.hasInFlightColdWriteLongerThan($0, maxTokens: maxBound)
+        } ?? true
+        let entries = ensureColdDiskSnapshot(in: cacheDir, sync: shouldSync, snapshot: &diskSnapshot)
+        guard !entries.isEmpty else { return nil }
+        if allowExact && history.count > minTokensExclusive && history.count <= maxTokensInclusive {
             let exactEntries = entries.filter { $0.len == history.count }
             for marker in candidateMarkers {
                 for hasMTP in candidateMTPFlags {
@@ -348,7 +413,9 @@ extension QWHyperStreamRuntime {
                 }
             }
         }
-        let prefixCandidates = entries.filter { $0.len > 0 && $0.len < history.count }.sorted { $0.len > $1.len }
+        let prefixCandidates = entries.filter {
+            $0.len > minTokensExclusive && $0.len < history.count && $0.len <= maxTokensInclusive
+        }.sorted { $0.len > $1.len }
         for cand in prefixCandidates {
             let prefixSlice = history.prefix(cand.len)
             for marker in candidateMarkers {
@@ -374,7 +441,7 @@ extension QWHyperStreamRuntime {
     private func readPrefixFile(
         url: URL, expectedTokens: ArraySlice<Int64>, hasMTP: Bool, matchedMarker: String?,
         isExact: Bool, nextTokenAfterPrefix: Int32?, cacheDir: URL?,
-        diskSnapshot: inout [FNPrefixDiskEntry]?, gpuSec: inout Double,
+        diskSnapshot: inout FNColdDiskSnapshot, gpuSec: inout Double,
         rejection: inout FNRestoreRejection?
     ) throws -> FNRestoredPrefix? {
         let data: Data
@@ -460,7 +527,7 @@ extension QWHyperStreamRuntime {
             if let p = rec.weights.ple { offset += p.history[0].bytes }
             if let a = rec.attnState {
                 let L = FNAttnKVLayout(a)
-                if isRecurrentOnly { offset += L.recurrentBytes(isMTP: false) }
+                if isRecurrentOnly { offset += L.recurrentBytes(tokens: N, isMTP: false) }
                 else if !isLegacyCompact { offset += L.fullBytes(tokens: N) }
             }
         }
@@ -471,7 +538,7 @@ extension QWHyperStreamRuntime {
     private func validateAndPlanRestore(
         base: UnsafeRawPointer, dataCount: Int, expectedTokens: ArraySlice<Int64>,
         hasMTP: Bool, isExact: Bool, rootHash: UInt64?, cacheDir: URL?,
-        diskSnapshot: inout [FNPrefixDiskEntry]?,
+        diskSnapshot: inout FNColdDiskSnapshot,
         rejection: inout FNRestoreRejection?
     ) -> FNValidatedRestorePlan? {
         let hdrSize = MemoryLayout<FNPrefixHeader>.size
@@ -522,7 +589,7 @@ extension QWHyperStreamRuntime {
             let L = FNAttnKVLayout(mtp.attnState1)
             if isLegacyCompact || isRecurrentOnly {
                 guard N > 0 else { rejection = FNRestoreRejection("empty recurrent MTP checkpoint"); return nil }
-                offset += L.recurrentBytes(isMTP: true)
+                offset += L.recurrentBytes(tokens: N, isMTP: true)
             } else {
                 offset += L.fullBytes(tokens: N)
             }
@@ -583,10 +650,13 @@ extension QWHyperStreamRuntime {
     ) throws -> FNRestoredPrefix {
         var hit = initialHit
         do {
-            // Rebuild LSA clusters BEFORE MTP re-seeding so MTP row (N - 1) selects over fresh clusters.
+            // Rebuild LSA clusters and MZF multipoles BEFORE MTP re-seeding so MTP row (N - 1) reads fresh caches.
             if !inPlaceKV || tokenCount < prevHighWater {
                 try rebuildLSAClustersIfNeeded(count: tokenCount, includeMTP: hasMTP)
             }
+            try rebuildMZFMultipolesIfNeeded(
+                count: tokenCount, includeMTP: hasMTP, inPlaceKV: inPlaceKV, hasMTPSeed: mtpSeedToken != nil
+            )
             if let nextTok = mtpSeedToken, let mtp = self.mtp, let lastDecodeSlot = decodeStack.slots.last {
                 let s = lastDecodeSlot.scratch
                 let preInj = (base: s.h2, src: s.moeOut, scale: s.injB)
@@ -612,7 +682,7 @@ extension QWHyperStreamRuntime {
     private func restorePrefix(
         data: Data, expectedTokens: ArraySlice<Int64>, hasMTP: Bool, isExact: Bool,
         nextTokenAfterPrefix: Int32?, rootHash: UInt64?, cacheDir: URL?,
-        diskSnapshot: inout [FNPrefixDiskEntry]?, gpuSec: inout Double,
+        diskSnapshot: inout FNColdDiskSnapshot, gpuSec: inout Double,
         rejection: inout FNRestoreRejection?
     ) throws -> FNRestoredPrefix? {
         var pendingInPlaceKV = false

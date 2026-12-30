@@ -34,10 +34,14 @@ public final class QWSigLIP2LayerW: @unchecked Sendable {
     }
 
     var residentBytes: Int {
-        var count = ln1G.count + ln1B.count + ln2G.count + ln2B.count
-        count += qW.count + (qB?.count ?? 0) + kW.count + (kB?.count ?? 0)
-        count += vW.count + (vB?.count ?? 0) + outW.count + (outB?.count ?? 0)
-        count += fc1W.count + (fc1B?.count ?? 0) + fc2W.count + (fc2B?.count ?? 0)
+        var count: Int = ln1G.count + ln1B.count
+        count += ln2G.count + ln2B.count
+        count += qW.count + (qB?.count ?? 0)
+        count += kW.count + (kB?.count ?? 0)
+        count += vW.count + (vB?.count ?? 0)
+        count += outW.count + (outB?.count ?? 0)
+        count += fc1W.count + (fc1B?.count ?? 0)
+        count += fc2W.count + (fc2B?.count ?? 0)
         return count * MemoryLayout<Float>.stride
     }
 }
@@ -57,11 +61,15 @@ public final class QWSigLIP2VisionWeights: @unchecked Sendable {
     public let outDim: Int
 
     public var residentBytes: Int {
-        var top = patchW.count + (patchB?.count ?? 0) + posEmbed.count
+        var top: Int = patchW.count + posEmbed.count
+        top += patchB?.count ?? 0
         top += (postNormG?.count ?? 0) + (postNormB?.count ?? 0)
         top += (projNormG?.count ?? 0) + (projNormB?.count ?? 0)
-        top += (fc1W?.count ?? 0) + (fc1B?.count ?? 0) + (fc2W?.count ?? 0) + (fc2B?.count ?? 0)
-        return top * MemoryLayout<Float>.stride + layers.reduce(0) { $0 + $1.residentBytes }
+        top += (fc1W?.count ?? 0) + (fc1B?.count ?? 0)
+        top += (fc2W?.count ?? 0) + (fc2B?.count ?? 0)
+        var total = top * MemoryLayout<Float>.stride
+        for layer in layers { total += layer.residentBytes }
+        return total
     }
 
     public init(checkpoint ck: QWVisionCheckpoint) throws {

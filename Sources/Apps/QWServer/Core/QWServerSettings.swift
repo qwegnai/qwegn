@@ -66,6 +66,7 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
     public var prefillChunkSize: Int
     public var maxConcurrentSessions: Int
     public var lsaMode: String
+    public var mzfMode: String
     public var lsaBudget: Int
     public var lsaClusterBlock: Int
     public var lsaSidecarPath: String
@@ -206,6 +207,7 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         prefillChunkSize: Int = QWPrefillLimits.chunkRows,
         maxConcurrentSessions: Int = QWCacheConfig.defaultMaxConcurrentSessions,
         lsaMode: String = "auto",
+        mzfMode: String = "auto",
         lsaBudget: Int = QWLSAConfig.defaultBudget,
         lsaClusterBlock: Int = QWLSAConfig.defaultClusterBlock,
         lsaSidecarPath: String = "",
@@ -279,6 +281,7 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         self.prefillChunkSize = prefillChunkSize
         self.maxConcurrentSessions = max(1, min(16, maxConcurrentSessions))
         self.lsaMode = lsaMode
+        self.mzfMode = mzfMode
         self.lsaBudget = lsaBudget
         self.lsaClusterBlock = lsaClusterBlock
         self.lsaSidecarPath = lsaSidecarPath
@@ -369,6 +372,7 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         let decodedSessions = try c.decodeIfPresent(Int.self, forKey: .maxConcurrentSessions) ?? QWCacheConfig.defaultMaxConcurrentSessions
         self.maxConcurrentSessions = max(1, min(16, decodedSessions))
         self.lsaMode = try c.decodeIfPresent(String.self, forKey: .lsaMode) ?? "auto"
+        self.mzfMode = try c.decodeIfPresent(String.self, forKey: .mzfMode) ?? "auto"
         self.lsaBudget = try c.decodeIfPresent(Int.self, forKey: .lsaBudget) ?? QWLSAConfig.defaultBudget
         self.lsaClusterBlock = try c.decodeIfPresent(Int.self, forKey: .lsaClusterBlock) ?? QWLSAConfig.defaultClusterBlock
         self.lsaSidecarPath = try c.decodeIfPresent(String.self, forKey: .lsaSidecarPath) ?? ""
@@ -479,11 +483,13 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
                 budget: lsaBudget,
                 clusterBlock: lsaClusterBlock,
                 sidecarPath: lsaSidecarPath,
-                crossLoopReuse: lsaCrossLoopReuse
+                crossLoopReuse: lsaCrossLoopReuse,
+                mzfMode: QWMZFMode.parse(mzfMode) ?? .auto
             )
         }
         set {
             lsaMode = newValue.mode.rawValue
+            mzfMode = newValue.mzfMode.rawValue
             lsaBudget = newValue.budget
             lsaClusterBlock = newValue.clusterBlock
             lsaSidecarPath = newValue.sidecarPath
@@ -511,10 +517,26 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
 
     /// Reinstates the engine's top-performance default settings while preserving
     /// the currently selected model, model aliases, and host/port configuration.
-    public mutating func resetToTopPerformanceDefaults(for descriptor: QWModelDescriptor? = nil) {
+    public mutating func resetToTopPerformanceDefaults(
+        for descriptor: QWModelDescriptor? = nil,
+        drafters: [DiscoveredModel]? = nil
+    ) {
         let resolvedDescriptor = descriptor ?? (try? validatePrimaryModel())
-        let specDefaults = QWSpeculativeParameters.topPerformanceDefaults(for: resolvedDescriptor)
-        speculativeParameters = specDefaults
+        let expanded = modelPackPath.trimmingCharacters(in: .whitespacesAndNewlines).expandingTildePath
+        let canonicalName = expanded.isEmpty
+            ? modelName
+            : QWModelRoot.canonicalModelName(for: URL(fileURLWithPath: expanded))
+        let resolvedDrafters = drafters ?? Self.scanDrafterModelsDirectory(in: resolvedModelsDirectoryURL.path)
+        let rec = Self.resolveRecommendedSpeculation(
+            for: resolvedDescriptor,
+            packPath: expanded,
+            drafters: resolvedDrafters,
+            targetModelName: canonicalName,
+            preferExactBackend: false
+        )
+        speculativeParameters = rec.speculation
+        dflashDraftPackPath = rec.dflashPackPath ?? ""
+        dflashSelectorTopK = 16
         maxContext = resolvedDescriptor?.maxPositionEmbeddings ?? 4096
         kvMode = "q4"
         ropeScalingType = "none"
@@ -530,6 +552,7 @@ public struct QWServerSettings: Codable, Sendable, Equatable {
         gdnPrefill = "chunked"
         evictPrefillScratch = "auto"
         lsaMode = "auto"
+        mzfMode = "auto"
         lsaBudget = QWLSAConfig.defaultBudget
         lsaClusterBlock = QWLSAConfig.defaultClusterBlock
         lsaSidecarPath = ""

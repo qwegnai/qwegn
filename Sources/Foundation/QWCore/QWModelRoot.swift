@@ -40,10 +40,12 @@ public struct QWModelRoot: Sendable {
     /// The `config.json`, or `nil` when the root holds none.
     public let configURL: URL?
     public let preference: QWWeightSourcePreference
+    private let resolvedInputURL: URL
 
     public init(url: URL, preference: QWWeightSourcePreference = .auto) {
         let fm = FileManager.default
         let resolvedURL = Self.resolveSnapshotDirectory(url, fileManager: fm)
+        self.resolvedInputURL = resolvedURL
         var isDirectory: ObjCBool = false
         let exists = fm.fileExists(atPath: resolvedURL.path, isDirectory: &isDirectory)
         let isDir = exists && isDirectory.boolValue
@@ -214,6 +216,124 @@ public struct QWModelRoot: Sendable {
             if fm.fileExists(atPath: candidate.path) { return candidate }
         }
         return nil
+    }
+
+    /// Returns the lexicographically first incomplete `.part` staging file inside this model directory
+    /// when no complete weight container is present (never falling back to parent directories).
+    public func firstIncompletePartFile(fileManager fm: FileManager = .default) -> URL? {
+        guard kind == nil else { return nil }
+        let isExplicitQWP = resolvedInputURL.pathExtension.lowercased() == "qwp"
+        let candidateDir = isExplicitQWP
+            ? resolvedInputURL.deletingLastPathComponent()
+            : resolvedInputURL
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: candidateDir.path, isDirectory: &isDir), isDir.boolValue else {
+            return nil
+        }
+        guard let entries = try? fm.contentsOfDirectory(
+            at: candidateDir, includingPropertiesForKeys: nil, options: []
+        ) else {
+            return nil
+        }
+        let targetName = resolvedInputURL.lastPathComponent
+        return entries
+            .filter { url in
+                let name = url.lastPathComponent
+                guard name.hasSuffix(".part") else { return false }
+                if !isExplicitQWP { return true }
+                return name == targetName + ".part" || name.hasPrefix("." + targetName + ".")
+            }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .first
+    }
+
+    private static let quantSuffixPrefixes = [
+        "qwp", "fast", "shvq", "hq", "aq", "vq", "q4", "q8", "fp16", "bf16", "mxfp", "mixed", "nvfp"
+    ]
+
+    /// Strips trailing quantization/profile suffix tokens (e.g. `-QWP_4`, `-QWP-Mixed`, `-Fast`).
+    public static func stripQuantSuffixTokens(_ dirName: String) -> String {
+        var parts = dirName.split(separator: "-").map(String.init)
+        while let last = parts.last?.lowercased(),
+              parts.count > 1,
+              quantSuffixPrefixes.contains(where: { last.hasPrefix($0) }) {
+            parts.removeLast()
+        }
+        return parts.joined(separator: "-")
+    }
+
+    /// Strips a trailing `-v<digits>` revision suffix when present (e.g. `Qwen4-35B-A3B-QAT-v2`).
+    public static func stripTrailingRevisionSuffix(_ stem: String) -> String? {
+        let parts = stem.split(separator: "-").map(String.init)
+        guard parts.count > 1, let last = parts.last?.lowercased(),
+              last.count >= 2, last.first == "v",
+              last.dropFirst().allSatisfy(\.isNumber) else {
+            return nil
+        }
+        return parts.dropLast().joined(separator: "-")
+    }
+
+    private static func isValidTwoSegmentRepoID(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("/"), !trimmed.hasPrefix("~"),
+              !trimmed.hasPrefix("."), !trimmed.contains(".."),
+              !trimmed.contains("://"),
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            return false
+        }
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        for seg in parts {
+            guard let first = seg.unicodeScalars.first,
+                  CharacterSet.alphanumerics.contains(first),
+                  seg.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+                return false
+            }
+        }
+        let lowerRepo = parts[1].lowercased()
+        return ![".qwp", ".safetensors", ".gguf"].contains(where: { lowerRepo.hasSuffix($0) })
+    }
+
+    /// Derives ordered Hugging Face companion drafter repo candidates (`DFlash2` / `DSpine`) for `primaryRepo`.
+    public static func companionDrafterRepoCandidates(
+        primaryRepo: String,
+        configuredCompanion: String? = nil
+    ) -> [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        if let cfg = configuredCompanion?.trimmingCharacters(in: .whitespacesAndNewlines),
+           isValidTwoSegmentRepoID(cfg),
+           seen.insert(cfg).inserted {
+            out.append(cfg)
+        }
+        let trimmed = primaryRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidTwoSegmentRepoID(trimmed) else { return out }
+        let parts = trimmed.split(separator: "/")
+        let org = String(parts[0])
+        let repoName = String(parts[1])
+        let lowerRepo = repoName.lowercased()
+        guard !lowerRepo.contains("-dflash"), !lowerRepo.contains("-dspine"),
+              !lowerRepo.contains("dflash"), !lowerRepo.contains("dspine"),
+              !lowerRepo.contains("dspark"), !lowerRepo.contains("dfly") else {
+            return out
+        }
+        let stem = stripQuantSuffixTokens(repoName)
+        guard !stem.isEmpty else { return out }
+        var stems = [stem]
+        if let revStem = stripTrailingRevisionSuffix(stem), !revStem.isEmpty {
+            stems.append(revStem)
+        }
+        for s in stems {
+            for suffix in ["-DFlash2-QWP_4", "-DFlash2-QWP_8", "-DSpine-QWP_4"] {
+                let cand = "\(org)/\(s)\(suffix)"
+                if seen.insert(cand).inserted {
+                    out.append(cand)
+                }
+            }
+        }
+        return out
     }
 
     private static func resolveWeights(root: URL,

@@ -6,6 +6,7 @@
 #include "../include/qw_mla_dequant.metalh"
 
 using namespace metal;
+constant bool QW_FC_MLA_POLAR_KPE [[function_constant(249)]];
 
 #define MLA_SPLIT_HG   16u
 #define MLA_SPLIT_TK   16u
@@ -283,11 +284,13 @@ kernel void qwg_mla_dsa_sparse_attn_mma_split(
     if (tid < MLA_SPLIT_HG) { mH[tid] = -1e30f; lH[tid] = 0.0f; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    const bool usePolarKPe = is_function_constant_defined(QW_FC_MLA_POLAR_KPE) && QW_FC_MLA_POLAR_KPE;
+    const uint ropeStride = usePolarKPe ? 64u : qw_mla_dsa_rope_dim(p);
     const uint rl = qw_mla_split_row(lane), cl = qw_mla_split_col(lane);
     const uint sHb = sg & 1u, sTb = (sg >> 1u) & 1u, kHalf = sg >> 2u;
     device const half* qBase = qAbs + ((size_t)t * p.qHeads + h0 + sHb * 8u) * MLA_SPLIT_RANK;
     device const half* qRopeBase = mlaQFull + (size_t)t * p.qFullStride + p.qRopeOffset
-                                   + (size_t)(h0 + sHb * 8u) * p.ropeDim;
+                                   + (size_t)(h0 + sHb * 8u) * ropeStride;
 
     simdgroup_float8x8 oacc0[8], oacc1[8];
     #pragma clang loop unroll(full)
@@ -326,32 +329,57 @@ kernel void qwg_mla_dsa_sparse_attn_mma_split(
             simdgroup_load(kf, ks + sTb * 8u * MLA_SPLIT_KS + d * 8u, MLA_SPLIT_KS, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(sacc, qf, kf, sacc);
         }
-        for (uint ropeOff = 0u; ropeOff < p.ropeDim; ropeOff += 64u) {
-            const uint chunkCols = min(64u, p.ropeDim - ropeOff);
-            const uint kpVecs = chunkCols >> 2u;
-            for (uint i = tid; i < MLA_SPLIT_TK * kpVecs; i += 256u) {
-                const uint r = i / kpVecs;
-                const uint c4 = (i - r * kpVecs) * 4u;
-                const uint slot = s0 + r;
-                half4 rv = half4(0.0h);
-                if (slot < sEnd) {
-                    const uint j = isDenseStream
-                        ? (startTok + slot)
-                        : (directSeq ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u));
-                    const uint kpIdx = (p.kPeRingMask != 0u) ? (j & p.kPeRingMask) : j;
-                    rv = *(device const half4*)(kPeCache + (size_t)kpIdx * p.ropeDim + ropeOff + c4);
-                }
-                *(threadgroup half4*)(kpsSp.kps + r * MLA_SPLIT_KPS + c4) = rv;
+        if (usePolarKPe) {
+            const uint r = tid >> 4u, c4 = (tid & 15u) << 2u;
+            const uint slot = s0 + r;
+            half4 rv = half4(0.0h);
+            if (slot < sEnd) {
+                const uint j = isDenseStream
+                    ? (startTok + slot)
+                    : (directSeq ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u));
+                const uint kpIdx = (p.kPeRingMask != 0u) ? (j & p.kPeRingMask) : j;
+                device const uchar* peBase = (device const uchar*)kPeCache;
+                const char4 q4 = *(device const char4*)(peBase + (size_t)kpIdx * 64ul + c4);
+                const half sc = *((device const half*)(peBase + qw_mla_dsa_kpe_polar_scale_off(p)) + kpIdx);
+                rv = half4(q4) * sc;
             }
+            *(threadgroup half4*)(kpsSp.kps + r * MLA_SPLIT_KPS + c4) = rv;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            const uint ropeTiles = chunkCols >> 3u;
-            for (uint d = kHalf; d < ropeTiles; d += 2u) {
+            for (uint d = kHalf; d < 8u; d += 2u) {
                 simdgroup_half8x8 qf, kf;
-                simdgroup_load(qf, qRopeBase + ropeOff + d * 8u, p.ropeDim);
+                simdgroup_load(qf, qRopeBase + d * 8u, 64u);
                 simdgroup_load(kf, kpsSp.kps + sTb * 8u * MLA_SPLIT_KPS + d * 8u, MLA_SPLIT_KPS, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(sacc, qf, kf, sacc);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            for (uint ropeOff = 0u; ropeOff < ropeStride; ropeOff += 64u) {
+                const uint chunkCols = min(64u, ropeStride - ropeOff);
+                const uint kpVecs = chunkCols >> 2u;
+                for (uint i = tid; i < MLA_SPLIT_TK * kpVecs; i += 256u) {
+                    const uint r = i / kpVecs;
+                    const uint c4 = (i - r * kpVecs) * 4u;
+                    const uint slot = s0 + r;
+                    half4 rv = half4(0.0h);
+                    if (slot < sEnd) {
+                        const uint j = isDenseStream
+                            ? (startTok + slot)
+                            : (directSeq ? slot : min(uint(max(rowList[slot], 0)), seqLen - 1u));
+                        const uint kpIdx = (p.kPeRingMask != 0u) ? (j & p.kPeRingMask) : j;
+                        rv = *(device const half4*)(kPeCache + (size_t)kpIdx * ropeStride + ropeOff + c4);
+                    }
+                    *(threadgroup half4*)(kpsSp.kps + r * MLA_SPLIT_KPS + c4) = rv;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                const uint ropeTiles = chunkCols >> 3u;
+                for (uint d = kHalf; d < ropeTiles; d += 2u) {
+                    simdgroup_half8x8 qf, kf;
+                    simdgroup_load(qf, qRopeBase + ropeOff + d * 8u, ropeStride);
+                    simdgroup_load(kf, kpsSp.kps + sTb * 8u * MLA_SPLIT_KPS + d * 8u, MLA_SPLIT_KPS, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(sacc, qf, kf, sacc);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
         }
         {
             const auto e = sacc.thread_elements();

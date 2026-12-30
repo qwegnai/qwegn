@@ -4,9 +4,133 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "qw_fastmath_safe.metalh"
+#include "qw_mzf_polar.metalh"
 using namespace metal;
 
 constant constexpr uint EMEANS_MAX_CLUSTER_CAP = 28u;
+
+METAL_FUNC uint64_t emeans_polar_rms_byte_off(uint flags) {
+    return uint64_t(flags >> 8u) << 6u;
+}
+
+METAL_FUNC float emeans_read_pool_elem(device const void* pooled,
+                                       uint64_t polarRmsByteOff,
+                                       uint poolIdx,
+                                       uint d,
+                                       uint indexDim) {
+    if (polarRmsByteOff == 0ul) {
+        return float(((device const half*)pooled)[uint64_t(poolIdx) * indexDim + d]);
+    }
+    device const uchar* base = (device const uchar*)pooled;
+    device const half* rmsBuf = (device const half*)(base + polarRmsByteOff);
+    const uchar b = base[uint64_t(poolIdx) * (indexDim >> 1u) + (d >> 1u)];
+    const uint nib = ((d & 1u) == 0u) ? (b & 0xFu) : (b >> 4u);
+    return float(kGaussianLM4[nib]) * float(rmsBuf[poolIdx]);
+}
+
+METAL_FUNC float emeans_pool_rms(device const void* pooled,
+                                 uint64_t polarRmsByteOff,
+                                 uint poolIdx) {
+    if (polarRmsByteOff == 0ul) return 1.0f;
+    return float(((device const half*)((device const uchar*)pooled + polarRmsByteOff))[poolIdx]);
+}
+
+METAL_FUNC float4 emeans_read_pool_f4(device const void* pooled,
+                                      uint64_t polarRmsByteOff,
+                                      uint poolIdx,
+                                      uint d4,
+                                      uint rawDim,
+                                      float scale) {
+    if (polarRmsByteOff == 0ul) {
+        const half4 h = *((device const half4*)(((device const half*)pooled) + uint64_t(poolIdx) * rawDim) + d4);
+        return float4(h) * scale;
+    }
+    const ushort p4 = ((device const ushort*)(((device const uchar*)pooled) + uint64_t(poolIdx) * (rawDim >> 1u)))[d4];
+    return float4(float(kGaussianLM4[(p4 >>  0u) & 0xFu]),
+                  float(kGaussianLM4[(p4 >>  4u) & 0xFu]),
+                  float(kGaussianLM4[(p4 >>  8u) & 0xFu]),
+                  float(kGaussianLM4[(p4 >> 12u) & 0xFu])) * scale;
+}
+
+METAL_FUNC float emeans_pool_norm2(device const void* pooled,
+                                   uint64_t polarRmsByteOff,
+                                   uint poolIdx,
+                                   uint dLim,
+                                   uint rawDim,
+                                   bool vec4OK) {
+    float n2 = 0.0f;
+    if (vec4OK) {
+        const float rms = emeans_pool_rms(pooled, polarRmsByteOff, poolIdx);
+        for (uint d4 = 0u; d4 < (dLim >> 2u); d4++) {
+            const float4 v = emeans_read_pool_f4(pooled, polarRmsByteOff, poolIdx, d4, rawDim, rms);
+            n2 += dot(v, v);
+        }
+    } else {
+        for (uint d = 0u; d < dLim; d++) {
+            const float v = emeans_read_pool_elem(pooled, polarRmsByteOff, poolIdx, d, rawDim);
+            n2 = fma(v, v, n2);
+        }
+    }
+    return n2;
+}
+
+METAL_FUNC float4 emeans_dot_cent4(device const void* pooled,
+                                   uint64_t polarRmsByteOff,
+                                   uint poolIdx,
+                                   threadgroup const half* tgCent,
+                                   uint j,
+                                   uint dOffset,
+                                   uint dCount,
+                                   uint rawDim,
+                                   float invScale,
+                                   bool vec4OK) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    if (vec4OK) {
+        const float effScale = emeans_pool_rms(pooled, polarRmsByteOff, poolIdx) * invScale;
+        const uint base4 = dOffset >> 2u, cnt4 = dCount >> 2u;
+        threadgroup const half4* c0 = (threadgroup const half4*)(tgCent + (j + 0u) * 128u + dOffset);
+        threadgroup const half4* c1 = (threadgroup const half4*)(tgCent + (j + 1u) * 128u + dOffset);
+        threadgroup const half4* c2 = (threadgroup const half4*)(tgCent + (j + 2u) * 128u + dOffset);
+        threadgroup const half4* c3 = (threadgroup const half4*)(tgCent + (j + 3u) * 128u + dOffset);
+        for (uint d4 = 0u; d4 < cnt4; d4++) {
+            const float4 v = emeans_read_pool_f4(pooled, polarRmsByteOff, poolIdx, base4 + d4, rawDim, effScale);
+            s0 += dot(v, float4(c0[d4]));
+            s1 += dot(v, float4(c1[d4]));
+            s2 += dot(v, float4(c2[d4]));
+            s3 += dot(v, float4(c3[d4]));
+        }
+    } else {
+        threadgroup const half* c0 = tgCent + (j + 0u) * 128u + dOffset;
+        threadgroup const half* c1 = tgCent + (j + 1u) * 128u + dOffset;
+        threadgroup const half* c2 = tgCent + (j + 2u) * 128u + dOffset;
+        threadgroup const half* c3 = tgCent + (j + 3u) * 128u + dOffset;
+        for (uint d = 0u; d < dCount; d++) {
+            const float v = emeans_read_pool_elem(pooled, polarRmsByteOff, poolIdx, dOffset + d, rawDim) * invScale;
+            s0 = fma(v, float(c0[d]), s0);
+            s1 = fma(v, float(c1[d]), s1);
+            s2 = fma(v, float(c2[d]), s2);
+            s3 = fma(v, float(c3[d]), s3);
+        }
+    }
+    return float4(s0, s1, s2, s3);
+}
+
+METAL_FUNC half4 emeans_read_pool_vec4(device const void* pooled,
+                                       uint64_t polarRmsByteOff,
+                                       uint poolIdx,
+                                       uint d4,
+                                       uint indexDim) {
+    if (polarRmsByteOff == 0ul) {
+        return *((device const half4*)(((device const half*)pooled) + uint64_t(poolIdx) * indexDim) + d4);
+    }
+    device const uchar* base = (device const uchar*)pooled;
+    const half rms = ((device const half*)(base + polarRmsByteOff))[poolIdx];
+    const ushort packed4 = ((device const ushort*)(base + uint64_t(poolIdx) * (indexDim >> 1u)))[d4];
+    return half4(kGaussianLM4[(packed4 >>  0u) & 0xFu] * rms,
+                 kGaussianLM4[(packed4 >>  4u) & 0xFu] * rms,
+                 kGaussianLM4[(packed4 >>  8u) & 0xFu] * rms,
+                 kGaussianLM4[(packed4 >> 12u) & 0xFu] * rms);
+}
 
 struct EmeansSelParams {
     uint T;
@@ -52,7 +176,8 @@ static inline EmeansSelGeom emeans_sel_geom(constant EmeansSelParams& p, uint un
     EmeansSelGeom g;
     g.qRow = (p.rowStep > 1u) ? min(unit * p.rowStep + (p.rowStep - 1u), p.maxRow - 1u) : unit;
     const uint poolShift = ((p.flags & 0x10u) != 0u) ? (p.flags & 0xFu) : 2u;
-    g.totalBlocks = (p.pos0 + g.qRow + 1u) >> poolShift;
+    const bool expandGroups = (p.flags & 0x20u) != 0u;
+    g.totalBlocks = expandGroups ? ((p.pos0 + g.qRow) >> poolShift) : ((p.pos0 + g.qRow + 1u) >> poolShift);
     const uint denseLim = p.hasSink + p.budgetBlocks + p.windowBlocks;
     g.dense = (g.totalBlocks <= denseLim);
     g.middleEnd = 0u; g.minPool = p.hasSink; g.numMiddle = 0u; g.kEff = 0u;
@@ -124,6 +249,24 @@ static inline void emeans_sort_and_emit(device int*               outRow,
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
+    }
+    const bool expandGroups = (p.flags & 0x20u) != 0u;
+    if (expandGroups) {
+        const uint poolShift = ((p.flags & 0x10u) != 0u) ? (p.flags & 0xFu) : 2u;
+        const uint kp = 1u << poolShift;
+        for (uint i = tid; i < kTarget; i += 256u) {
+            const uint baseTok = keep[i] << poolShift;
+            for (uint o = 0u; o < kp; ++o) outRow[i * kp + o] = int(baseTok + o);
+        }
+        const uint tailStart = g.totalBlocks << poolShift;
+        const uint tailEnd = p.pos0 + g.qRow + 1u;
+        const uint tailCnt = (tailEnd > tailStart) ? (tailEnd - tailStart) : 0u;
+        const uint tailBase = kTarget << poolShift;
+        for (uint t = tid; t < kp; t += 256u) {
+            outRow[tailBase + t] = (t < tailCnt) ? int(tailStart + t) : -1;
+        }
+        if (p.writeCount != 0u && tid == 0u) blockCount[g.qRow] = tailBase + tailCnt;
+        return;
     }
     if (p.hasSink != 0u && tid == 0u) outRow[0] = 0;
     for (uint i = tid; i < kTarget; i += 256u) outRow[p.hasSink + i] = int(keep[i]);

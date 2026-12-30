@@ -144,7 +144,14 @@ extension SettingsView {
 
                     formRow(label: "Drafter Model:", key: "dflashDraftPackPath") {
                         HStack(spacing: 8) {
-                            Picker("", selection: $draftSettings.dflashDraftPackPath) {
+                            Picker("", selection: Binding(
+                                get: { draftSettings.dflashDraftPackPath },
+                                set: { newPath in
+                                    draftSettings.dflashDraftPackPath = newPath
+                                    syncDrafterBackendFromPack(newPath)
+                                    validateModelAndDrafterOnSelection()
+                                }
+                            )) {
                                 ForEach(selectableDrafterModels) { m in
                                     Text(m.name).tag(m.packPath)
                                 }
@@ -152,10 +159,6 @@ extension SettingsView {
                             .labelsHidden()
                             .pickerStyle(.menu)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .onChange(of: draftSettings.dflashDraftPackPath) { _, newPath in
-                                syncDrafterBackendFromPack(newPath)
-                                validateModelAndDrafterOnSelection()
-                            }
 
                             Button(action: refreshDiscoveredModels) {
                                 Image(systemName: "arrow.clockwise")
@@ -173,6 +176,10 @@ extension SettingsView {
                         HStack(spacing: 8) {
                             TextField("~/.qwg/models/<drafter-pack>", text: $draftSettings.dflashDraftPackPath)
                                 .textFieldStyle(.roundedBorder)
+                                .onSubmit {
+                                    syncDrafterBackendFromPack(draftSettings.dflashDraftPackPath)
+                                    validateModelAndDrafterOnSelection()
+                                }
                             Button("Browse...") {
                                 selectDrafterPackFile()
                             }
@@ -255,9 +262,14 @@ extension SettingsView {
         }
     }
 
-    private func syncDrafterBackendFromPack(_ path: String) {
-        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let inferred = QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: path)
+    func syncDrafterBackendFromPack(_ path: String) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let expanded = trimmed.expandingTildePath
+        let isKnown = discoveredDrafterModels.contains(where: { $0.packPath == trimmed || $0.packPath == expanded })
+            || FileManager.default.fileExists(atPath: expanded)
+        guard isKnown else { return }
+        let inferred = QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: expanded)
         if isExternalDrafterSelected {
             if draftSettings.mtpBackend != inferred.backend {
                 draftSettings.mtpBackend = inferred.backend

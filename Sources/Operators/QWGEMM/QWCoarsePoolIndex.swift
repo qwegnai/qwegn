@@ -57,8 +57,11 @@ public enum QWCoarsePoolIndex {
             qChannels: Int = 0,
             idxHeads: Int = 0,
             poolShift: Int = 2,
+            polarRmsByteOff: Int = 0,
             flags: UInt32 = 0
         ) {
+            precondition(polarRmsByteOff >= 0 && (polarRmsByteOff & 63) == 0,
+                         "polarRmsByteOff must be 64-byte aligned")
             self.T = UInt32(T)
             self.pos0 = UInt32(pos0)
             self.indexDim = UInt32(indexDim)
@@ -75,7 +78,8 @@ public enum QWCoarsePoolIndex {
             self.qChannels = UInt32(qChannels)
             self.idxHeads = UInt32(idxHeads)
             let sh = UInt32(max(0, min(15, poolShift)))
-            self.flags = (flags & ~0x1F) | 0x10 | sh
+            let lineOff = UInt32(polarRmsByteOff >> 6)
+            self.flags = (lineOff << 8) | (flags & 0xE0) | 0x10 | sh
         }
     }
 
@@ -197,13 +201,15 @@ public enum QWCoarsePoolIndex {
         hasSink: Bool = false,
         writeCount: Bool = true,
         probeClusters: Int,
-        poolShift: Int = 2
+        poolShift: Int = 2,
+        expandGroups: Bool = false
     ) -> BatchGeometry {
         let effMaxRow = maxRow ?? units
         let lastRow = rowStep > 1
             ? min((units - 1) * rowStep + rowStep - 1, max(0, effMaxRow - 1))
             : max(0, units - 1)
-        let totalBlocks = (pos0 + lastRow + 1) >> max(0, poolShift)
+        let sh = max(0, poolShift)
+        let totalBlocks = expandGroups ? ((pos0 + lastRow) >> sh) : ((pos0 + lastRow + 1) >> sh)
         let denseLim = (hasSink ? 1 : 0) + budgetBlocks + windowBlocks
         if totalBlocks <= denseLim {
             return BatchGeometry(totalBlocks: totalBlocks, middleEnd: 0, numMacros: 0,
@@ -235,14 +241,19 @@ public enum QWCoarsePoolIndex {
         csr: LayerCSR,
         startMacro: Int,
         numMacros: Int,
-        indexDim: Int
+        indexDim: Int,
+        polarRmsByteOff: Int = 0
     ) {
         guard numMacros > 0, startMacro >= 0 else { return }
+        precondition(polarRmsByteOff >= 0 && (polarRmsByteOff & 63) == 0,
+                     "polarRmsByteOff must be 64-byte aligned")
         let clamped = min(numMacros, max(0, csr.maxMacros - startMacro))
         guard clamped > 0 else { return }
         var startU = UInt32(startMacro)
         var countU = UInt32(clamped)
-        var dimU = UInt32(indexDim)
+        let lineOff = UInt32(polarRmsByteOff >> 6)
+        precondition(lineOff < (1 << 23), "polarRmsByteOff exceeds 512 MiB bitfield")
+        var dimU = UInt32(indexDim & 0x1FF) | (lineOff << 9)
         let useWide = indexDim > 128 && (widePso.map { $0.effectiveMaxThreadsPerThreadgroup >= 512 } ?? false)
         let activePso = useWide ? widePso! : pso
         let tgWidth = min(useWide ? 512 : 256, activePso.effectiveMaxThreadsPerThreadgroup)
@@ -272,7 +283,8 @@ public enum QWCoarsePoolIndex {
         numClusters: Int,
         maxMiddlePools: Int,
         encodeScoreCands: (any MTLComputeCommandEncoder, Int, inout SelectParams) -> Void,
-        encodeFlatFallback: (any MTLComputeCommandEncoder, inout SelectParams) -> Void
+        encodeFlatFallback: (any MTLComputeCommandEncoder, inout SelectParams) -> Void,
+        beforeFinalize: ((any MTLComputeCommandEncoder, Int, inout SelectParams) -> Void)? = nil
     ) {
         let units = Int(params.T)
         let plen = MemoryLayout<SelectParams>.stride
@@ -288,6 +300,10 @@ public enum QWCoarsePoolIndex {
             let maxCand = max(1, min(scratch.candCap, maxPossibleMiddle))
             encodeScoreCands(enc, maxCand, &params)
             barrierIfConcurrent(enc)
+            if let beforeFinalize {
+                beforeFinalize(enc, maxCand, &params)
+                barrierIfConcurrent(enc)
+            }
             enc.setComputePipelineState(pipelines.finalize)
             blockList.bind(enc, index: 0)
             blockCount.bind(enc, index: 1)
@@ -319,6 +335,10 @@ public enum QWCoarsePoolIndex {
         let maxCand = max(1, min(scratch.candCap, maxPossibleMiddle))
         encodeScoreCands(enc, maxCand, &params)
         barrierIfConcurrent(enc)
+        if let beforeFinalize {
+            beforeFinalize(enc, maxCand, &params)
+            barrierIfConcurrent(enc)
+        }
 
         enc.setComputePipelineState(pipelines.finalize)
         blockList.bind(enc, index: 0)

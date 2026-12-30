@@ -17,7 +17,9 @@ extension QWHal {
         lowGPR: Bool = false,
         hasSoftcap: Bool = false,
         tile16DirectBias: Bool? = nil,
-        swigluRotated: Bool? = nil
+        swigluRotated: Bool? = nil,
+        polarKPe: Bool = false,
+        kvModeCode: UInt8? = nil
     ) -> MTLFunctionConstantValues {
         let fc = MTLFunctionConstantValues()
         func setU32(_ v: Int, at idx: Int) {
@@ -130,6 +132,9 @@ extension QWHal {
         fc.setConstantValue(&swRot, type: .bool, index: 247)
         var mhcPostScale = geometry.mhcConfig?.postScale ?? Float(2.0)
         fc.setConstantValue(&mhcPostScale, type: .float, index: 248)
+        var mlaPolarKPe = polarKPe
+        fc.setConstantValue(&mlaPolarKPe, type: .bool, index: 249)
+        setU32(Int(kvModeCode ?? 3), at: 250)
         return fc
     }
 

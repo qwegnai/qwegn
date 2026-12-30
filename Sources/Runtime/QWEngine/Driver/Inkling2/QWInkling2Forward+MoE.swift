@@ -144,6 +144,14 @@ extension QWInkling2Forward {
                                                  count: m * view.k, dtype: .f16)
             let yBF16TV = QWTensorValue(region: QWMRegion(buffer: yBuf, base: 0, length: yBuf.length),
                                         offset: yOff, shape: QWTensorShape([m * view.n], .bf16))
+            if view.isSWAR {
+                try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: view, x: x16TV, y: yBF16TV, rows: m)
+                return
+            }
+            if view.isInt8NAX {
+                try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: view, x: x16TV, y: yBF16TV, rows: m)
+                return
+            }
             if canUseQuantNax(view, rows: m) {
                 try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x16TV, y16: x16TV, y32: yBF16TV, rows: m)
                 return
@@ -217,6 +225,17 @@ extension QWInkling2Forward {
             }
             let srcBF16 = xIsF32 ? session.qwpF16OutBuf : xBuf
             let srcBF16Off = xIsF32 ? 0 : xOff
+            if view.isSWAR || view.isInt8NAX {
+                encodeRotateToF16(enc, srcBF16: srcBF16, srcOff: srcBF16Off, dst: session.qwpF16InBuf,
+                                  count: m * view.k, rotate: view.isRotated, outIsF32: false)
+                let x16TV = session.qwpF16InTV.slice(byteOffset: 0, count: m * view.k, dtype: .f16)
+                if view.isSWAR {
+                    try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: view, x: x16TV, y: yTV, rows: m)
+                } else {
+                    try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: view, x: x16TV, y: yTV, rows: m)
+                }
+                return
+            }
             if canUseQuantNax(view, rows: m) {
                 encodeRotateToF16(enc, srcBF16: srcBF16, srcOff: srcBF16Off, dst: session.qwpF16InBuf,
                                   count: m * view.k, rotate: view.isRotated, outIsF32: false)
@@ -275,6 +294,14 @@ extension QWInkling2Forward {
                               count: t * view.k, rotate: view.isRotated)
         }
         let x16 = session.qwpF16InTV.slice(byteOffset: 0, count: t * view.k, dtype: .f16)
+        if view.isSWAR {
+            try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: view, x: x16, y: yBF16, rows: t)
+            return
+        }
+        if view.isInt8NAX {
+            try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: view, x: x16, y: yBF16, rows: t)
+            return
+        }
         if canUseQuantNax(view, rows: t) {
             try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x16, y16: x16, y32: yBF16, rows: t)
             return
@@ -568,7 +595,9 @@ extension QWInkling2Forward {
         }
 
         if case .qwp(let gateUp, let down) = lw.experts {
-            if hal.caps.supportsSimdgroupMMA && t > 16 {
+            let canGroupedQWP = hal.caps.supportsSimdgroupMMA && t > 16
+                && ((!gateUp.isInt8NAX && !down.isInt8NAX) || hal.caps.isMetal4TensorCapable)
+            if canGroupedQWP {
                 encodeRotateToF16(moeEnc, srcBF16: session.normBuf, dst: session.qwpF16InBuf,
                                   count: t * H, rotate: gateUp.isRotated, outIsF32: false)
                 let xInSlice = QWFPBufferSlice(buffer: session.qwpF16InBuf, offset: 0, bytes: t * H * 2)
@@ -602,7 +631,8 @@ extension QWInkling2Forward {
                 encodeRotateToF16(moeEnc, srcBF16: session.normBuf, dst: session.qwpMoERotF32Buf,
                                   count: t * H, rotate: gateUp.isRotated, outIsF32: true)
                 let xRotTV = session.qwpMoERotF32TV.slice(byteOffset: 0, count: t * H, dtype: .f32)
-                if t >= 2 && QWGemm.supportsCompactQWP(gateUp: gateUp, down: down) && compactSlotCapOk {
+                if (t >= 2 || gateUp.isSWAR || down.isSWAR)
+                    && QWGemm.supportsCompactQWP(gateUp: gateUp, down: down) && compactSlotCapOk {
                     let dnSlotTV = session.qwpMoEGUF32TV.slice(byteOffset: 0, count: t * topK * H, dtype: .f32)
                     try QWGemm.encodeMoEQWPCompactRoutedCombine(
                         moeEnc, hal: hal,

@@ -307,6 +307,12 @@ public struct CompletionExecutionChoice: Sendable {
     public let promptTokens: Int
     public let completionTokens: Int
     public let logprobs: CompletionLogprobs?
+    public let ttftMs: Double?
+    public let decodeTokPerSec: Double?
+    public let cacheHitTokens: Int
+    public let cacheTier: String?
+    public let cacheActive: Bool
+    public let speculativeSummary: String?
 
     public init(
         index: Int,
@@ -314,7 +320,13 @@ public struct CompletionExecutionChoice: Sendable {
         finishReason: String,
         promptTokens: Int,
         completionTokens: Int,
-        logprobs: CompletionLogprobs?
+        logprobs: CompletionLogprobs?,
+        ttftMs: Double? = nil,
+        decodeTokPerSec: Double? = nil,
+        cacheHitTokens: Int = 0,
+        cacheTier: String? = nil,
+        cacheActive: Bool = false,
+        speculativeSummary: String? = nil
     ) {
         self.index = index
         self.text = text
@@ -322,6 +334,12 @@ public struct CompletionExecutionChoice: Sendable {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
         self.logprobs = logprobs
+        self.ttftMs = ttftMs
+        self.decodeTokPerSec = decodeTokPerSec
+        self.cacheHitTokens = cacheHitTokens
+        self.cacheTier = cacheTier
+        self.cacheActive = cacheActive
+        self.speculativeSummary = speculativeSummary
     }
 }
 
@@ -329,14 +347,32 @@ public struct CompletionExecutionResult: Sendable {
     public let choices: [CompletionExecutionChoice]
     public let totalPromptTokens: Int
     public let totalCompletionTokens: Int
+    public let ttftMs: Double?
+    public let decodeTokPerSec: Double?
+    public let cacheHitTokens: Int
+    public let cacheTier: String?
+    public let cacheActive: Bool
+    public let speculativeSummary: String?
 
     public init(
         choices: [CompletionExecutionChoice],
         totalPromptTokens: Int,
-        totalCompletionTokens: Int
+        totalCompletionTokens: Int,
+        ttftMs: Double? = nil,
+        decodeTokPerSec: Double? = nil,
+        cacheHitTokens: Int = 0,
+        cacheTier: String? = nil,
+        cacheActive: Bool = false,
+        speculativeSummary: String? = nil
     ) {
         self.choices = choices
         self.totalPromptTokens = totalPromptTokens
         self.totalCompletionTokens = totalCompletionTokens
+        self.ttftMs = ttftMs
+        self.decodeTokPerSec = decodeTokPerSec
+        self.cacheHitTokens = cacheHitTokens
+        self.cacheTier = cacheTier
+        self.cacheActive = cacheActive
+        self.speculativeSummary = speculativeSummary
     }
 }

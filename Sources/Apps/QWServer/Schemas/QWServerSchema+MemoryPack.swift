@@ -107,6 +107,7 @@ public struct QWMemoryIndexRequest: Codable, Sendable, Equatable {
     public let model: String?
     public let kvMode: String?
     public let lsaMode: String?
+    public let mzfMode: String?
     public let scope: String?
     public let maxCortexTokens: Int?
     public let includeTests: Bool?
@@ -121,6 +122,7 @@ public struct QWMemoryIndexRequest: Codable, Sendable, Equatable {
         model: String? = nil,
         kvMode: String? = nil,
         lsaMode: String? = nil,
+        mzfMode: String? = nil,
         scope: String? = nil,
         maxCortexTokens: Int? = nil,
         includeTests: Bool? = nil,
@@ -134,6 +136,7 @@ public struct QWMemoryIndexRequest: Codable, Sendable, Equatable {
         self.model = model
         self.kvMode = kvMode
         self.lsaMode = lsaMode
+        self.mzfMode = mzfMode
         self.scope = scope
         self.maxCortexTokens = maxCortexTokens
         self.includeTests = includeTests

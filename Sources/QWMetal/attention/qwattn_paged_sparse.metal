@@ -416,7 +416,7 @@ METAL_FUNC void lsa_prefill_paged_nax_sparse_body(
     lsa_sparse_nax_epilogue<STAGE_HDIM>(Otile, lrow, qdev, outp, rowBase, head, validRows, uint(sn), nq, npair);
 }
 
-#define QW_NAX_SPARSE_PREFILL_ENTRY(SFX, MODE, STAGE_HDIM) \
+#define QW_NAX_SPARSE_PREFILL_F16_ENTRY(SFX, STAGE_HDIM) \
 kernel void qwg_attn_prefill_paged_nax_sparse_pair##SFX( \
         const device half*  qgate         [[buffer(0)]], \
         const device half*  kpool         [[buffer(1)]], \
@@ -435,23 +435,40 @@ kernel void qwg_attn_prefill_paged_nax_sparse_pair##SFX( \
         uint3 tg [[threadgroup_position_in_grid]]) { \
     threadgroup half kvblk[QW_LSA_BK * STAGE_HDIM]; \
     threadgroup half vblk[QW_LSA_BK * STAGE_HDIM]; \
-    if (MODE != 0u && (QW_HEAD_DIM & (QW_HEAD_DIM - 1u)) == 0u) { \
-        threadgroup int8_t* kvblk_i8 = (threadgroup int8_t*)kvblk; \
-        threadgroup float* kScale = (threadgroup float*)(kvblk_i8 + QW_LSA_BK * (STAGE_HDIM + 16u)); \
-        lsa_prefill_paged_nax_sparse_i8_body<MODE, STAGE_HDIM>( \
-            qgate, kpool, vpool, ktab, vtab, outp, pos, T, \
-            blockList, blockCountBuf, listStride, tid, sgi, tptg.x, tg, kvblk_i8, kScale, vblk); \
-    } else { \
-        lsa_prefill_paged_nax_sparse_body<MODE, STAGE_HDIM>( \
-            qgate, kpool, vpool, ktab, vtab, outp, pos, T, \
-            blockList, blockCountBuf, listStride, tid, sgi, tptg.x, tg, kvblk, vblk); \
-    } \
+    lsa_prefill_paged_nax_sparse_body<0u, STAGE_HDIM>( \
+        qgate, kpool, vpool, ktab, vtab, outp, pos, T, \
+        blockList, blockCountBuf, listStride, tid, sgi, tptg.x, tg, kvblk, vblk); \
 }
-QW_NAX_SPARSE_PREFILL_ENTRY(, 0u, 256u)
-QW_NAX_SPARSE_PREFILL_ENTRY(_q8, 1u, 256u)
-QW_NAX_SPARSE_PREFILL_ENTRY(_q4, 2u, 256u)
-QW_NAX_SPARSE_PREFILL_ENTRY(_hd128, 0u, 128u)
-QW_NAX_SPARSE_PREFILL_ENTRY(_hd128_q8, 1u, 128u)
-QW_NAX_SPARSE_PREFILL_ENTRY(_hd128_q4, 2u, 128u)
-#undef QW_NAX_SPARSE_PREFILL_ENTRY
+#define QW_NAX_SPARSE_PREFILL_I8_ENTRY(SFX, MODE, STAGE_HDIM) \
+kernel void qwg_attn_prefill_paged_nax_sparse_pair##SFX( \
+        const device half*  qgate         [[buffer(0)]], \
+        const device half*  kpool         [[buffer(1)]], \
+        const device half*  vpool         [[buffer(2)]], \
+        const device int*   ktab          [[buffer(3)]], \
+        const device int*   vtab          [[buffer(4)]], \
+        device half*        outp          [[buffer(5)]], \
+        constant uint&      pos           [[buffer(6)]], \
+        constant uint&      T             [[buffer(7)]], \
+        const device int*   blockList     [[buffer(8)]], \
+        const device uint*  blockCountBuf [[buffer(9)]], \
+        constant uint&      listStride    [[buffer(10)]], \
+        uint tid [[thread_index_in_threadgroup]], \
+        uint sgi [[simdgroup_index_in_threadgroup]], \
+        uint3 tptg [[threads_per_threadgroup]], \
+        uint3 tg [[threadgroup_position_in_grid]]) { \
+    threadgroup int8_t kvblk_i8[QW_LSA_BK * (STAGE_HDIM + 16u)]; \
+    threadgroup float  kScale[QW_LSA_BK]; \
+    threadgroup half   vblk[QW_LSA_BK * STAGE_HDIM]; \
+    lsa_prefill_paged_nax_sparse_i8_body<MODE, STAGE_HDIM>( \
+        qgate, kpool, vpool, ktab, vtab, outp, pos, T, \
+        blockList, blockCountBuf, listStride, tid, sgi, tptg.x, tg, kvblk_i8, kScale, vblk); \
+}
+QW_NAX_SPARSE_PREFILL_F16_ENTRY(, 256u)
+QW_NAX_SPARSE_PREFILL_I8_ENTRY(_q8, 1u, 256u)
+QW_NAX_SPARSE_PREFILL_I8_ENTRY(_q4, 2u, 256u)
+QW_NAX_SPARSE_PREFILL_F16_ENTRY(_hd128, 128u)
+QW_NAX_SPARSE_PREFILL_I8_ENTRY(_hd128_q8, 1u, 128u)
+QW_NAX_SPARSE_PREFILL_I8_ENTRY(_hd128_q4, 2u, 128u)
+#undef QW_NAX_SPARSE_PREFILL_F16_ENTRY
+#undef QW_NAX_SPARSE_PREFILL_I8_ENTRY
 #endif // !defined(QW_DISABLE_NAX)

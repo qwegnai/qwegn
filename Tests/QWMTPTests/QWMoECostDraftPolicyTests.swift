@@ -5,7 +5,9 @@ import Foundation
 import Metal
 import XCTest
 @testable import QWMTP
+import QWAlloc
 import QWCore
+import QWGEMM
 import QWHAL
 
 final class QWMoECostDraftPolicyTests: XCTestCase {
@@ -470,17 +472,190 @@ final class QWMoECostDraftPolicyTests: XCTestCase {
         XCTAssertEqual(probs.capacity, capAfterFirst)
         XCTAssertGreaterThan(probs[0], probs[6])
         XCTAssertEqual(drafter.readDraftTop1Probabilities(count: 7), probs)
+        let drafterNone = try makeSyntheticDrafter(
+            at: dir.appendingPathComponent("softcap_none", isDirectory: true),
+            target: targetDesc, hal: hal, finalLogitSoftcapping: 2.0, selectorSoftcapMode: "none"
+        )
+        let drafterCap = try makeSyntheticDrafter(
+            at: dir.appendingPathComponent("softcap_before", isDirectory: true),
+            target: targetDesc, hal: hal, finalLogitSoftcapping: 2.0, selectorSoftcapMode: "before_correction"
+        )
+        for df in [drafterNone, drafterCap] {
+            let uBuf = df.unaryOut.region.buffer
+            let uPtr = uBuf.contents().advanced(by: df.unaryOut.region.base + df.unaryOut.offset)
+                .assumingMemoryBound(to: Float.self)
+            withExtendedLifetime(uBuf) {
+                for k in 0..<16 { uPtr[k] = (k == 0) ? 12.0 : 0.0 }
+            }
+        }
+        let pNone = drafterNone.readDraftTop1Probabilities(count: 1)[0]
+        let pCap = drafterCap.readDraftTop1Probabilities(count: 1)[0]
+        XCTAssertGreaterThan(pNone, pCap)
+        let rowLogits: [Float] = [12.0] + [Float](repeating: 0.0, count: 7)
+        let expUncapped = rowLogits.withUnsafeBufferPointer {
+            QWMoECostDraftPolicy.top1ProbabilityFromTopKLogits($0.baseAddress!, count: 8, softcap: 0.0)
+        }
+        XCTAssertEqual(pNone, expUncapped, accuracy: 1e-6)
+    }
+
+    private func makeCaps(apple9: Bool = false, apple10: Bool = false, arch: String = "") -> QWDeviceCaps {
+        QWDeviceCaps(
+            name: "SyntheticGPU",
+            familyApple7: true, familyApple8: true,
+            familyApple9: apple9 || apple10, familyApple10: apple10, familyApple11: false,
+            unifiedMemory: true, maxWorkingSetBytes: 64 << 30, maxBufferLength: 32 << 30,
+            gpuCores: 40, threadsPerTG: 1024,
+            measuredReadBWBps: nil, measuredL2BWBps: nil, isSimulated: true,
+            supportsMetal4OSFloor: true, architectureName: arch
+        )
+    }
+
+    func testDenseVerifySinglePassRowsByCapsAndContainer() {
+        let m5Caps = makeCaps(apple10: true, arch: "applegpu_g17s")
+        let m4MaxCaps = makeCaps(apple9: true, arch: "applegpu_g16s")
+        let m2MaxCaps = makeCaps(apple9: false, apple10: false, arch: "applegpu_g14s")
+        XCTAssertEqual(m4MaxCaps.registerBudgetTier, .gpr96Pro)
+        XCTAssertEqual(m2MaxCaps.registerBudgetTier, .staticM1M2)
+
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m5Caps, containerKind: .nativeAffine(bits: 4, group: 64)), 16)
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m4MaxCaps, containerKind: .w4a8Swiz(group: 64, rotated: false)), 4)
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m4MaxCaps, containerKind: .w4a8Swiz(group: 256, rotated: true)), 4)
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m4MaxCaps, containerKind: .w8a8Swiz(group: 128, rotated: false)), 4)
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m4MaxCaps, containerKind: .swar(bits: 4, group: 64)), 4)
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m4MaxCaps, containerKind: .incumbentHQ4G32), 4)
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m4MaxCaps, containerKind: .shvq(bits: 4, group: 64)), 4)
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m4MaxCaps, containerKind: .bf16), 4)
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m4MaxCaps, containerKind: .f16), 4)
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m4MaxCaps, containerKind: nil), 4)
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m4MaxCaps, containerKind: .nativeAffine(bits: 4, group: 64)), 2)
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m4MaxCaps, containerKind: .rotatedHQ(bits: 4, group: 64)), 2)
+        XCTAssertEqual(QWGemm.denseVerifySinglePassRows(caps: m2MaxCaps, containerKind: .nativeAffine(bits: 4, group: 64)), 4)
+    }
+
+    func testStoredDenseMaxPairRowsPropagationAndSingleDraftObserveFix() throws {
+        let flashGeo = try makeFlashNextGeometry()
+        var policy4 = QWMoECostDraftPolicy(
+            geometry: flashGeo,
+            draftOverheadBytes: 400_000_000.0,
+            denseMaxPairRows: 4,
+            envDisabled: false,
+            fixedWindow: false
+        )
+        let policy2 = QWMoECostDraftPolicy(
+            geometry: flashGeo,
+            draftOverheadBytes: 400_000_000.0,
+            denseMaxPairRows: 2,
+            envDisabled: false,
+            fixedWindow: false
+        )
+        XCTAssertEqual(policy4.denseMaxPairRows, 4)
+        XCTAssertLessThan(policy4.verifyCostBytes(verifyRows: 3), policy2.verifyCostBytes(verifyRows: 3))
+        XCTAssertLessThan(policy4.verifyCostBytes(verifyRows: 4), policy2.verifyCostBytes(verifyRows: 4))
+
+        // Stored denseMaxPairRows propagates automatically without per-call override.
+        let moderateProbs: [Float] = [0.74, 0.72, 0.70, 0.40, 0.35, 0.30, 0.25]
+        let kStored4 = policy4.optimalDraftCount(draftProbs: moderateProbs)
+        let kStored2 = policy2.optimalDraftCount(draftProbs: moderateProbs)
+        XCTAssertGreaterThan(kStored4, kStored2)
+        XCTAssertEqual(kStored4, policy4.optimalDraftCount(draftProbs: moderateProbs, denseMaxPairRows: 4))
+
+        // withDraftOverheadBytes preserves or updates denseMaxPairRows cleanly.
+        let updatedBytes = policy4.withDraftOverheadBytes(250_000_000.0)
+        XCTAssertEqual(updatedBytes.denseMaxPairRows, 4)
+        let updatedCap = policy4.withDraftOverheadBytes(250_000_000.0, denseMaxPairRows: 2)
+        XCTAssertEqual(updatedCap.denseMaxPairRows, 2)
+
+        // QWMoETreeDraftBuilder inherits stored denseMaxPairRows from policy.
+        let linearDrafts = [10, 11, 12, 13]
+        let tree4 = QWMoETreeDraftBuilder.build(
+            anchorToken: 1, linearDrafts: linearDrafts, policy: policy4, maxNodes: 5
+        ) { depth, _ in [(token: linearDrafts[depth], prob: Float(0.72))] }
+        let tree2 = QWMoETreeDraftBuilder.build(
+            anchorToken: 1, linearDrafts: linearDrafts, policy: policy2, maxNodes: 5
+        ) { depth, _ in [(token: linearDrafts[depth], prob: Float(0.72))] }
+        XCTAssertGreaterThan(tree4.linearUtility, tree2.linearUtility)
+        XCTAssertGreaterThan(tree4.optimalLinearCount, tree2.optimalLinearCount)
+
+        // Regression: verifiedDrafts == 1 with accepted == 0 must NOT inflate emaFullWindowRate.
+        policy4.observe(draftProbs: [0.95], verifiedDrafts: 1, accepted: 0)
+        XCTAssertEqual(policy4.emaFullWindowRate, 0.0, accuracy: 1e-9)
+        policy4.observe(draftProbs: [0.95], verifiedDrafts: 1, accepted: 1)
+        XCTAssertGreaterThan(policy4.emaFullWindowRate, 0.20)
+    }
+
+    func testAdaptiveDraftPolicySeedsApple9DenseChunkCliff() throws {
+        let denseGeo = try makeDenseGeometry(numLayers: 40)
+        var policyM5 = QWAdaptiveDraftPolicy(
+            mode: .blockDiffusion(isSparseMoE: false),
+            geometry: denseGeo,
+            drafterWeightBytes: 400_000_000.0,
+            denseMaxPairRows: 16
+        )
+        var policyM4 = QWAdaptiveDraftPolicy(
+            mode: .blockDiffusion(isSparseMoE: false),
+            geometry: denseGeo,
+            drafterWeightBytes: 400_000_000.0,
+            denseMaxPairRows: 4
+        )
+        for _ in 0..<8 {
+            policyM5.observeAcceptance(draftCount: 7, accepted: 2)
+            policyM4.observeAcceptance(draftCount: 7, accepted: 2)
+        }
+        // Round 1 always runs the initial probe; round 2 evaluates seeded cost buckets.
+        _ = policyM5.selectDraftCount(maxDrafts: 15)
+        _ = policyM4.selectDraftCount(maxDrafts: 15)
+        let dM5 = policyM5.selectDraftCount(maxDrafts: 15)
+        let dM4 = policyM4.selectDraftCount(maxDrafts: 15)
+        XCTAssertLessThanOrEqual(dM4, dM5)
+        XCTAssertLessThanOrEqual(dM4, 3)
+
+        // Large dense blockSize=16 drafter (1.63 GiB) trims d=15->7 on low-accept prose and expands on code.
+        var denseProse = QWAdaptiveDraftPolicy(
+            mode: .blockDiffusion(isSparseMoE: false),
+            geometry: denseGeo,
+            drafterWeightBytes: 1_630_000_000.0,
+            flatNAXTile16: false,
+            denseMaxPairRows: 16
+        )
+        _ = denseProse.selectDraftCount(maxDrafts: 15)
+        for _ in 0..<6 {
+            denseProse.observeAcceptance(draftCount: 7, accepted: 2)
+        }
+        XCTAssertLessThanOrEqual(denseProse.selectDraftCount(maxDrafts: 15), 7)
+
+        var denseCode = QWAdaptiveDraftPolicy(
+            mode: .blockDiffusion(isSparseMoE: false),
+            geometry: denseGeo,
+            drafterWeightBytes: 1_630_000_000.0,
+            flatNAXTile16: false,
+            denseMaxPairRows: 16
+        )
+        XCTAssertEqual(denseCode.selectDraftCount(maxDrafts: 15), 7)
+        denseCode.observeAcceptance(draftCount: 7, accepted: 7)
+        XCTAssertEqual(denseCode.selectDraftCount(maxDrafts: 15), 15)
     }
 
     private func makeSyntheticDrafter(
         at dir: URL,
         target: QWModelDescriptor,
-        hal: QWHal
+        hal: QWHal,
+        finalLogitSoftcapping: Double? = nil,
+        selectorSoftcapMode: String? = nil
     ) throws -> QWDFlashDrafter {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let h = target.hidden, inter = 256, vocab = target.vocab, rank = 64
         let convProj = 2 * 2 * (h / 16)
-        let cfgJSON: [String: Any] = [
+        var dflashDict: [String: Any] = [
+            "block_size": 8,
+            "mask_token_id": 270,
+            "target_layer_ids": [0, 1],
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": rank,
+            "selector_top_k": 8,
+        ]
+        if let mode = selectorSoftcapMode { dflashDict["selector_softcap_mode"] = mode }
+        var cfgJSON: [String: Any] = [
             "architectures": ["DFlash2DraftModel"],
             "model_type": "qwen3",
             "hidden_size": h,
@@ -493,16 +668,9 @@ final class QWMoECostDraftPolicyTests: XCTestCase {
             "sliding_window": 17,
             "rms_norm_eps": 1e-6,
             "rope_parameters": ["rope_theta": 10_000],
-            "dflash_config": [
-                "block_size": 8,
-                "mask_token_id": 270,
-                "target_layer_ids": [0, 1],
-                "conv_kernel_size": 2,
-                "conv_group_size": 16,
-                "selector_rank": rank,
-                "selector_top_k": 8,
-            ],
+            "dflash_config": dflashDict,
         ]
+        if let cap = finalLogitSoftcapping { cfgJSON["final_logit_softcapping"] = cap }
         try JSONSerialization.data(withJSONObject: cfgJSON).write(to: dir.appendingPathComponent("config.json"))
         let ones = [UInt16](repeating: UInt16((Float(1.0).bitPattern &+ 0x8000) >> 16), count: h)
         let fill: (Int) -> [UInt16] = { n in
@@ -541,6 +709,27 @@ final class QWMoECostDraftPolicyTests: XCTestCase {
             drafts: 7,
             sessionSlotCount: 1,
             headRotated: false
+        )
+    }
+
+    func testHeadPassesUsesHeadMaxPairRowsCap() throws {
+        let geo = try makeGigaChat4MoEGeometry(numExperts: 128, expertsPerTok: 8, moeIntermediate: 1024)
+        let cap8 = QWMoECostDraftPolicy(
+            geometry: geo, denseBits: 4.5, expertBits: 4.5, headBits: 8.5,
+            denseMaxPairRows: 16, headMaxPairRows: 8, fixedWindow: false
+        )
+        let cap16 = QWMoECostDraftPolicy(
+            geometry: geo, denseBits: 4.5, expertBits: 4.5, headBits: 8.5,
+            denseMaxPairRows: 16, headMaxPairRows: 16, fixedWindow: false
+        )
+        XCTAssertLessThan(
+            cap16.verifyCostBytes(verifyRows: 16),
+            cap8.verifyCostBytes(verifyRows: 16)
+        )
+        XCTAssertEqual(
+            cap16.verifyCostBytes(verifyRows: 8),
+            cap8.verifyCostBytes(verifyRows: 8),
+            accuracy: 1.0
         )
     }
 

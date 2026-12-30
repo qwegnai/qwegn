@@ -14,6 +14,88 @@ extension QWEngineDriver {
     static let coldPrefillChunkPromote: Bool =
         ProcessInfo.processInfo.environment["QW_COLD_PREFILL_CHUNK_PROMOTE"] != "0"
 
+    static let residentPrefillChunkPromote: Bool =
+        ProcessInfo.processInfo.environment["QW_RESIDENT_PREFILL_CHUNK_PROMOTE"] != "0"
+
+    /// Promotes the default 512-row prefill chunk to 1024/2048 rows on resident sparse MoEs
+    /// when >= 16 GiB free UMA headroom remains, cutting MoE weight streaming 2x-4x (EGM-M1).
+    static func promotedResidentMoEPrefillChunk(
+        baseChunk: Int,
+        maxTokens: Int,
+        fullWeightsBytes: Int,
+        safeCapForChunk: (Int) -> Int,
+        allowPromotion: Bool = residentPrefillChunkPromote
+    ) -> Int? {
+        guard allowPromotion, baseChunk == QWPrefillLimits.chunkRows, maxTokens >= 1024 else { return nil }
+        let minFreeHeadroom = 16 << 30
+        for cand in [2048, 1024] where cand <= maxTokens {
+            if safeCapForChunk(cand) >= fullWeightsBytes + minFreeHeadroom { return cand }
+        }
+        return nil
+    }
+
+    /// Selects the cold-streaming MoE prefill chunk `C in {512, 1024, 2048, 4096}` minimizing total
+    /// NVMe cold-expert traffic `ceil(L_ref / C) * (E - R(C)) * (1 - (1 - K / E)^C)` while capping
+    /// automatic `512`-row promotion at `2048` (SLC ceiling) and `<= 6.25%` resident-expert step-down.
+    static func optimalColdMoEPrefillChunk(
+        requestedChunk: Int,
+        maxTokens: Int,
+        totalExperts: Int,
+        topK: Int,
+        minResidentExperts: Int,
+        residentExpertsForChunk: (Int) -> Int?,
+        allowPromotion: Bool = coldPrefillChunkPromote
+    ) -> (residentExperts: Int, chunk: Int)? {
+        guard totalExperts > 1, topK > 0 else { return nil }
+        let cappedReq = min(min(requestedChunk, 4096), max(1, maxTokens))
+        let baseChunk = min(cappedReq, 512)
+        guard let baseRes = residentExpertsForChunk(baseChunk),
+              baseRes >= minResidentExperts, baseRes < totalExperts else {
+            return nil
+        }
+        let isDefaultAuto = (requestedChunk == QWPrefillLimits.chunkRows)
+        let maxStepDown = isDefaultAuto ? max(8, baseRes / 16) : max(8, baseRes / 8)
+        guard allowPromotion, requestedChunk >= QWPrefillLimits.chunkRows, maxTokens >= 1024 else {
+            if cappedReq > baseChunk,
+               let reqRes = residentExpertsForChunk(cappedReq),
+               reqRes >= minResidentExperts, reqRes < totalExperts,
+               (baseRes - reqRes) <= maxStepDown {
+                return (reqRes, cappedReq)
+            }
+            return (baseRes, baseChunk)
+        }
+        let maxAllowed = isDefaultAuto
+            ? min(2048, maxTokens)
+            : cappedReq
+        let refTokens = max(1024, min(maxTokens, 16_384))
+        let missProbBase = max(0.0, 1.0 - Double(topK) / Double(totalExperts))
+
+        func expectedNVMeCost(chunk: Int, resident: Int) -> Double {
+            let chunks = Double((max(chunk, refTokens) + chunk - 1) / chunk)
+            let coldCount = Double(max(0, totalExperts - resident))
+            let hitProb = 1.0 - pow(missProbBase, Double(chunk))
+            return chunks * coldCount * hitProb
+        }
+
+        var bestChunk = baseChunk
+        var bestRes = baseRes
+        var bestCost = expectedNVMeCost(chunk: baseChunk, resident: baseRes)
+        for cand in [1024, 2048, 4096] where cand > baseChunk && cand <= maxAllowed {
+            guard let candRes = residentExpertsForChunk(cand),
+                  candRes >= minResidentExperts,
+                  (baseRes - candRes) <= maxStepDown else {
+                continue
+            }
+            let candCost = expectedNVMeCost(chunk: cand, resident: candRes)
+            if candCost <= bestCost * 0.90 {
+                bestChunk = cand
+                bestRes = candRes
+                bestCost = candCost
+            }
+        }
+        return (bestRes, bestChunk)
+    }
+
     /// Geometry-derived minimum prefill rows where expected cold expert coverage exceeds ~86%.
     static func coldPrefetchMinRows(geometry: QWModelGeometry) -> Int {
         guard geometry.numExperts > 0, geometry.expertsPerTok > 0 else { return Int.max }

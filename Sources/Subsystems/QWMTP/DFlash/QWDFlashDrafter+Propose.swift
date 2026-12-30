@@ -652,7 +652,7 @@ extension QWDFlashDrafter {
                 enc, hal: hal, headStorage: ownStorage, geometry: geometry,
                 xRot16: propRotSlice, xNorm16: propNormSlice, xRot32: propRot32Slice,
                 yLogits32: logitsSlice, rows: D, vocabRows: vocabRows,
-                softcap: config.finalLogitSoftcapping, logitScale: config.logitOutputMultiplier,
+                softcap: 0.0, logitScale: config.logitOutputMultiplier,
                 w4a8Scratch: w4a8Scratch
             )
         } else {

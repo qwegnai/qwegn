@@ -483,9 +483,10 @@ final class QWDFlashWave1ParityTests: XCTestCase {
             "dflash_config": ["block_size": 16, "target_layer_ids": [0, 2]],
         ]
         try JSONSerialization.data(withJSONObject: baseDraft).write(to: tmp.appendingPathComponent("config.json"))
-        let inherited = QWDFlashConfig.load(from: tmp, target: target)
-        XCTAssertEqual(inherited.logitOutputMultiplier, Float(0.19611613513818404), accuracy: 1e-6)
-        XCTAssertEqual(inherited.finalLogitSoftcapping, Float(20.0), accuracy: 1e-5)
+        let defaults = QWDFlashConfig.load(from: tmp, target: target)
+        XCTAssertEqual(defaults.logitOutputMultiplier, Float(1.0), accuracy: 1e-6)
+        XCTAssertEqual(defaults.finalLogitSoftcapping, Float(0.0), accuracy: 1e-5)
+        XCTAssertEqual(defaults.selectorSoftcapMode, .none)
 
         var overriddenDraft = baseDraft
         overriddenDraft["output_multiplier"] = 0.5
@@ -494,5 +495,29 @@ final class QWDFlashWave1ParityTests: XCTestCase {
         let overridden = QWDFlashConfig.load(from: tmp, target: target)
         XCTAssertEqual(overridden.logitOutputMultiplier, Float(0.5), accuracy: 1e-6)
         XCTAssertEqual(overridden.finalLogitSoftcapping, Float(30.0), accuracy: 1e-5)
+        XCTAssertEqual(overridden.selectorSoftcapMode, .beforeCorrection)
+
+        var noneDraft = baseDraft
+        noneDraft["final_logit_softcapping"] = 20.0
+        noneDraft["dflash_config"] = [
+            "block_size": 16,
+            "target_layer_ids": [0, 2],
+            "selector_softcap_mode": "none",
+        ]
+        try JSONSerialization.data(withJSONObject: noneDraft).write(to: tmp.appendingPathComponent("config.json"))
+        let noneCfg = QWDFlashConfig.load(from: tmp, target: target)
+        XCTAssertEqual(noneCfg.finalLogitSoftcapping, Float(20.0), accuracy: 1e-5)
+        XCTAssertEqual(noneCfg.selectorSoftcapMode, .none)
+
+        var afterDraft = baseDraft
+        afterDraft["final_logit_softcapping"] = 20.0
+        afterDraft["dflash_config"] = [
+            "block_size": 16,
+            "target_layer_ids": [0, 2],
+            "selector_softcap_mode": "after_correction",
+        ]
+        try JSONSerialization.data(withJSONObject: afterDraft).write(to: tmp.appendingPathComponent("config.json"))
+        let afterCfg = QWDFlashConfig.load(from: tmp, target: target)
+        XCTAssertEqual(afterCfg.selectorSoftcapMode, .afterCorrection)
     }
 }

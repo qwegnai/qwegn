@@ -123,6 +123,7 @@ final class QWKnobRegistryTests: XCTestCase {
 
     func testRecommendedDefaultsAndPromotedCLITuningHandles() throws {
         XCTAssertEqual(QWKnobRegistry.descriptor("lsaMode")?.defaultValue, .string("auto"))
+        XCTAssertEqual(QWKnobRegistry.descriptor("mzfMode")?.defaultValue, .string("auto"))
         XCTAssertEqual(QWKnobRegistry.descriptor("kvMode")?.defaultValue, .string("q4"))
         for id in ["memoryPolicy", "residentExpertsPerLayer", "moeSpecBudget"] {
             let d = try XCTUnwrap(QWKnobRegistry.descriptor(id))
@@ -130,5 +131,47 @@ final class QWKnobRegistryTests: XCTestCase {
         }
         let tuning = QWEngineTuning(values: [:], environment: ["QW_MOE_SPEC_BUDGET": "4"])
         XCTAssertEqual(tuning.moeSpecBudget, 4)
+    }
+
+    func testMZFModeKnobRequiresMZFCapabilityAndUnifiedResolverClampsCapabilities() throws {
+        let knob = try XCTUnwrap(QWKnobRegistry.descriptor("mzfMode"))
+        XCTAssertEqual(knob.requiredCapability, .mzf)
+        for mode in ["auto", "polar_nax", "full", "off"] {
+            XCTAssertNoThrow(try knob.validate(.string(mode), capabilities: [.mzf], model: "m"), mode)
+        }
+        XCTAssertThrowsError(try knob.validate(.string("zonocone"), capabilities: [.mzf], model: "m"))
+        XCTAssertThrowsError(try knob.validate(.string("invalid_mode"), capabilities: [.mzf], model: "m"))
+        XCTAssertFalse(knob.isAvailable(under: []))
+        XCTAssertTrue(knob.isAvailable(under: [.mzf]))
+        XCTAssertEqual(QWMZFMode.parse("zonocone"), .polarNAX)
+        XCTAssertEqual(QWMZFMode.parse("zono"), .polarNAX)
+
+        let mlaPlain = QWMZFCapabilities(
+            supportsPolar: true, supportsZonoCone: true, supportsFMSA2: true,
+            supportsExactNAX: true, autoDefault: .polarNAX, legacyEnvKey: "QW_MLA_MZF")
+        XCTAssertEqual(QWMZFMode.resolved(requested: .auto, capabilities: mlaPlain, environment: [:]), .polarNAX)
+        XCTAssertEqual(QWMZFMode.resolved(requested: .auto, capabilities: mlaPlain,
+                                          environment: ["QW_MZF_MODE": "polar_nax", "QW_MLA_MZF": "full"]), .polarNAX)
+        XCTAssertEqual(QWMZFMode.resolved(requested: .auto, capabilities: mlaPlain,
+                                          environment: ["QWG_MZF_MODE": "full"]), .full)
+        XCTAssertEqual(QWMZFMode.resolved(requested: .auto, capabilities: mlaPlain,
+                                          environment: ["QW_MZF_MODE": "auto", "QW_MLA_MZF": "full"]), .full)
+        XCTAssertEqual(QWMZFMode.resolved(requested: .off, capabilities: mlaPlain,
+                                          environment: ["QW_MZF_MODE": "full"]), .off)
+
+        let polarOnly = QWMZFCapabilities(
+            supportsPolar: true, supportsZonoCone: false, supportsFMSA2: false,
+            supportsExactNAX: false, autoDefault: .polarNAX, legacyEnvKey: "QW_HCA_MZF")
+        XCTAssertEqual(QWMZFMode.resolved(requested: .full, capabilities: polarOnly, environment: [:]), .polarNAX)
+        XCTAssertEqual(QWMZFMode.resolved(requested: .zonocone, capabilities: polarOnly, environment: [:]), .polarNAX)
+        XCTAssertEqual(QWMZFMode.resolved(requested: .exactNAX, capabilities: polarOnly, environment: [:]), .off)
+
+        let m1m4OptIn = QWMZFCapabilities(
+            supportsPolar: true, supportsZonoCone: false, supportsFMSA2: false,
+            supportsExactNAX: false, autoDefault: .off, legacyEnvKey: "QW_MLA_MZF")
+        XCTAssertEqual(QWMZFMode.resolved(requested: .auto, capabilities: m1m4OptIn, environment: [:]), .off)
+        XCTAssertEqual(QWMZFMode.resolved(requested: .polarNAX, capabilities: m1m4OptIn, environment: [:]), .polarNAX)
+        XCTAssertEqual(QWMZFMode.resolved(requested: .full, capabilities: m1m4OptIn, environment: [:]), .polarNAX)
+        XCTAssertEqual(QWMZFMode.resolved(requested: .full, capabilities: .unsupported, environment: [:]), .off)
     }
 }

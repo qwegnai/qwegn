@@ -45,10 +45,19 @@ struct Plan: ParsableCommand {
             FileHandle.standardError.write("qwg plan: error: --context-tokens (or --context) is required\n".data(using: .utf8)!)
             throw ExitCode(64)
         }
+        let rawMZF = knobs.mzfMode ?? "auto"
+        guard let mzfMode = QWMZFMode.parse(rawMZF) else {
+            FileHandle.standardError.write("qwg plan: error: invalid --mzf-mode '\(rawMZF)' (must be auto, polar_nax, full, or off)\n".data(using: .utf8)!)
+            throw ExitCode(64)
+        }
+        let hw = QWEngine.currentHostMZFHardwareCaps
         print(try QWCli.admissionPlanReport(
             configURL: URL(fileURLWithPath: config),
             contextTokens: contextTokens, kvMode: knobs.kvMode ?? "q4",
-            scratchMB: scratchMB, capGB: capGB))
+            scratchMB: scratchMB, capGB: capGB,
+            mzfMode: mzfMode,
+            isMetal4TensorCapable: hw.isMetal4TensorCapable,
+            supportsSimdgroupMMA: hw.supportsSimdgroupMMA))
     }
 }
 
@@ -59,7 +68,7 @@ struct Run: ParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "One-shot greedy generation on a model directory, alias, or legacy .qwp pack.")
     @OptionGroup var knobs: QWGKnobOptions
-    @Argument(help: "Model directory, name in ~/.qwg/models, alias, or legacy .qwp pack.") var pack: String? = nil
+    @Argument(help: "Model directory, name in ~/.qwg/models, alias, Hugging Face org/repo (auto-pulled if missing), or legacy .qwp pack.") var pack: String? = nil
     @Option(name: [.customLong("model"), .customShort("m")], help: "Model directory, name in ~/.qwg/models, or alias from settings.") var modelOption: String? = nil
     @Option(name: .customLong("prompt"), help: "User prompt text (optional if --repl is specified).") var prompt: String?
     @Option(name: .customLong("prompt-file"), help: "Path to a file containing the user prompt text.") var promptFile: String?
@@ -76,6 +85,7 @@ struct Run: ParsableCommand {
     @Flag(name: .customLong("repl"), help: "Start interactive multi-turn REPL mode.") var repl: Bool = false
     @Flag(name: .customLong("color"), inversion: .prefixedNo, help: "Colorize thinking output and prompts (default: auto).") var color: Bool?
     @Flag(name: .customLong("verbose"), help: "Print a performance statistics block after the output (load, prefill/decode tok/s, TTFT, p50/p95 step latency, arena).") var verbose: Bool = false
+    @Option(name: .customLong("stats-format"), help: "Format for performance statistics: text, json, or markdown (implies --verbose).") var statsFormat: String? = nil
     @Option(name: .customLong("dflash-window"), help: "DFlash 2 / DSpine window B in 2...16 (auto-detects dflash2 vs dspine from drafter pack and sets --mtp-drafts B-1).") var dflashWindow: Int? = nil
     @Flag(name: .customLong("dspark-confidence-schedule"), inversion: .prefixedNo, help: "Enable adaptive confidence-head verification budget for DSpark.") var dsparkConfidenceSchedule: Bool?
     @Option(name: .customLong("repo"), help: "Repository or knowledge directory root containing .qwg/manifest.json to mount as LSA memory (repeatable).") var repos: [String] = []
@@ -86,6 +96,7 @@ struct Run: ParsableCommand {
     }
     @Flag(name: [.customLong("no-memory-pack"), .customLong("no-memory")], help: "Disable automatic mounting of .qwg/manifest.json memory pack.") var noMemory: Bool = false
     @Flag(name: .customLong("no-profile"), help: "Bypass ~/.qwg/settings.json and per-model knob profiles (hermetic benchmark mode).") var noProfile: Bool = false
+    @Option(name: .customLong("adapter-scale"), help: "Override embedded rank-1 adapter scale (default: auto effort-gated).") var adapterScale: Float? = nil
 
     /// A knob the user set that this command cannot honour is refused here,
     /// where the error can name the flag, instead of being ignored later.
@@ -94,6 +105,17 @@ struct Run: ParsableCommand {
     }
 
     func run() throws {
+        let resolvedStatsFormat: QWRunStatsFormat?
+        if let rawFormat = statsFormat?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawFormat.isEmpty {
+            guard let parsed = QWRunStatsFormat(rawValue: rawFormat) else {
+                FileHandle.standardError.write("qwg run: error: invalid --stats-format '\(rawFormat)' (expected text, json, or markdown)\n".data(using: .utf8)!)
+                throw ExitCode(2)
+            }
+            resolvedStatsFormat = parsed
+        } else {
+            resolvedStatsFormat = nil
+        }
+        let emitStats = verbose || resolvedStatsFormat != nil
         let settings = QWSettingsManager.shared.loadSettings()
         let (resolvedPack, initialMtpDrafts, effectiveMtpBackend, resolvedBackend) =
             try QWResolvedCliEngineConfig.resolvePackAndMTP(
@@ -119,9 +141,11 @@ struct Run: ParsableCommand {
             replCmd.showThinking = showThinking
             replCmd.hideThinking = hideThinking
             replCmd.verbose = verbose
+            replCmd.reusePrefix = true
             replCmd.stream = stream
             replCmd.color = color
             replCmd.dflashWindow = dflashWindow
+            replCmd.dsparkConfidenceSchedule = dsparkConfidenceSchedule
             replCmd.repos = repos
             replCmd.docs = docs
             replCmd.noMemory = noMemory
@@ -234,10 +258,10 @@ struct Run: ParsableCommand {
         var tplOpts = QWChatTemplateOptions()
         tplOpts.addGenerationPrompt = true
         tplOpts.enableThinking = .bool(isThinking)
-        if isThinking {
-            let effectiveEffort = runtimeAssets.chatTemplate.resolveReasoningEffort(
-                knobs.reasoningEffort, fallback: "xhigh"
-            )
+        let effectiveEffort: String? = isThinking
+            ? runtimeAssets.chatTemplate.resolveReasoningEffort(knobs.reasoningEffort, fallback: "xhigh")
+            : "off"
+        if isThinking, let effectiveEffort {
             tplOpts.reasoningEffort = .string(effectiveEffort)
         }
         var wire = try runtimeAssets.chatTemplate.render(messages: msgs, options: tplOpts)
@@ -429,8 +453,24 @@ struct Run: ParsableCommand {
             )
         }
         if stopThink { stops.insert(specialTokens.endThinkTokenId) }
-        let specParams = cliCfg.makeSpeculativeParameters(knobs: knobs)
+        let specParams = cliCfg.makeSpeculativeParameters(
+            knobs: knobs, dsparkConfidenceSchedule: dsparkConfidenceSchedule
+        )
         let samplerConfig = QWSamplerConfig(samplingParams, vocabulary: runtimeAssets.descriptor.vocab)
+        let resolvedAdapterScale: Float? = {
+            if let adapterScale { return adapterScale }
+            if let envStr = ProcessInfo.processInfo.environment["QW_ADAPTER_SCALE"],
+               let envVal = Float(envStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return envVal
+            }
+            if let prov = engine.rank1AdapterProvenance {
+                return prov.defaultScale(
+                    forReasoningEffort: effectiveEffort,
+                    systemPrompt: knobs.systemPrompt
+                )
+            }
+            return nil
+        }()
         let request = QWGenerationRequest(
             prompt: promptIds,
             maxNew: effectiveMaxNew,
@@ -438,8 +478,9 @@ struct Run: ParsableCommand {
             sampling: samplerConfig,
             usePrefixCache: prefixCacheOn,
             speculative: specParams,
-            collectTimings: verbose,
-            visualSpans: visualSpans
+            collectTimings: emitStats,
+            visualSpans: visualSpans,
+            rank1AdapterScale: resolvedAdapterScale
         )
         let result = try engine.generate(request: request, onToken: stream ? onToken : nil)
         // The turn ended on the end-of-thinking marker: the consumer
@@ -459,14 +500,87 @@ struct Run: ParsableCommand {
         let report = engine.report
         let allocs = report.steadyAllocations.map(String.init) ?? "unavailable"
         FileHandle.standardError.write("(\(ids.count) tok gen, steady allocs \(allocs))\n".data(using: .utf8)!)
-        if verbose {
-            let profileState = noProfile ? "bypassed" : (cliCfg.profileApplied ? "applied" : "default")
-            let cfgLine = "[config] profile=\(profileState) kv_mode=\(cliCfg.resolvedKVMode) lsa_mode=\(cliCfg.lsaConfig.mode.rawValue) mtp_drafts=\(cliCfg.effectiveMtpDrafts)"
-            Self.printRunVerboseStats(result: result, report: report,
-                                      promptTokens: promptIds.count, generatedTokens: ids.count,
-                                      loadSec: loadSec, cacheDir: resolvedCacheDirURL,
-                                      configLog: cfgLine)
+        if emitStats {
+            Self.emitRunStats(
+                format: resolvedStatsFormat ?? .text,
+                result: result,
+                report: report,
+                promptTokens: promptIds.count,
+                generatedTokens: ids.count,
+                loadSec: loadSec,
+                cacheDir: resolvedCacheDirURL,
+                cliCfg: cliCfg,
+                noProfile: noProfile
+            )
         }
+    }
+
+    private static func emitRunStats(
+        format: QWRunStatsFormat,
+        result: QWGenerationResult,
+        report: QWEngineReport,
+        promptTokens: Int,
+        generatedTokens: Int,
+        loadSec: Double,
+        cacheDir: URL,
+        cliCfg: QWResolvedCliEngineConfig,
+        noProfile: Bool
+    ) {
+        if format == .text {
+            let profileState = noProfile ? "bypassed" : (cliCfg.profileApplied ? "applied" : "default")
+            let reqMZF = cliCfg.lsaConfig.mzfMode
+            let effMZF = report.resolvedMZFMode
+            let mzfLabel = reqMZF == effMZF ? effMZF.rawValue : "\(reqMZF.rawValue)->\(effMZF.rawValue)"
+            let cfgLine = "[config] profile=\(profileState) kv_mode=\(cliCfg.resolvedKVMode) lsa_mode=\(cliCfg.lsaConfig.mode.rawValue) mzf_mode=\(mzfLabel) mtp_drafts=\(cliCfg.effectiveMtpDrafts)"
+            printRunVerboseStats(result: result, report: report,
+                                 promptTokens: promptTokens, generatedTokens: generatedTokens,
+                                 loadSec: loadSec, cacheDir: cacheDir,
+                                 configLog: cfgLine)
+            return
+        }
+        let hw = QWMachineHardwareInfo.current()
+        let steps = result.stepMs.sorted()
+        let footprint = QWProcessMemory.physicalFootprintBytes()
+        let gib = 1_073_741_824.0
+        let snap = QWRunStatsSnapshot(
+            qwegnVersion: QWVersion.current,
+            chip: hw.cpuBrand,
+            modelIdentifier: hw.modelIdentifier,
+            ramGiB: hw.physicalMemoryGB,
+            macOSVersion: hw.osProductVersion,
+            model: cliCfg.canonicalModelName,
+            kvMode: String(describing: cliCfg.resolvedKVMode),
+            mtpDrafts: cliCfg.effectiveMtpDrafts,
+            promptTokens: promptTokens,
+            generatedTokens: generatedTokens,
+            loadSeconds: loadSec,
+            prefillSeconds: result.prefillSeconds,
+            prefillTokPerSec: QWStatFormat.tokensPerSecond(tokens: promptTokens, seconds: result.prefillSeconds),
+            prefillGPUSeconds: result.prefillGPUSeconds,
+            prefillGPUTokPerSec: QWStatFormat.tokensPerSecond(tokens: promptTokens, seconds: result.prefillGPUSeconds),
+            ttftSeconds: result.firstTokenSeconds,
+            decodeSeconds: result.decodeSeconds,
+            decodeTokPerSec: QWStatFormat.tokensPerSecond(tokens: max(0, generatedTokens - 1), seconds: result.decodeSeconds),
+            p50StepMs: QWStatFormat.percentile(steps, 0.50),
+            p95StepMs: QWStatFormat.percentile(steps, 0.95),
+            residentMemoryGiB: Double(footprint) / gib,
+            arenaGiB: Double(report.arenaBytes) / gib,
+            weightsUsedGiB: Double(report.weightUsedBytes) / gib,
+            weightsReservedGiB: Double(report.weightReservedBytes) / gib,
+            steadyAllocations: report.steadyAllocations,
+            speculativeSummary: result.speculativeSummary,
+            prefixCacheHit: result.cache?.hit
+        )
+        let text: String
+        switch format {
+        case .json:
+            text = (try? QWRunStatsFormatter.formatJSON(snap)) ?? "{}\n"
+        case .markdown:
+            text = QWRunStatsFormatter.formatMarkdown(snap)
+        case .text:
+            return
+        }
+        FileHandle.standardError.write(Data(text.utf8))
     }
 
     static func finishOutput(ids: [Int], tok: QWTokenizer, streamDecoder: inout QWStreamDecoder,
@@ -541,9 +655,12 @@ struct Run: ParsableCommand {
         }
         let rounds = result.stepTokenCounts
         var roundLine = ""
-        if !rounds.isEmpty {
+        if let specSummary = result.speculativeSummary, !specSummary.isEmpty {
+            roundLine += "speculative summary:     \(specSummary)\n"
+        }
+        if !rounds.isEmpty && (result.speculativeSummary != nil || rounds.contains(where: { $0 > 1 })) {
             let mean = Double(rounds.reduce(0, +)) / Double(rounds.count)
-            roundLine = "speculative rounds:      \(rounds.count) (mean \(String(format: "%.2f", mean)) emitted tokens/round)\n"
+            roundLine += "speculative rounds:      \(rounds.count) (mean \(String(format: "%.2f", mean)) emitted tokens/round)\n"
         }
         let allocs = report.steadyAllocations.map { "\($0) (law: 0)" } ?? "unavailable"
         let cfgLine = configLog.map { "\($0)\n" } ?? ""

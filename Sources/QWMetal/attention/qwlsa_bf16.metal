@@ -2,6 +2,7 @@
 // Projects BF16 post-prep Q/K slices into L2-normalized F16 qIdxOut and raw F16 kPending.
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include "../include/qw_mzf_polar.metalh"
 using namespace metal;
 
 static inline float lsa_dot_row_tg_bf16(threadgroup const float* x,
@@ -51,8 +52,10 @@ kernel void qwg_lsa_index_prep_bf16(device const bfloat* qIn        [[buffer(0)]
 
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
+    const bool isPolar = (indexDim & 0x80000000u) != 0u;
+    const uint rawDim = indexDim & 0x1FFu;
     const uint inputDim = min(kvHeads * sliceDim, 2048u);
-    const uint dCap = min(indexDim, 128u);
+    const uint dCap = min(rawDim, 128u);
     const uint gqaRatio = max(1u, qHeads / max(1u, kvHeads));
     const float invGqa = 1.0f / float(gqaRatio);
     device const bfloat* kRow = kIn + uint64_t(t) * (kvHeads * headDim);
@@ -68,11 +71,13 @@ kernel void qwg_lsa_index_prep_bf16(device const bfloat* qIn        [[buffer(0)]
     for (uint ch = sg; ch < dCap; ch += 4u) {
         const float accK = lsa_dot_row_tg_bf16(sliceBuf, wkIdx + uint64_t(ch) * inputDim, inputDim, lane);
         if (lane == 0u) {
-            kPending[uint64_t(ringSlot) * indexDim + ch] = half(accK);
+            kPending[uint64_t(ringSlot) * rawDim + ch] = half(accK);
         }
     }
 
-    const bool needQ = (qMode == 1u) || (qMode == 2u && (((t & 31u) == 31u) || (t + 1u == T)));
+    const bool needQ = (qMode == 1u)
+        || (qMode == 2u && (((t & 31u) == 31u) || (t + 1u == T)))
+        || (qMode == 3u && t == 0u);
     if (!needQ) return;
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -104,7 +109,20 @@ kernel void qwg_lsa_index_prep_bf16(device const bfloat* qIn        [[buffer(0)]
 
     const float qNormSq = partial[0] + partial[1] + partial[2] + partial[3];
     const float qInv = rsqrt(max(qNormSq, 1e-12f));
-    if (tid < dCap) {
-        qIdxOut[uint64_t(t) * indexDim + tid] = half(qVal * qInv);
+    if (isPolar && dCap == 64u) {
+        if (sg == 0u) {
+            const float2 v = float2(qProj[lane * 2u], qProj[lane * 2u + 1u]) * qInv;
+            const float2 r = qw_mzf_fwht64_ortho(v, lane);
+            qIdxOut[uint64_t(t) * 64u + lane * 2u]     = half(r.x);
+            qIdxOut[uint64_t(t) * 64u + lane * 2u + 1u] = half(r.y);
+        }
+    } else if (isPolar && dCap == 128u) {
+        if (sg == 0u) {
+            const uint b4 = lane * 4u;
+            const float4 v = float4(qProj[b4], qProj[b4 + 1u], qProj[b4 + 2u], qProj[b4 + 3u]) * qInv;
+            *(device half4*)(qIdxOut + uint64_t(t) * 128u + b4) = half4(qw_mzf_fwht128_ortho(v, lane));
+        }
+    } else if (tid < dCap) {
+        qIdxOut[uint64_t(t) * rawDim + tid] = half(qVal * qInv);
     }
 }

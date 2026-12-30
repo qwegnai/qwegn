@@ -658,6 +658,20 @@ extension QWModelDescriptor {
         return copy
     }
 
+    /// Whether a native-MTP MoE stays faster on built-in native MTP than a sibling `DFlash-2` pack.
+    /// Heavy deep MoEs (`>= 64B` routed and `>= 2B` active params/tok) amortize trunk cost better on `DFlash-2`.
+    public var prefersNativeMTPOverSiblingDFlash: Bool {
+        guard (numExperts ?? 0) > 1, supportsNativeMTP else { return false }
+        if wideResidualConfig != nil { return true }
+        let moeLayers = (0..<numLayers).reduce(0) { $0 + (isMoELayer($1) ? 1 : 0) }
+        guard moeLayers > 0 else { return true }
+        let perExpertParams = Double(moeLayers) * 3.0 * Double(max(1, hidden))
+            * Double(max(1, moeIntermediate ?? denseIntermediate ?? 1))
+        let totalMoEParams = perExpertParams * Double(numExperts ?? 0)
+        let activeMoEParams = perExpertParams * Double(max(1, expertsPerTok ?? 1))
+        return totalMoEParams < 64e9 || activeMoEParams < 2e9
+    }
+
     /// Whether the pack carries Qwen3.8 chat template special IDs inside vocabulary range.
     public var usesChatTemplateIds: Bool {
         if let spec = QWModelFamilyRegistry.shared.spec(forModelType: modelType) {

@@ -122,12 +122,19 @@ public final class QWCacheDiskManager: @unchecked Sendable {
 
             let key = Self.cacheKey(tokens: meta.tokens, mode: meta.mode)
             let resourceValues = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let fileSize = resourceValues?.fileSize ?? (
-                MemoryLayout<UInt64>.size + Int(metaLen) + meta.recBytes + meta.ringBytes +
-                meta.trunkHiddenBytes + (meta.mlaIndexerBytes ?? 0) +
-                (meta.dflashKBytes ?? 0) + (meta.dflashVBytes ?? 0) + meta.logitsBytes +
-                meta.trunkPlaneSizes.reduce(0, +) + meta.mtpPlaneSizes.reduce(0, +)
-            )
+            let fileSize: Int
+            if let fs = resourceValues?.fileSize {
+                fileSize = fs
+            } else {
+                var est: Int = MemoryLayout<UInt64>.size + Int(metaLen)
+                est += meta.recBytes + meta.ringBytes
+                est += meta.trunkHiddenBytes + (meta.mlaIndexerBytes ?? 0)
+                est += (meta.dflashKBytes ?? 0) + (meta.dflashVBytes ?? 0)
+                est += meta.logitsBytes
+                for sz in meta.trunkPlaneSizes { est += sz }
+                for sz in meta.mtpPlaneSizes { est += sz }
+                fileSize = est
+            }
             let modDate = resourceValues?.contentModificationDate ?? Date.distantPast
             discovered.append((key, meta, file, fileSize, modDate))
         }
@@ -179,14 +186,17 @@ public final class QWCacheDiskManager: @unchecked Sendable {
         return (decoded, Int64(MemoryLayout<UInt64>.size) + Int64(length))
     }
 
-    /// Look up a matching prefix on SSD (exact or longest prefix if allowed).
-    public func lookup(tokens: [Int], mode: String) -> DiskHit? {
-        let exact = Self.cacheKey(tokens: tokens, mode: mode)
-        if let hit = index.lookupExact(exact, verify: { $0.tokens == tokens && $0.mode == mode }) {
-            return DiskHit(metadata: hit.metadata, fileURL: hit.fileURL, matchedTokens: tokens.count)
+    /// Look up a matching prefix on SSD strictly longer than `minTokensExclusive` (exact or longest prefix if allowed).
+    public func lookup(tokens: [Int], mode: String, minTokensExclusive: Int = 0) -> DiskHit? {
+        if tokens.count > minTokensExclusive {
+            let exact = Self.cacheKey(tokens: tokens, mode: mode)
+            if let hit = index.lookupExact(exact, verify: { $0.tokens == tokens && $0.mode == mode }) {
+                return DiskHit(metadata: hit.metadata, fileURL: hit.fileURL, matchedTokens: tokens.count)
+            }
         }
         guard let prefix = index.lookupBestPrefix(scoreMatch: { _, meta in
-            guard meta.allowsSuffix, meta.mode == mode, meta.tokens.count < tokens.count,
+            guard meta.allowsSuffix, meta.mode == mode,
+                  meta.tokens.count > minTokensExclusive, meta.tokens.count < tokens.count,
                   tokens.starts(with: meta.tokens) else { return nil }
             return meta.tokens.count
         }) else {

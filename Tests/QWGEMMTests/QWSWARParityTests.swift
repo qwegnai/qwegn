@@ -251,7 +251,7 @@ final class QWSWARParityTests: XCTestCase {
                 try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: w, x: x, y: y, rows: m)
             }
             let got = Self.readFloats(y, count: m * n)
-            let useA16 = (m <= QWGemmSWAR.directA16MaxRows(useNAX: hal.caps.isMetal4TensorCapable))
+            let useA16 = QWGemmSWAR.usesDirectA16(rows: m, n: n, k: k, useNAX: hal.caps.isMetal4TensorCapable)
             let ref: [Float]
             if useA16 {
                 ref = Self.refDotA16(x: xArr, w: wArr, m: m, n: n, k: k)
@@ -432,8 +432,8 @@ final class QWSWARParityTests: XCTestCase {
         for m in [1, 4, 8, 16] {
             let (x, xArr) = try Self.makeInput(hal.device, seed: UInt64(710 + m), rows: m, k: k)
             let slots = QWGemmSWAR.headArgmaxSlots(vocabN: vocab, rows: m, useNAX: hal.caps.isMetal4TensorCapable)
-            let keysHi = try Self.makeTensor(hal.device, count: slots, dtype: .i32)
-            let keysLo = try Self.makeTensor(hal.device, count: slots, dtype: .i32)
+            let keysHi = try Self.makeTensor(hal.device, count: m * slots, dtype: .i32)
+            let keysLo = try Self.makeTensor(hal.device, count: m * slots, dtype: .i32)
             let dummyY = try Self.makeTensor(hal.device, count: 256, dtype: .f32)
             let outIds = try Self.makeTensor(hal.device, count: m, dtype: .i32)
             try Self.runEnc(hal) { enc in

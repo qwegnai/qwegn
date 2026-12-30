@@ -339,8 +339,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
     uint3 tg,
     threadgroup int8_t* kvblk_i8,
     threadgroup float*  kScale,
-    threadgroup half*   vblk,
-    threadgroup half*   obuf1) {
+    threadgroup half*   vblk) {
 
     const uint headsPerTG = max(1u, tptg_x >> 6u);
     const uint kThreads   = tptg_x;
@@ -491,23 +490,57 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
                 float amax = 0.0f;
                 STEEL_PRAGMA_UNROLL
                 for (uint i = 0; i < 8u; i++) amax = fmax(amax, fabs(float(kh[i])));
-                if (QW_HEAD_DIM == 256u) {
-                    amax = simd_max(amax);
-                } else {
-                    for (uint off = VecPerRow >> 1; off > 0u; off >>= 1)
-                        amax = fmax(amax, simd_shuffle_xor(amax, ushort(off)));
+                if ((QW_HEAD_DIM & (QW_HEAD_DIM - 1u)) == 0u) {
+                    if (QW_HEAD_DIM == 256u) {
+                        amax = simd_max(amax);
+                    } else {
+                        for (uint off = VecPerRow >> 1; off > 0u; off >>= 1)
+                            amax = fmax(amax, simd_shuffle_xor(amax, ushort(off)));
+                    }
+                    const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                    char4 q0, q1;
+                    STEEL_PRAGMA_UNROLL
+                    for (uint i = 0; i < 4u; i++) {
+                        q0[i] = char(int(rint(float(kh[i]) * inv)));
+                        q1[i] = char(int(rint(float(kh[i + 4u]) * inv)));
+                    }
+                    *(threadgroup char4*)(kvblk_i8 + obI8)      = q0;
+                    *(threadgroup char4*)(kvblk_i8 + obI8 + 4u) = q1;
+                    if (laneInRow == 0u) kScale[kr] = amax / 127.0f;
                 }
-                const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-                char4 q0, q1;
-                STEEL_PRAGMA_UNROLL
-                for (uint i = 0; i < 4u; i++) {
-                    q0[i] = char(int(rint(float(kh[i]) * inv)));
-                    q1[i] = char(int(rint(float(kh[i + 4u]) * inv)));
-                }
-                *(threadgroup char4*)(kvblk_i8 + obI8)      = q0;
-                *(threadgroup char4*)(kvblk_i8 + obI8 + 4u) = q1;
-                if (laneInRow == 0u) kScale[kr] = amax / 127.0f;
             }
+        }
+        if (MODE == 2u && (QW_HEAD_DIM & (QW_HEAD_DIM - 1u)) != 0u) {
+            threadgroup atomic_uint* kMaxU = (threadgroup atomic_uint*)kScale;
+            if (tid < QW_BK) atomic_store_explicit(&kMaxU[tid], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint VecPerRow = QW_HEAD_DIM >> 3;
+            for (uint pass = 0u; pass < 2u; pass++) {
+                for (uint e = tid; e < kLoadVec8; e += kThreads) {
+                    const uint kr = e / VecPerRow, dim0 = (e % VecPerRow) << 3, absKey = n0 + kr;
+                    half kh[8];
+                    if (absKey < kEnd) qwg_q4_load8((const device uchar*)kpool, (uint64_t)(uint)ktab[n0 >> 8] * QW_Q4_PGE, absKey & 255u, kvh, dim0, kh, 0u);
+                    else for (uint i = 0; i < 8u; i++) kh[i] = half(0.0h);
+                    if (pass == 0u) {
+                        float amax = 0.0f;
+                        for (uint i = 0; i < 8u; i++) amax = fmax(amax, fabs(float(kh[i])));
+                        atomic_fetch_max_explicit(&kMaxU[kr], as_type<uint>(amax), memory_order_relaxed);
+                    } else {
+                        const float amax = as_type<float>(atomic_load_explicit(&kMaxU[kr], memory_order_relaxed));
+                        const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                        const uint obI8 = kr * kStageStrideI8 + dim0;
+                        char4 q0, q1;
+                        for (uint i = 0; i < 4u; i++) {
+                            q0[i] = char(int(rint(float(kh[i]) * inv)));
+                            q1[i] = char(int(rint(float(kh[i + 4u]) * inv)));
+                        }
+                        *(threadgroup char4*)(kvblk_i8 + obI8)      = q0;
+                        *(threadgroup char4*)(kvblk_i8 + obI8 + 4u) = q1;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (tid < QW_BK) kScale[tid] = as_type<float>(atomic_load_explicit(&kMaxU[tid], memory_order_relaxed)) / 127.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -656,13 +689,9 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < 2; i++) rcp[i] = (lrow[i] > 0.0f) ? (1.0f / lrow[i]) : 0.0f;
 
-    const uint numPasses = (headsPerTG + 1u) / 2u;
-    for (uint pass = 0u; pass < numPasses; pass++) {
-        const uint h0 = headBase + pass * 2u;
-        const uint h1 = h0 + 1u;
-        const bool hasH1 = (pass * 2u + 1u) < headsPerTG;
-        if ((sgi_h >> 1u) == pass) {
-            threadgroup half* obuf = ((sgi_h & 1u) == 0u) ? obuf1 : vblk;
+    for (uint pass = 0u; pass < headsPerTG; pass++) {
+        const uint h0 = headBase + pass;
+        if (sgi_h == pass) {
             STEEL_PRAGMA_UNROLL
             for (short d = 0; d < kMaxNQ; d++) {
                 if (d < nq) {
@@ -683,7 +712,7 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
                                     const half gval = grow[col0 + j];
                                     sig = 1.0f / (1.0f + metal::exp(-float(gval)));
                                 }
-                                obuf[rowInTile * QW_HEAD_DIM + col0 + j] = half(fg[i * 4 + j] * rcp[i] * sig);
+                                vblk[rowInTile * QW_HEAD_DIM + col0 + j] = half(fg[i * 4 + j] * rcp[i] * sig);
                             }
                         }
                     }
@@ -698,49 +727,19 @@ METAL_FUNC void qwg_attn_prefill_paged_nax_pair_i8_body(
                 const uint rowInTile = (QW_HEAD_DIM == 256u) ? (e >> 8) : (e / QW_HEAD_DIM);
                 const uint r_out = tile0 + rowInTile;
                 const uint c = (QW_HEAD_DIM == 256u) ? (e & 255u) : (e % QW_HEAD_DIM);
-                const half rot0 = simd_fwht32(obuf1[e], tid & 31u);
-                const half rot1 = hasH1 ? simd_fwht32(vblk[e], tid & 31u) : half(0.0h);
+                const half rot0 = simd_fwht32(vblk[e], tid & 31u);
                 if (r_out < T) {
                     outp[(uint64_t)r_out * (QW_Q_HEADS * QW_HEAD_DIM) + h0 * QW_HEAD_DIM + c] = rot0;
-                    if (hasH1) {
-                        outp[(uint64_t)r_out * (QW_Q_HEADS * QW_HEAD_DIM) + h1 * QW_HEAD_DIM + c] = rot1;
-                    }
                 }
             }
         }
-        if (pass + 1u < numPasses) {
+        if (pass + 1u < headsPerTG) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }
 
-template <uint MODE, uint STAGE_HDIM>
-METAL_FUNC void qwg_attn_prefill_paged_nax_pair_body(
-    const device half*  qgate,
-    const device half*  kpool,
-    const device half*  vpool,
-    const device int*   ktab,
-    const device int*   vtab,
-    device half*        outp,
-    constant uint&      pos,
-    constant uint&      T,
-    uint                slidingWindow,
-    uint tid,
-    uint sgi,
-    uint tptg_x,
-    uint3 tg,
-    threadgroup half*   kvblk,
-    threadgroup half*   vblk) {
-    if (MODE != 0u && (QW_HEAD_DIM & (QW_HEAD_DIM - 1u)) == 0u) {
-        threadgroup int8_t* kvblk_i8 = (threadgroup int8_t*)kvblk;
-        threadgroup float* kScale = (threadgroup float*)(kvblk_i8 + QW_BK * (STAGE_HDIM + 16u));
-        qwg_attn_prefill_paged_nax_pair_i8_body<MODE, STAGE_HDIM>(qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, tptg_x, tg, kvblk_i8, kScale, vblk, kvblk);
-    } else {
-        qwg_attn_prefill_paged_nax_pair_f16_body<MODE, STAGE_HDIM>(qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, tptg_x, tg, kvblk, vblk);
-    }
-}
-
-#define QW_PAGED_PREFILL_ENTRY(SFX, MODE, STAGE_HDIM) \
+#define QW_PAGED_PREFILL_F16_ENTRY(SFX, STAGE_HDIM) \
 kernel void qwg_attn_prefill_paged_nax_pair##SFX( \
     const device half*  qgate   [[buffer(0)]], \
     const device half*  kpool   [[buffer(1)]], \
@@ -757,13 +756,34 @@ kernel void qwg_attn_prefill_paged_nax_pair##SFX( \
     uint3 tg   [[threadgroup_position_in_grid]]) { \
     threadgroup half kvblk[QW_BK * STAGE_HDIM]; \
     threadgroup half vblk[QW_BK * STAGE_HDIM]; \
-    qwg_attn_prefill_paged_nax_pair_body<MODE, STAGE_HDIM>(qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, tptg.x, tg, kvblk, vblk); \
+    qwg_attn_prefill_paged_nax_pair_f16_body<0u, STAGE_HDIM>(qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, tptg.x, tg, kvblk, vblk); \
 }
-QW_PAGED_PREFILL_ENTRY(, 0, 256u)
-QW_PAGED_PREFILL_ENTRY(_q8, 1, 256u)
-QW_PAGED_PREFILL_ENTRY(_q4, 2, 256u)
-QW_PAGED_PREFILL_ENTRY(_hd128, 0, 128u)
-QW_PAGED_PREFILL_ENTRY(_hd128_q8, 1, 128u)
-QW_PAGED_PREFILL_ENTRY(_hd128_q4, 2, 128u)
-#undef QW_PAGED_PREFILL_ENTRY
+#define QW_PAGED_PREFILL_I8_ENTRY(SFX, MODE, STAGE_HDIM) \
+kernel void qwg_attn_prefill_paged_nax_pair##SFX( \
+    const device half*  qgate   [[buffer(0)]], \
+    const device half*  kpool   [[buffer(1)]], \
+    const device half*  vpool   [[buffer(2)]], \
+    const device int*   ktab    [[buffer(3)]], \
+    const device int*   vtab    [[buffer(4)]], \
+    device half*        outp    [[buffer(5)]], \
+    constant uint&      pos     [[buffer(6)]], \
+    constant uint&      T       [[buffer(7)]], \
+    constant uint&      slidingWindow [[buffer(8)]], \
+    uint tid   [[thread_index_in_threadgroup]], \
+    uint sgi   [[simdgroup_index_in_threadgroup]], \
+    uint3 tptg [[threads_per_threadgroup]], \
+    uint3 tg   [[threadgroup_position_in_grid]]) { \
+    threadgroup int8_t kvblk_i8[QW_BK * (STAGE_HDIM + 16u)]; \
+    threadgroup float  kScale[QW_BK]; \
+    threadgroup half   vblk[QW_BK * STAGE_HDIM]; \
+    qwg_attn_prefill_paged_nax_pair_i8_body<MODE, STAGE_HDIM>(qgate, kpool, vpool, ktab, vtab, outp, pos, T, slidingWindow, tid, sgi, tptg.x, tg, kvblk_i8, kScale, vblk); \
+}
+QW_PAGED_PREFILL_F16_ENTRY(, 256u)
+QW_PAGED_PREFILL_I8_ENTRY(_q8, 1u, 256u)
+QW_PAGED_PREFILL_I8_ENTRY(_q4, 2u, 256u)
+QW_PAGED_PREFILL_F16_ENTRY(_hd128, 128u)
+QW_PAGED_PREFILL_I8_ENTRY(_hd128_q8, 1u, 128u)
+QW_PAGED_PREFILL_I8_ENTRY(_hd128_q4, 2u, 128u)
+#undef QW_PAGED_PREFILL_F16_ENTRY
+#undef QW_PAGED_PREFILL_I8_ENTRY
 #endif // !defined(QW_DISABLE_NAX)

@@ -46,6 +46,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
     var _onCacheEvent: (@Sendable (QWPrefixCacheEvent) -> Void)?
     var _gpuTurnArbitrator: QWGPUTurnArbitrator?
     var _lastResult: QWGenerationResult?
+    var batchModeSelector: QWBatchExecutionModeSelector? = nil
     let loadTiming: QWLoadTimingBreakdown
 
     init(
@@ -69,8 +70,8 @@ final class QWInkling2Runtime: @unchecked Sendable {
     ) throws {
         let tLoad0 = ContinuousClock.now
         self.configuredOSReserveGiB = osReserveGiB
-        self.configuredRelaxedMargin = mtpRelaxedMargin
-        self.configuredRelaxedMinProb = mtpRelaxedMinProb
+        self.configuredRelaxedMargin = (mtpBackend == .variational) ? mtpRelaxedMargin : 0.0
+        self.configuredRelaxedMinProb = (mtpBackend == .variational) ? mtpRelaxedMinProb : 0.0
         self.configuredMoESpecBudget = moeSpecBudget
         let expanded = (packPath as NSString).expandingTildeInPath
         let location = try QWModelLocation(url: URL(fileURLWithPath: expanded))
@@ -143,10 +144,13 @@ final class QWInkling2Runtime: @unchecked Sendable {
         } else {
             baseModelBytes = try QWAdmissionPlan.modelResidentBytes(descriptor: desc)
         }
+        let hal = try QWHal(geometry: self.geometry, weightBasis: formatChoice.format.basis)
+        self.hal = hal
         let availBytes = QWCapacityBudget.availableBytes(osReserveGiB: osReserveGiB)
         let lsaHint = Self.resolveLSAAdmissionHint(
             packPath: expanded, descriptor: desc, lsaConfig: lsaConfig, requestedTokens: maxTokens)
-        let sizing = try Self.computeAdmissionSizing(
+        var effectiveLSAConfig = lsaConfig
+        var sizing = try Self.computeAdmissionSizing(
             descriptor: desc,
             ink2: ink2,
             baseModelBytes: baseModelBytes,
@@ -156,12 +160,44 @@ final class QWInkling2Runtime: @unchecked Sendable {
             rawKVMode: rawKVMode,
             requestedTokens: maxTokens,
             prefillChunkSize: prefillChunkSize,
-            lsaConfig: lsaConfig,
+            lsaConfig: effectiveLSAConfig,
             lsaIndexDim: lsaHint.indexDim,
             lsaMultiHeadDirect: lsaHint.isMultiHeadDirect,
             extraFixedScratchBytes: dflashSel?.fixedBytes ?? 0,
-            availableBytes: availBytes
+            availableBytes: availBytes,
+            mzfMode: effectiveLSAConfig.mzfMode,
+            halCaps: hal.caps
         )
+        if !sizing.capacityPlan.fits,
+           !hal.caps.isMetal4TensorCapable,
+           hal.caps.supportsSimdgroupMMA,
+           !effectiveLSAConfig.mzfMode.isExplicitOverride,
+           !lsaHint.isMultiHeadDirect {
+            var polarLSA = effectiveLSAConfig
+            polarLSA.mzfMode = .polarNAX
+            let polarSizing = try Self.computeAdmissionSizing(
+                descriptor: desc,
+                ink2: ink2,
+                baseModelBytes: baseModelBytes,
+                dsparkWeightBytes: dsparkWeightEst,
+                dsparkCfg: dsparkCfg,
+                activeMtpDrafts: resolvedActiveDrafts,
+                rawKVMode: rawKVMode,
+                requestedTokens: maxTokens,
+                prefillChunkSize: prefillChunkSize,
+                lsaConfig: polarLSA,
+                lsaIndexDim: lsaHint.indexDim,
+                lsaMultiHeadDirect: lsaHint.isMultiHeadDirect,
+                extraFixedScratchBytes: dflashSel?.fixedBytes ?? 0,
+                availableBytes: availBytes,
+                mzfMode: .polarNAX,
+                halCaps: hal.caps
+            )
+            if polarSizing.totalPlannedBytes < sizing.totalPlannedBytes {
+                effectiveLSAConfig = polarLSA
+                sizing = polarSizing
+            }
+        }
         let capPlan = sizing.capacityPlan
         guard capPlan.fits else {
             throw QWEngineError.state(
@@ -187,8 +223,6 @@ final class QWInkling2Runtime: @unchecked Sendable {
             geometry: self.geometry, packPath: expanded,
             prefillChunkRows: maxChunkPlan, kvStorageMode: rawKVMode
         )
-        let hal = try QWHal(geometry: self.geometry, weightBasis: formatChoice.format.basis)
-        self.hal = hal
         self.prefillProfiler = QWInkling2Profiler.makeIfEnabled(mode: .prefill, device: hal.device)
         self.decodeProfiler = QWInkling2Profiler.makeIfEnabled(mode: .decode, device: hal.device)
 
@@ -196,8 +230,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
             guard let pack = qwpPack else { return false }
             let pfx = (try? pack.entry("language_model.model.embed_tokens.weight")) != nil ? "language_model." : ""
             if let entry = try? pack.entry("\(pfx)lm_head.weight") {
-                return entry.rawOff == nil && entry.hq?.vq != "aq"
-                    && (entry.isIncumbentHQ4 || entry.hq4Off != nil)
+                return entry.rawOff == nil && entry.isRotatedHQ
             }
             return false
         }()
@@ -216,10 +249,11 @@ final class QWInkling2Runtime: @unchecked Sendable {
             kvMode: kvMode,
             isQuantizedQWP: isQWP,
             pack: qwpPack,
-            hasLSA: lsaConfig.isEnabled && !globalVisitIndices.isEmpty,
+            hasLSA: effectiveLSAConfig.isEnabled && !globalVisitIndices.isEmpty,
             hasDSpark: dflashSel == nil && resolvedActiveDrafts > 0 && dsparkCfg != nil && resolvedMtpURL != nil,
             hasDFlash: dflashSel != nil && resolvedActiveDrafts > 0,
-            dflashSpecs: preparedDFlash.specs
+            dflashSpecs: preparedDFlash.specs,
+            weightBasis: hal.weightBasis
         ))
 
         let tWeights0 = ContinuousClock.now
@@ -245,7 +279,7 @@ final class QWInkling2Runtime: @unchecked Sendable {
         )
         self.configuredPrefillChunkSize = session.maxChunk
         let lsaOperator = try QWLSAOperator.makeIfEnabled(
-            hal: hal, geometry: self.geometry, lsaConfig: lsaConfig, packPath: expanded,
+            hal: hal, geometry: self.geometry, lsaConfig: effectiveLSAConfig, packPath: expanded,
             pack: qwpPack, safetensors: st, attnLayers: globalVisitIndices,
             maxContext: finalCap, maxPrefillChunk: session.maxChunk
         )
@@ -326,10 +360,13 @@ final class QWInkling2Runtime: @unchecked Sendable {
         }
 
         let companionWired = builtWaveSlots.dropFirst().reduce(0) { $0 + $1.residentStateBytes }
-        let actualWired = weights.totalBytes + (builtDSpark?.totalBytes ?? 0)
-            + (builtDFlash?.totalBytes ?? 0) + (builtDFlashTapBuf?.length ?? 0)
-            + (lsaOperator?.region.buffer.length ?? 0) + session.residentStateBytes
-            + companionWired + session.scratchBytes
+        var actualWired: Int = weights.totalBytes
+        actualWired += builtDSpark?.totalBytes ?? 0
+        actualWired += builtDFlash?.totalBytes ?? 0
+        actualWired += builtDFlashTapBuf?.length ?? 0
+        actualWired += lsaOperator?.region.buffer.length ?? 0
+        actualWired += session.residentStateBytes + companionWired
+        actualWired += session.scratchBytes
         let warmAdm = QWResidencyAdmission.clampWarmCache(
             requestedWarmBytes: prefixCacheWarmByteLimit,
             requestedSessions: maxConcurrentSessions,
@@ -440,8 +477,15 @@ final class QWInkling2Runtime: @unchecked Sendable {
             }
             let rem = targetLimit - pos
             let denseTailTokens = 64
+            let cfg = session.globalAttnConfig
+            let gqa = max(1, cfg.nH / max(1, cfg.nKV))
+            let useNaxSparse = hal.caps.supportsSimdgroupMMA
+                && cfg.headDim == 128 && gqa <= 16
+                && forwardPass.attnSinkRel.supportsPrefillSparse(mode: cfg.kvMode, gqa: gqa)
+            let estChunkRows = min(rem, session.maxChunk)
             let prefillSparseThresh = lsaOperator?.prefillSparseThreshold(
-                kvBits: session.globalAttnConfig.kvMode.bitsPerElement)
+                kvBits: cfg.kvMode.bitsPerElement, rows: estChunkRows, usesNAX: useNaxSparse,
+                sequenceLength: pos + estChunkRows / 2)
             let chunkSize: Int
             if rem > session.maxChunk {
                 let nChunks = (rem + session.maxChunk - 1) / session.maxChunk

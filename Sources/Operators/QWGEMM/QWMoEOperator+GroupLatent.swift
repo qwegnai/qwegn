@@ -39,6 +39,8 @@ extension QWMoEOperator {
         }
         let useFusedMoE = Self.canFuseMoEGateUpNaxSwiglu(hal: hal, weights: w, intermediate: I)
         let isGroupedNax = T > 8 && supportsGroupedNaxPrefill && hal.caps.supportsSimdgroupMMA
+            && ((!w.gateUp.isInt8NAX && !w.down.isInt8NAX && !latentD.isInt8NAX && !latentU.isInt8NAX)
+                || hal.caps.isMetal4TensorCapable)
             && s.expOff != nil && s.sortedPair != nil && s.sortedTok != nil
             && s.invPerm != nil && s.tileE != nil && s.tileR != nil
             && s.tileCount != nil && (useFusedMoE || s.gu16 != nil)
@@ -101,7 +103,7 @@ extension QWMoEOperator {
             if concurrentBarriers, let shGU = w.sharedGateUp, ISh > 0 {
                 if useFusedSh, let x16Sh = shPrecast16, let out16Sh = shAct16 {
                     try QWGemm.encodeDenseSwiGLUNax(enc, hal: hal, weight: shGU, x16: x16Sh, out16: out16Sh,
-                                                    rows: T, intermediate: ISh)
+                                                    rows: T, intermediate: ISh, swigluClamp: w.sharedSwigluClamp)
                 } else if let guSh = s.guSh32 {
                     let naxY = s.naxY16 ?? naxX16
                     try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shGU, x: xRot, y: guSh,
@@ -119,7 +121,7 @@ extension QWMoEOperator {
             if !concurrentBarriers, let shGU = w.sharedGateUp, let shDown = w.sharedDown, ISh > 0 {
                 if useFusedSh, let x16Sh = shPrecast16, let out16Sh = shAct16 {
                     try QWGemm.encodeDenseSwiGLUNax(enc, hal: hal, weight: shGU, x16: x16Sh, out16: out16Sh,
-                                                    rows: T, intermediate: ISh)
+                                                    rows: T, intermediate: ISh, swigluClamp: w.sharedSwigluClamp)
                     try QWGemm.encodeDenseProjF32(enc, hal: hal, weight: shDown, x: s.actSh32 ?? s.shared,
                                                   y: s.shared, naxX16: out16Sh, naxY16: out16Sh,
                                                   maxTileWidth: s.maxTileWidth, rows: T,

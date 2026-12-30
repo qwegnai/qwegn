@@ -43,7 +43,7 @@ public enum QWSettingsCoherence {
         "mtpAdaptiveDepth", "mtpEntropyThreshold",
         "dflashDraftPackPath", "dflashSelectorTopK", "dsparkConfidenceSchedule",
         "gdnPrefill", "evictPrefillScratch", "prefillChunkSize", "maxConcurrentSessions",
-        "lsaMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse", "engineTuning",
+        "lsaMode", "mzfMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse", "engineTuning",
         "warmRAMLimitGB", "ssdCacheEnabled", "ssdCacheLimitGB", "cacheDir",
         "logLevel",
         "keepServerRunningAfterQuit",
@@ -135,6 +135,7 @@ public enum QWSettingsCoherence {
         "prefillChunkSize": "Prefill chunk size",
         "maxConcurrentSessions": "Concurrent sessions",
         "lsaMode": "LSA mode",
+        "mzfMode": "MZF-KV mode",
         "lsaBudget": "LSA key budget",
         "lsaClusterBlock": "LSA cluster block size",
         "lsaSidecarPath": "LSA sidecar path",
@@ -285,6 +286,15 @@ extension QWServerSettings {
         }
         let drafts = speculativeDecodingEnabled ? mtpDrafts : 0
         let tuning = QWEngineTuning(values: engineTuning)
+        let resolvedMZF = QWMZFMode.parse(mzfMode) ?? .auto
+        let resolvedLSA = QWLSAConfig(
+            mode: QWLSAMode.resolve(lsaMode) ?? .off,
+            budget: lsaBudget,
+            clusterBlock: lsaClusterBlock,
+            sidecarPath: lsaSidecarPath,
+            crossLoopReuse: lsaCrossLoopReuse,
+            mzfMode: resolvedMZF
+        )
         return QWEngine.estimateContextMemory(
             descriptor: desc,
             packPath: ref.packPath.isEmpty ? nil : ref.packPath,
@@ -294,7 +304,9 @@ extension QWServerSettings {
             mtpBackend: mtpBackend,
             prefillChunkSize: prefillChunkSize,
             tuning: tuning,
-            physicalMemoryBytes: physicalMemoryBytes
+            physicalMemoryBytes: physicalMemoryBytes,
+            lsaConfig: resolvedLSA,
+            mzfMode: resolvedMZF
         )
     }
 }

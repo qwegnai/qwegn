@@ -416,4 +416,123 @@ final class QWTokenSelectorTests: XCTestCase {
         let tok2 = try selector.completedTokens(from: dest, count: 1)[0]
         XCTAssertTrue((0..<vocab).contains(tok2))
     }
+
+    func testStochasticRepetitionPenalty256TokenBloomExactParity() throws {
+        let hal = try makeHal()
+        let vocab = 4096
+        let draftCount = 3
+        let rows = draftCount + 1
+        let arena = try QWArena(hal: hal, weights: 256, activations: 2 << 20, kv: 256, gdnStates: 256)
+        let act = arena.activationsRegion()
+        let draftSel = try QWTokenSelector(vocabLimit: vocab, allocator: act, vocabulary: vocab, maxRows: draftCount)
+        let verifySel = try QWTokenSelector(vocabLimit: vocab, allocator: act, vocabulary: vocab, maxRows: rows)
+        let draftLogits = try act.allocate(QWTensorShape([draftCount * vocab], .f32))
+        let targetLogits = try act.allocate(QWTensorShape([rows * vocab], .f32))
+        let draftDest = try act.allocate(QWTensorShape([draftCount], .i32))
+        let dp = arena.cpuPointer(of: draftLogits).assumingMemoryBound(to: Float.self)
+        let tp = arena.cpuPointer(of: targetLogits).assumingMemoryBound(to: Float.self)
+        act.markSteadyState()
+
+        for r in 0..<draftCount {
+            for v in 0..<vocab { dp[r * vocab + v] = -25.0 }
+            for k in 0..<24 { dp[r * vocab + (k * 137 + 11) % vocab] = 3.5 - Float(k) * 0.1 }
+        }
+        for r in 0..<rows {
+            for v in 0..<vocab { tp[r * vocab + v] = -25.0 }
+            for k in 0..<24 {
+                let idx = (k * 137 + 11) % vocab
+                tp[r * vocab + idx] = (k % 3 == 0 ? -1.5 : 3.8) - Float(k) * 0.08
+            }
+            tp[r * vocab + 2048] = 3.9
+        }
+        let fullRep = (0..<256).map { ($0 * 137 + 11) % vocab }
+        let repByRow: [[Int]] = [fullRep, Array(fullRep.prefix(200)), Array(fullRep.suffix(128)), fullRep]
+
+        for trial in 0..<6 {
+            let draftParams = QWStochasticSelectionParams(
+                temperature: 1.0, topK: 64, topP: 0.95, seed: UInt64(9000 + trial), philoxOffsetBase: 10
+            )
+            let verifyParams = QWStochasticSelectionParams(
+                temperature: 1.0, topK: 64, topP: 0.95, repetitionPenalty: 1.25,
+                seed: UInt64(9100 + trial), philoxOffsetBase: UInt64(50 + trial * 10)
+            )
+            try submit(hal) { enc in
+                try draftSel.encodeStochasticDraft(
+                    enc, hal: hal, logits: draftLogits, params: draftParams,
+                    rows: draftCount, destination: draftDest
+                )
+            }
+            let draftProps = try (0..<draftCount).map { try draftSel.readSparseProposal(row: $0) }
+            try submit(hal) { enc in
+                try verifySel.encodeStochasticVerifyLC(
+                    enc, hal: hal, logits: targetLogits, draftProposals: draftSel,
+                    draftCount: draftCount, params: verifyParams, repetitionHistoryByRow: repByRow
+                )
+            }
+            let gpuRes = try verifySel.readGPUVerifyResolution(draftCount: draftCount)
+            let cpuRes = try cpuVerifyLC(
+                draftProps: draftProps, targetLogits: tp, vocab: vocab,
+                params: verifyParams, repByRow: repByRow
+            )
+            XCTAssertTrue(gpuRes.resolved)
+            XCTAssertEqual(gpuRes.acceptedCount, cpuRes.acceptedCount, "256-rep trial \(trial)")
+            XCTAssertEqual(gpuRes.tokens, cpuRes.tokens, "256-rep trial \(trial)")
+        }
+        XCTAssertEqual(act.steadyStateAllocs, 0)
+    }
+
+    func testStageGreedyProposalsVerifyLCBitExactTruncatedAndPureTemp() throws {
+        let hal = try makeHal()
+        let vocab = 1024
+        let drafts = [4, 9, 21]
+        let rows = drafts.count + 1
+        let arena = try QWArena(hal: hal, weights: 256, activations: 512 << 10, kv: 256, gdnStates: 256)
+        let act = arena.activationsRegion()
+        let greedyProps = try QWSparseProposalBuffers(allocator: act, maxRows: 4)
+        let verifySel = try QWTokenSelector(vocabLimit: vocab, allocator: act, vocabulary: vocab, maxRows: rows)
+        let targetLogits = try act.allocate(QWTensorShape([rows * vocab], .f32))
+        let tp = arena.cpuPointer(of: targetLogits).assumingMemoryBound(to: Float.self)
+        act.markSteadyState()
+
+        for r in 0..<rows {
+            for v in 0..<vocab { tp[r * vocab + v] = -18.0 + Float(v % 7) * 0.1 }
+            tp[r * vocab + 4] = 3.2
+            tp[r * vocab + 9] = 4.1
+            tp[r * vocab + 21] = 2.7
+            tp[r * vocab + 33] = 3.6
+        }
+        try greedyProps.stageGreedyProposals(drafts, vocabulary: vocab)
+        let cpuDraftProps = drafts.map { d in
+            QWSparseProposalBuffer(token: d, isSparse: true, overflow: false, ids: [d], probs: [1.0])
+        }
+        let repByRow: [[Int]] = [[4], [9], [21], [4, 9, 21]]
+
+        let configs: [(String, Int, Float)] = [
+            ("truncated", 16, 0.95),
+            ("pureTemp", vocab, 1.0),
+        ]
+        for (label, topK, topP) in configs {
+            for trial in 0..<8 {
+                let params = QWStochasticSelectionParams(
+                    temperature: 0.85, topK: topK, topP: topP, repetitionPenalty: 1.25,
+                    seed: UInt64(6000 + trial), philoxOffsetBase: UInt64(300 + trial * 10)
+                )
+                try submit(hal) { enc in
+                    try verifySel.encodeStochasticVerifyLC(
+                        enc, hal: hal, logits: targetLogits, draftProposals: greedyProps,
+                        draftCount: drafts.count, params: params, repetitionHistoryByRow: repByRow
+                    )
+                }
+                let gpuRes = try verifySel.readGPUVerifyResolution(draftCount: drafts.count)
+                let cpuRes = try cpuVerifyLC(
+                    draftProps: cpuDraftProps, targetLogits: tp, vocab: vocab,
+                    params: params, repByRow: repByRow
+                )
+                XCTAssertTrue(gpuRes.resolved, "\(label) trial \(trial)")
+                XCTAssertEqual(gpuRes.acceptedCount, cpuRes.acceptedCount, "\(label) trial \(trial)")
+                XCTAssertEqual(gpuRes.tokens, cpuRes.tokens, "\(label) trial \(trial)")
+            }
+        }
+        XCTAssertEqual(act.steadyStateAllocs, 0)
+    }
 }

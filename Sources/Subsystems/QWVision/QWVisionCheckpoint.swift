@@ -8,6 +8,7 @@ public enum QWVisionError: Error, CustomStringConvertible, Equatable {
     case shapeMismatch(String)
     case badLayout(String)
     case goldenMissing(String)
+    case insufficientMemoryForOnDemandVision(requiredBytes: UInt64, availableBytes: UInt64)
 
     public var description: String {
         switch self {
@@ -15,6 +16,9 @@ public enum QWVisionError: Error, CustomStringConvertible, Equatable {
         case .shapeMismatch(let s): return "QWVision: shape mismatch: \(s)"
         case .badLayout(let s): return "QWVision: layout law violated: \(s)"
         case .goldenMissing(let s): return "QWVision: golden missing: \(s)"
+        case .insufficientMemoryForOnDemandVision(let req, let avail):
+            return "QWVision: insufficient unified memory for on-demand vision tower "
+                + "(requires \(req / (1024 * 1024)) MiB including reserve, available \(avail / (1024 * 1024)) MiB)"
         }
     }
 }
@@ -430,4 +434,45 @@ public final class QWVisionCheckpoint: @unchecked Sendable {
     }
 
     func has(_ key: String) -> Bool { shape(key) != nil }
+
+    /// Estimates resident fp32/Metal weight bytes for this vision tower without reading tensor payloads.
+    public var estimatedWeightBytes: UInt64 {
+        if let p = lock.withLock({ pack }) {
+            let extKeys = Set(externalKeys.values.map(\.fullKey))
+            var totalElems: UInt64 = 0
+            for name in p.tensorNames where name.hasPrefix(packPrefix) || extKeys.contains(name) {
+                if let entry = try? p.entry(name) {
+                    let elems = entry.shape.reduce(1, *)
+                    if elems > 0 { totalElems &+= UInt64(elems) }
+                }
+            }
+            if totalElems > 0 { return totalElems &* 4 }
+        }
+        let openShards = lock.withLock { shards }
+        if !openShards.isEmpty && index.values.allSatisfy({ openShards[$0] != nil }) {
+            var totalElems: UInt64 = 0
+            for (logical, file) in index {
+                if let s = openShards[file]?.shape(prefix + logical) {
+                    let elems = s.reduce(1, *)
+                    if elems > 0 { totalElems &+= UInt64(elems) }
+                }
+            }
+            for ext in externalKeys.values {
+                if let s = openShards[ext.shard]?.shape(ext.fullKey) {
+                    let elems = s.reduce(1, *)
+                    if elems > 0 { totalElems &+= UInt64(elems) }
+                }
+            }
+            if totalElems > 0 { return totalElems &* 4 }
+        }
+        let dim = UInt64(max(1, config.dim))
+        let mlp = UInt64(max(1, config.mlpInner))
+        let depth = UInt64(max(1, config.depth))
+        let posElems = UInt64(max(0, config.numPosEmbeds)) &* dim
+        let mergeFactor = UInt64(max(1, config.merge * config.merge))
+        let mergerDim = dim &* mergeFactor
+        let mergerElems = mergerDim &* mergerDim &+ mergerDim &* UInt64(max(1, config.outDim))
+        let perBlockElems = (4 &* dim &* dim) &+ (3 &* dim &* mlp)
+        return (depth &* perBlockElems &+ posElems &+ mergerElems) &* 4
+    }
 }

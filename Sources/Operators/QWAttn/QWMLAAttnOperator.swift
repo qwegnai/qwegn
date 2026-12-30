@@ -58,6 +58,10 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
 
     public let region: QWMRegion
     public let layers: [LayerState]
+    public let mzfMode: QWMZFMode
+    internal let mzfUseNAX: Bool
+    internal let mzfPipelines: MZFPipelines
+    internal let mzfScratch: MZFScratch
     public weak var stateOwner: AnyObject? {
         didSet {
             if stateOwner !== oldValue { resetCoarseWatermarks() }
@@ -79,6 +83,8 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
     public let mropePosScratch: QWTensorValue
     public let ropeAxisMapBuf: QWTensorValue
     public let scoreScratch: QWTensorValue
+    internal let topkPartScoresScratch: QWTensorValue
+    internal let topkPartIdxScratch: QWTensorValue
     public let blockListScratch: QWTensorValue
     public let blockCountScratch: QWTensorValue
 
@@ -102,13 +108,15 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
     internal let psoDSASparseAttn: (any MTLComputePipelineState)?
     internal let psoDSASparseAttnMMA: (any MTLComputePipelineState)?
     internal let psoIndexerSplit: (score: any MTLComputePipelineState, select: any MTLComputePipelineState)?
-    internal let psoSparseAttnNAX: (any MTLComputePipelineState)?
-    internal let psoDSASparseAttnNAX: (any MTLComputePipelineState)?
+    internal let psoIndexerTopKPart: (any MTLComputePipelineState)?
+    internal let psoIndexerTopKMerge: (any MTLComputePipelineState)?
+    internal let psoSparseAttnNAX: KVModePipelineSet?
+    internal let psoDSASparseAttnNAX: KVModePipelineSet?
     internal let psoDSASparseAttnNAXH32: (any MTLComputePipelineState)?
     internal let psoDSASparseAttnNAXH64: (any MTLComputePipelineState)?
-    internal let psoSparseAttnNAXH32: (any MTLComputePipelineState)?
-    internal let psoSparseAttnSplit: (attend: any MTLComputePipelineState, combine: any MTLComputePipelineState, attendThreads: Int)?
-    internal let psoDSASparseAttnSplit: (attend: any MTLComputePipelineState, combine: any MTLComputePipelineState, attendThreads: Int)?
+    internal let psoSparseAttnNAXH32: KVModePipelineSet?
+    internal let psoSparseAttnSplit: (attend: KVModePipelineSet, combine: any MTLComputePipelineState, attendThreads: Int)?
+    internal let psoDSASparseAttnSplit: (attend: KVModePipelineSet, attendPolar: (any MTLComputePipelineState)?, combine: any MTLComputePipelineState, attendThreads: Int)?
     public static let splitMaxRows = 15
     public let attnSplits: Int
     internal let partOScratch: QWTensorValue
@@ -134,6 +142,7 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
 
     public func resetCoarseWatermarks() {
         coarsePipeline?.resetWatermarks()
+        for ls in layers { ls.multipoleState?.builtPages = 0 }
         lastIndexedSelectionPos0 = 0
         lastIndexedSelectionRows = 0
         lastIndexedSelectionMinPos = 0
@@ -146,6 +155,12 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
             if kept == 0 {
                 lastIndexedSelectionPos0 = 0
                 lastIndexedSelectionMinPos = 0
+            }
+        }
+        let validPages = max(0, validPosition) >> 8
+        for ls in layers {
+            if let mp = ls.multipoleState {
+                mp.builtPages = min(mp.builtPages, validPages)
             }
         }
         coarsePipeline?.truncatePosition(validPosition, poolShift: poolShift)
@@ -247,7 +262,9 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
                                      hasSub2KVBL: Bool = true,
                                      yarnOverride: QWModelDescriptor.YarnRopeConfig? = nil,
                                      layerQHeads: [Int]? = nil,
-                                     layerSlidingWindows: [Int]? = nil) throws -> QWMLAAttnOperator? {
+                                     layerSlidingWindows: [Int]? = nil,
+                                     mzfMode: QWMZFMode? = nil,
+                                     emeansCoarseOverride: Bool? = nil) throws -> QWMLAAttnOperator? {
         let hasMLA = geometry.usesAnyMLA && !attnLayers.isEmpty
         guard hasMLA else { return nil }
         return try QWMLAAttnOperator(
@@ -267,7 +284,9 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
             hasSub2KVBL: hasSub2KVBL,
             yarnOverride: yarnOverride,
             layerQHeads: layerQHeads,
-            layerSlidingWindows: layerSlidingWindows
+            layerSlidingWindows: layerSlidingWindows,
+            mzfMode: mzfMode,
+            emeansCoarseOverride: emeansCoarseOverride
         )
     }
 
@@ -287,7 +306,9 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
                 hasSub2KVBL: Bool = true,
                 yarnOverride: QWModelDescriptor.YarnRopeConfig? = nil,
                 layerQHeads: [Int]? = nil,
-                layerSlidingWindows: [Int]? = nil) throws {
+                layerSlidingWindows: [Int]? = nil,
+                mzfMode explicitMZFMode: QWMZFMode? = nil,
+                emeansCoarseOverride: Bool? = nil) throws {
         self.hal = hal
         self.geometry = geometry
         self.alphaQ = alphaQ
@@ -363,10 +384,29 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
         let resolvedMaxQHeads = max(self.qHeads, max(mla?.swaQHeads ?? 0, layerQHeads?.max() ?? 0))
         self.maxQHeads = resolvedMaxQHeads
         self.keyCompressorKind = mla?.keyCompressorKind ?? .none
+        let naxOK = hal.caps.isMetal4TensorCapable
+            && ProcessInfo.processInfo.environment["QW_MLA_ATTN_NAX"] != "0"
+        self.mzfUseNAX = naxOK
+        let mzfOK = Self.supportsMZF(
+            isDecoupledDSA: dsa, hasIndexer: self.hasIndexer, poolShift: self.poolShift,
+            idxDim: self.idxDim, ropeDim: self.ropeDim, idxHeads: self.idxHeads,
+            kvLoraRank: self.kvLoraRank, keyCompressorKind: self.keyCompressorKind,
+            isMetal4TensorCapable: naxOK,
+            supportsSimdgroupMMA: hal.caps.supportsSimdgroupMMA
+        )
+        let requestedMZF: QWMZFMode? = explicitMZFMode ?? (lsaConfig.mzfMode.isExplicitOverride ? lsaConfig.mzfMode : nil)
         let modelBudget = geometry.indexerBudget > 0 ? geometry.indexerBudget : 2048
-        let requestedBudget = (lsaConfig.budget != QWLSAConfig.defaultBudget)
-            ? lsaConfig.alignedBudget
-            : modelBudget
+        let envTopK = Int(ProcessInfo.processInfo.environment["QW_MLA_MZF_TOPK"] ?? "")
+        let requestedBudget = (mzfOK && envTopK != nil && envTopK! >= 64)
+            ? envTopK!
+            : ((lsaConfig.budget != QWLSAConfig.defaultBudget) ? lsaConfig.alignedBudget : modelBudget)
+        let mzfCaps = Self.mzfCapabilities(
+            supported: mzfOK, isDecoupledDSA: dsa, hasIndexer: self.hasIndexer,
+            keyCompressorKind: self.keyCompressorKind,
+            isMetal4TensorCapable: naxOK, subSampledBudget: requestedBudget < modelBudget
+        )
+        let resolvedMZF = QWMZFMode.resolved(requested: requestedMZF ?? .auto, capabilities: mzfCaps)
+        self.mzfMode = resolvedMZF
         let gateInQKVCols = oGateInQKV
             ? ((self.outputGateMode == .headWiseFromHidden) ? resolvedMaxQHeads : (resolvedMaxQHeads * self.vHeadDim))
             : 0
@@ -462,39 +502,51 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
             ? try hal.pipeline("qwg_mla_compress_keys_gated_f32") : nil
         self.psoPoolKeys = self.hasIndexer ? try hal.pipeline("qwg_mla_pool_keys") : nil
         self.psoGateWeightsProj = self.hasIndexer ? try hal.pipeline("qwg_mla_gate_weights_proj") : nil
-        self.psoQRopeIdxPrep = dsa ? try hal.pipeline("qwg_mla_q_rope_idx_prep") : nil
+        self.psoQRopeIdxPrep = (dsa || (self.hasIndexer && resolvedMZF.usesPolarSidecars))
+            ? try hal.pipeline("qwg_mla_q_rope_idx_prep") : nil
         self.psoIndexerScoreSelect = self.hasIndexer ? try hal.pipeline("qwg_mla_indexer_score_select") : nil
         self.psoFlashIndexerSelectHeads = self.hasIndexer ? try hal.pipeline("qwg_mla_flashindexer_select_heads") : nil
         self.psoAbsorbQ = try hal.pipeline("qwg_mla_absorb_q")
         self.psoAbsorbQSub2 = hasSub2KVBL ? try hal.pipeline("qwg_mla_absorb_q_sub2") : nil
         self.psoAbsorbQMMA = try hal.pipeline("qwg_mla_absorb_q_mma")
         self.psoAbsorbQMMASub2 = hasSub2KVBL ? try hal.pipeline("qwg_mla_absorb_q_mma_sub2") : nil
-        let naxOK = hal.caps.isMetal4TensorCapable
-            && ProcessInfo.processInfo.environment["QW_MLA_ATTN_NAX"] != "0"
         self.psoAbsorbQNAX = hal.caps.isMetal4TensorCapable ? try hal.pipeline("qwg_mla_absorb_q_nax") : nil
         self.psoAbsorbQNAXSub2 = (hasSub2KVBL && hal.caps.isMetal4TensorCapable) ? try hal.pipeline("qwg_mla_absorb_q_nax_sub2") : nil
         self.psoSparseAttn = !dsa ? try hal.pipeline("qwg_mla_sparse_attn") : nil
         self.psoSparseAttnMMA = !dsa ? try hal.pipeline("qwg_mla_sparse_attn_mma") : nil
         self.psoDSASparseAttn = dsa ? try hal.pipeline("qwg_mla_dsa_sparse_attn") : nil
         self.psoDSASparseAttnMMA = dsa ? try hal.pipeline("qwg_mla_dsa_sparse_attn_mma") : nil
-        self.psoIndexerSplit = self.hasIndexer && (self.idxHeads == 16 || self.idxHeads == 32 || self.idxHeads == 64) && self.idxDim == 128
+        self.psoIndexerSplit = self.hasIndexer && (self.idxHeads == 8 || self.idxHeads == 16 || self.idxHeads == 32 || self.idxHeads == 64) && self.idxDim == 128
             && ProcessInfo.processInfo.environment["QW_MLA_IDX_SPLIT"] != "0"
             ? (try hal.pipeline("qwg_mla_indexer_score_mma"), try hal.pipeline("qwg_mla_indexer_select")) : nil
-        self.psoSparseAttnNAX = (!dsa && naxOK) ? try hal.pipeline("qwg_mla_sparse_attn_nax") : nil
-        self.psoDSASparseAttnNAX = (dsa && naxOK) ? try hal.pipeline("qwg_mla_dsa_sparse_attn_nax") : nil
+        self.psoIndexerTopKPart = self.psoIndexerSplit != nil ? try hal.pipeline("qwg_mla_indexer_topk_part") : nil
+        self.psoIndexerTopKMerge = self.psoIndexerSplit != nil ? try hal.pipeline("qwg_mla_indexer_topk_merge") : nil
+        self.psoSparseAttnNAX = (!dsa && naxOK) ? try KVModePipelineSet.loadNAX(hal: hal, name: "qwg_mla_sparse_attn_nax") : nil
+        self.psoDSASparseAttnNAX = (dsa && naxOK) ? try KVModePipelineSet.loadNAX(hal: hal, name: "qwg_mla_dsa_sparse_attn_nax") : nil
         self.psoDSASparseAttnNAXH32 = (dsa && naxOK) ? try hal.pipeline("qwg_mla_dsa_sparse_attn_nax_h32") : nil
         self.psoDSASparseAttnNAXH64 = (dsa && naxOK) ? try hal.pipeline("qwg_mla_dsa_sparse_attn_nax_h64") : nil
-        self.psoSparseAttnNAXH32 = (!dsa && naxOK) ? try hal.pipeline("qwg_mla_sparse_attn_nax_h32") : nil
+        self.psoSparseAttnNAXH32 = (!dsa && naxOK) ? try KVModePipelineSet.loadNAX(hal: hal, name: "qwg_mla_sparse_attn_nax_h32") : nil
         let splits = Int(ProcessInfo.processInfo.environment["QW_MLA_ATTN_SPLIT"] ?? "") ?? 16
-        let splitOK = hal.caps.supportsSimdgroupMMA
-            && ProcessInfo.processInfo.environment["QW_MLA_ATTN_NAX"] != "0"
-        self.attnSplits = (splitOK && self.kvLoraRank == 512) ? max(0, min(64, splits)) : 0
-        let splitKind = naxOK ? "nax" : "mma"
+        self.attnSplits = (hal.caps.supportsSimdgroupMMA && self.kvLoraRank == 512) ? max(0, min(64, splits)) : 0
         let splitThreads = naxOK ? 128 : 256
         self.psoSparseAttnSplit = (!dsa && self.attnSplits > 1)
-            ? (try hal.pipeline("qwg_mla_sparse_attn_\(splitKind)_split"), try hal.pipeline("qwg_mla_sparse_attn_combine"), splitThreads) : nil
+            ? (
+                naxOK
+                    ? try KVModePipelineSet.loadNAX(hal: hal, name: "qwg_mla_sparse_attn_nax_split")
+                    : KVModePipelineSet.single(try hal.pipeline("qwg_mla_sparse_attn_mma_split")),
+                try hal.pipeline("qwg_mla_sparse_attn_combine"),
+                splitThreads
+            ) : nil
         self.psoDSASparseAttnSplit = (dsa && self.attnSplits > 1)
-            ? (try hal.pipeline("qwg_mla_dsa_sparse_attn_\(splitKind)_split"), try hal.pipeline("qwg_mla_dsa_sparse_attn_combine"), splitThreads) : nil
+            ? (
+                naxOK
+                    ? try KVModePipelineSet.loadNAX(hal: hal, name: "qwg_mla_dsa_sparse_attn_nax_split")
+                    : KVModePipelineSet.single(try hal.pipeline("qwg_mla_dsa_sparse_attn_mma_split")),
+                (!naxOK && resolvedMZF.usesPolarSidecars)
+                    ? try hal.pipeline("qwg_mla_dsa_sparse_attn_mma_split", polarKPe: true) : nil,
+                try hal.pipeline("qwg_mla_dsa_sparse_attn_combine"),
+                splitThreads
+            ) : nil
         self.psoProjUV = try hal.pipeline("qwg_mla_proj_uv")
         self.psoProjUVSub2 = hasSub2KVBL ? try hal.pipeline("qwg_mla_proj_uv_sub2") : nil
         self.psoProjUVMMA = try hal.pipeline("qwg_mla_proj_uv_mma")
@@ -504,17 +556,21 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
         let yVhaNeeded = dsa || self.outputGateMode != .none || geometry.attnOutputGate || (mla?.useVHA == true) || oGateInQKV
         self.psoVHAGateRot = yVhaNeeded ? try hal.pipeline("qwg_mla_vha_gate_rot") : nil
         self.psoHeadGateProj = try hal.pipeline("qwg_mla_head_gate_proj")
+        self.mzfPipelines = try MZFPipelines.load(hal: hal, mode: resolvedMZF, hasIndexer: self.hasIndexer, useNAX: naxOK)
 
         let usesKeyComp = dsa && self.hasIndexer && self.keyCompressorKind == .gatedSoftmaxFP32
-        let coarseMinCtx = dsa ? 16_384 : 32_768
-        let useCoarse = self.hasIndexer && !usesKeyComp && (self.psoIndexerSplit != nil) && (self.maxContext >= coarseMinCtx) && !(dsa && self.poolShift > 0)
+        let coarseMinCtx = usesKeyComp ? 131_072 : (dsa ? 16_384 : 32_768)
+        let useCoarse = self.hasIndexer && (self.psoIndexerSplit != nil) && (self.maxContext >= coarseMinCtx)
+            && !(dsa && !usesKeyComp && self.poolShift > 0)
         let loadedCoarse = useCoarse
             ? try QWCoarseSelectionPipeline.LoadedPipelines.load(hal: hal, variant: .mla)
             : nil
-        if let rawEnv = ProcessInfo.processInfo.environment["QW_MLA_EMEANS"]?.lowercased() {
+        if let override = emeansCoarseOverride {
+            self.emeansCoarseEnabled = useCoarse && override
+        } else if let rawEnv = ProcessInfo.processInfo.environment["QW_MLA_EMEANS"]?.lowercased() {
             self.emeansCoarseEnabled = useCoarse && rawEnv != "0" && rawEnv != "false" && rawEnv != "off"
         } else {
-            self.emeansCoarseEnabled = useCoarse && lsaConfig.mode != .off
+            self.emeansCoarseEnabled = useCoarse && (resolvedMZF != .off || lsaConfig.mode != .off)
         }
 
         var cursor = 0
@@ -527,7 +583,7 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
 
         let candCap = dsa ? Self.dsaEmeansCandCap : Self.emeansCandCap
         let maxMacros = useCoarse ? QWCoarsePoolIndex.maxMacros(forMaxContext: self.maxContext, poolShift: self.poolShift) : 0
-        var layerOffs: [(kPend: Int, gatePend: Int, mropePend: Int, pooled: Int, kPe: Int, kPeCap: Int, qH: Int, win: Int, isSWA: Bool, hasIdx: Bool, hasComp: Bool, csr: QWCoarseSelectionPipeline.CSROffsets)] = []
+        var layerOffs: [(kPend: Int, gatePend: Int, mropePend: Int, pooled: Int, pRmsOff: Int, kPe: Int, peScaleOff: Int, kPeCap: Int, mpOff: Int, mpPages: Int, qH: Int, win: Int, isSWA: Bool, hasIdx: Bool, hasComp: Bool, csr: QWCoarseSelectionPipeline.CSROffsets)] = []
         layerOffs.reserveCapacity(numAttnLayers)
         for i in 0..<numAttnLayers {
             let lsWin = (layerSlidingWindows != nil && i < layerSlidingWindows!.count) ? max(0, layerSlidingWindows![i]) : 0
@@ -535,18 +591,28 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
             let lsQH = (layerQHeads != nil && i < layerQHeads!.count && layerQHeads![i] > 0) ? layerQHeads![i] : (isSWA ? (mla?.swaQHeads ?? self.qHeads) : self.qHeads)
             let layerHasIdx = self.hasIndexer && !isSWA && !(mtpDenseOnly && numAttnLayers > 0 && i == numAttnLayers - 1)
             let layerHasComp = usesKeyComp && layerHasIdx
+            let isPolarPooled = resolvedMZF.usesPolarSidecars && layerHasIdx
+            let isPolarKPe = resolvedMZF.usesPolarSidecars && !isSWA
             let kOff = ((!dsa || layerHasComp) && layerHasIdx) ? reserve(self.ringCap * self.idxDim * 2) : 0
             let gOff = (dsa || !layerHasIdx) ? 0 : reserve(self.ringCap * self.idxDim * 2)
             let mpOff = layerHasComp ? reserve(self.ringCap * 3 * 4) : 0
-            let pOff = layerHasIdx ? reserve(((self.maxBlocks + 7) & ~7) * self.idxDim * 2) : reserve(0)
+            let pooledRows = layerHasIdx ? ((self.maxBlocks + 7) & ~7) : 0
+            let (pOff, pRmsOff) = Self.reserveSidecarStorage(
+                rows: pooledRows, fullElemCols: self.idxDim, isPolar: isPolarPooled, reserve: reserve
+            )
             var swaRing = 1024
             let minSwaRing = self.maxPrefillChunk + lsWin
             while swaRing < minSwaRing { swaRing <<= 1 }
             let kPeCap = (dsa && self.ropeDim > 0) ? (isSWA ? swaRing : max(self.maxBlocks, self.maxContext)) : 0
-            let peOff = (kPeCap > 0) ? reserve(((kPeCap + 7) & ~7) * self.ropeDim * 2) : 0
+            let peRows = (kPeCap > 0) ? ((kPeCap + 7) & ~7) : 0
+            let (peOff, peScaleOff) = (peRows > 0)
+                ? Self.reserveSidecarStorage(rows: peRows, fullElemCols: self.ropeDim, isPolar: isPolarKPe, reserve: reserve)
+                : (0, 0)
+            let mpPages = (resolvedMZF.usesFMSA2 && layerHasIdx && !isSWA) ? max(1, (self.maxContext + 255) / 256) : 0
+            let multipoleOff = (mpPages > 0) ? reserve(mpPages * Self.mzfMultipoleBytesPerPage) : 0
             let csr = QWCoarseSelectionPipeline.CSROffsets.reserve(
                 enabled: useCoarse && layerHasIdx, maxMacros: maxMacros, indexDim: self.idxDim, reserve: reserve)
-            layerOffs.append((kOff, gOff, mpOff, pOff, peOff, kPeCap, lsQH, lsWin, isSWA, layerHasIdx, layerHasComp, csr))
+            layerOffs.append((kOff, gOff, mpOff, pOff, pRmsOff, peOff, peScaleOff, kPeCap, multipoleOff, mpPages, lsQH, lsWin, isSWA, layerHasIdx, layerHasComp, csr))
         }
 
         let maxT = self.maxPrefillChunk
@@ -568,6 +634,11 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
         let flashWSelOff = reserve(hasFlashScratch ? maxT * Self.flashIndexerSelHeads * 4 : 0)
         let qAbsOff = reserve(maxT * self.maxQHeads * self.kvLoraRank * 2)
         let uLatOff = reserve(maxT * self.maxQHeads * self.kvLoraRank * 2)
+        let mzfScratchOffs = MZFScratchOffsets.reserve(
+            mode: resolvedMZF, hasIndexer: self.hasIndexer, useNAX: naxOK,
+            stageRows: max(maxT, Self.maxDecodeBatchRows),
+            maxQHeads: self.maxQHeads, reserve: reserve
+        )
         let yVhaOff = reserve(yVhaNeeded ? maxT * self.maxQHeads * self.vHeadDim * 2 : 0)
         let oGateCols = self.outputGateMode == .headWiseFromHidden
             ? self.maxQHeads
@@ -584,6 +655,14 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
         let ropeAxisOff = reserve(ropeAxisCount * 4)
         let scoreBlocks = self.hasIndexer ? self.maxBlocks : 1
         let scoreOff = reserve(self.hasIndexer ? selectBatch * self.maxBlocks * 4 : 0)
+        var maxPartBudget = 0
+        for lo in layerOffs where lo.13 {
+            let b = lo.14 ? max(0, (self.topKPools >> self.poolShift) - 1) : self.topKPools
+            if b > 0 && b <= 2048 && b > maxPartBudget { maxPartBudget = b }
+        }
+        let topkPartElems = (self.hasIndexer && maxPartBudget > 0) ? (8 * 8 * maxPartBudget) : 1
+        let topkPartScoresOff = reserve(self.hasIndexer ? topkPartElems * 4 : 0)
+        let topkPartIdxOff = reserve(self.hasIndexer ? topkPartElems * 4 : 0)
         let listOff = reserve(self.hasIndexer ? maxT * self.listStride * 4 : 0)
         let countOff = reserve(self.hasIndexer ? maxT * 4 : 0)
         let splitRows = min(maxT, Self.splitMaxRows) * max(1, self.attnSplits) * self.maxQHeads
@@ -653,11 +732,17 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
                 : nil
             let storedPooledRows = o.hasIdx ? self.maxBlocks : 1
             let kPendRows = ((!dsa || o.hasComp) && o.hasIdx) ? self.ringCap : 1
+            let mpState: MultipoleState? = o.mpPages > 0
+                ? MultipoleState(
+                    buffer: QWTensorValue(region: reg, offset: o.mpOff, shape: QWTensorShape([o.mpPages * (Self.mzfMultipoleBytesPerPage / 2)], .f16)),
+                    maxPages: o.mpPages
+                )
+                : nil
             builtLayers.append(LayerState(
                 fullAttentionIndex: i,
                 kPending: QWTensorValue(region: reg, offset: o.kPend, shape: QWTensorShape([kPendRows, storedIdxCols], .f16)),
                 gatePending: QWTensorValue(region: reg, offset: o.gatePend, shape: QWTensorShape([dsa || !o.hasIdx ? 1 : self.ringCap, storedIdxCols], .f16)),
-                pooledKeys: QWTensorValue(region: reg, offset: o.pooled, shape: QWTensorShape([storedPooledRows, storedIdxCols], .f16)),
+                pooledKeys: QWTensorValue(region: reg, offset: o.pooled, shape: QWTensorShape([storedPooledRows, o.pRmsOff > 0 ? 32 : storedIdxCols], .f16)),
                 kPeCache: kPe,
                 coarseCSR: csr,
                 hasIndexer: o.hasIdx,
@@ -667,7 +752,10 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
                 invFreqIndex: (o.isSWA && swaInvFreqOff != nil) ? 1 : 0,
                 kPeRingCap: o.isSWA ? o.kPeCap : 0,
                 mropePosPending: mpPend,
-                hasKeyCompressor: o.hasComp
+                hasKeyCompressor: o.hasComp,
+                pooledPolarRmsByteOff: o.pRmsOff,
+                kPePolarScaleByteOff: o.peScaleOff,
+                multipoleState: mpState
             ))
         }
         self.layers = builtLayers
@@ -694,10 +782,13 @@ public final class QWMLAAttnOperator: @unchecked Sendable {
         self.mropePosScratch = QWTensorValue(region: reg, offset: mropePosOff, shape: QWTensorShape([3 * maxT], .i32))
         self.ropeAxisMapBuf = QWTensorValue(region: reg, offset: ropeAxisOff, shape: QWTensorShape([ropeAxisCount], .i32))
         self.scoreScratch = QWTensorValue(region: reg, offset: scoreOff, shape: QWTensorShape([selectBatch, scoreBlocks], .f32))
+        self.topkPartScoresScratch = QWTensorValue(region: reg, offset: topkPartScoresOff, shape: QWTensorShape([topkPartElems], .i32))
+        self.topkPartIdxScratch = QWTensorValue(region: reg, offset: topkPartIdxOff, shape: QWTensorShape([topkPartElems], .i32))
         self.blockListScratch = QWTensorValue(region: reg, offset: listOff, shape: QWTensorShape([maxT, self.listStride], .i32))
         self.blockCountScratch = QWTensorValue(region: reg, offset: countOff, shape: QWTensorShape([maxT], .i32))
         self.partOScratch = QWTensorValue(region: reg, offset: partOOff, shape: QWTensorShape([max(1, splitRows), self.kvLoraRank], .f16))
         self.partMLScratch = QWTensorValue(region: reg, offset: partMLOff, shape: QWTensorShape([max(1, splitRows), 2], .f32))
+        self.mzfScratch = mzfScratchOffs.makeScratch(region: reg, mode: resolvedMZF, useNAX: naxOK)
     }
 
 }

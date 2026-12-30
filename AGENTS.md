@@ -59,20 +59,36 @@ the owner's private `docs/agent-retrospective-*.md`.
     to a resident co-runner OOMs. Pre-flight free memory, load strictly
     sequentially, and make refusing guards exit nonzero — a refusal that
     prevents a contaminated run is a success state.
-13. **One SwiftPM in flight per checkout** (shared `.build` lock); run tests
-    serially (GPU bundles are not parallel-safe); wake on completion events,
-    never sleep-poll loops.
+13. **One SwiftPM in flight per checkout** (shared `.build` lock); run GPU
+    parity `XCTestCase` suites with **bounded** worker parallelism
+    (`--parallel --num-workers 4` via `QW_GPU_TEST_WORKERS` in `Makefile` /
+    `Scripts/ci.sh`, `--num-workers 2` via `QW_M_FAMILY_WORKERS` under
+    `MTL_DEBUG_LAYER=1` in `Scripts/verify_m_family.sh` — never uncapped
+    `--parallel`), and isolate HAL fault-injection, arena-hazard, slot-state,
+    and sub-millisecond latency suites (`QWHALTests`, `QWAllocTests`,
+    `QWStateTests`, `QWMemorySemanticVaultTests`,
+    `testVaultV2RecallLazyDiskLoadingPerformance`) in a `< 10s`
+    `--no-parallel` tail; wake on completion events, never sleep-poll loops.
 14. **Test & build cadence economy.** No unit test loads a real model pack; keep
     unit runs under ~4 minutes; perf gates live in `make perf`, not the test
-    suite (any GPU microbenchmark inside `Tests/` must be gated with
-    `XCTSkipUnless(ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1", ...)`).
-    Inner-loop iteration: during pure Swift edits, run `swift test --filter <Suite>`
-    directly without `make lint` or `swift build -c release`; during single-kernel
-    Metal edits on local M5, use `QW_METALLIB_PRIMARY_ONLY=1 ./Scripts/build_metallib.sh`
-    with `swift test --filter <Suite>`. Defer `swift build -c release` until
-    targeted `swift test` passes. Never run `make metallib && python3 Scripts/check_metallib_target.py`
-    right before `make lint` (`make lint` already runs both); run `make lint`
-    once at the gate and full `make ci` at milestones.
+    suite (every GPU microbenchmark or `minGPU` timing loop inside `Tests/` must
+    be gated on `ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1"`).
+    Enforce a 3-tier verification cadence:
+    - **Inner edit loop:** run `swift test --filter <Suite>` directly for pure
+      Swift edits (use `QW_METALLIB_PRIMARY_ONLY=1 ./Scripts/build_metallib.sh`
+      for local M5 single-kernel edits, and targeted
+      `QW_SIMULATE_GPU_FAMILY=apple8 MTL_DEBUG_LAYER=1 swift test --skip-build --filter <Suite>`
+      when touching M1–M4 / `tptg` / `LOW_GPR` branches).
+    - **Per-wave commit gate:** run targeted suites + `make lint` (~15s warm via
+      per-function AGX `tt_fn_v1` cache); never prefix `make lint` with
+      `make metallib && python3 Scripts/check_metallib_target.py` (`make lint`
+      already runs both), and do not run full `verify_m_family.sh`, full
+      `make test`, or `swift build -c release` on intermediate waves.
+    - **Branch-merge / release milestone gate:** build tests once
+      (`swift build --build-tests`) with `--skip-build` across test passes,
+      compile all release executables in one unified `swift build -c release`
+      graph pass, and run `make ci` (+ `./Scripts/verify_m_family.sh` once when
+      `.metal`/`.metalh`/dispatch paths changed) before merging to `master`.
 15. **Config-sourced truth & capability-wide generalization.** Geometry,
     context caps, and quant metadata come from the model's own config/assets
     under `~/.qwg/models` — never hardcoded, never capped below native
@@ -243,6 +259,28 @@ the owner's private `docs/agent-retrospective-*.md`.
       symbol names in backticks), plain approved verbs, every rendered sentence
       `<= 25` words (`<= 20` preferred, counting tokens inside backticks), and
       zero bare `@` contributor mentions.
+37. **Official Qwegn logo on all generated images & infographics:**
+    Every generated raster image (`image-generator`), social/OG banner, or
+    SVG/PNG infographic (`assets/`, `~/.qwg/models/*/media/`) showing Qwegn
+    branding MUST use the official **QWG Processor Mark** from
+    `Sources/Apps/QWServer/Resources/logo.svg` (synced with
+    `QGProcessorLogoView.swift`, `Scripts/gen_app_icon.swift`, and `qwegn.app`
+    `BrandMark.astro` / `favicon.svg`) — never an improvised letter-`"Q"` box
+    or AI-invented mark. For raster `image-generator` calls, rasterize
+    `logo.svg` (or app icon) to PNG and pass it as a reference input (or
+    composite the exact vector/PNG mark directly).
+38. **Context-cliff root-cause & engine-wide sibling bug sweep:**
+    Whenever throughput, latency, or speculative acceptance drops sharply
+    across context sizes (or KV/batch/draft regimes), stop and diagnose the
+    root cause — never dismiss a context-dependent cliff as expected scaling
+    without profiling stages, active dispatch paths, thresholds, and output
+    text (separating real engine bugs from prompt-echo/PLD artifacts). Once a
+    bug or suboptimal fallback is confirmed, sweep the **entire engine** across
+    all attention operators, Metal kernels, runtimes (`Standard`,
+    `HyperStream`/`FlashNext`, `Inkling2`, `WideResidual`), KV precisions
+    (`f16`/`q8`/`q4`), chip tiers (`M1–M6`), and drafter policies for the same
+    pattern, and fix every sibling bug in the same wave — never leave sibling
+    bugs behind.
 
 Verification footer: when you finish and merge to `master`, do **not** bump the
 version and do **not** touch release artifacts (`QWVersion.swift`, `README.md`
@@ -260,6 +298,7 @@ Version bumps are release-only: change the semantic version in
 and update `README.md`, `CITATION.cff`, `assets/qwegn_engine_bento.svg`, and
 the component ledger row in `docs/tuning.md` only in one dedicated
 release-preparation commit, and only when the owner explicitly requests
-publishing a release. Choose the level by the significance of everything
+publishing a release (follow `.agents/skills/qwegine-release/SKILL.md` for
+the `qwegine-publish` snapshot flow, solo pushes, and post-release checks). Choose the level by the significance of everything
 accumulated since the last tag (fix/cleanup = patch, feature = minor,
 breaking/major milestone = major).

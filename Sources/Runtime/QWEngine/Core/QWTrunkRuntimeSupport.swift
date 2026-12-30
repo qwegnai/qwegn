@@ -97,13 +97,6 @@ enum QWTrunkRuntimeSupport {
         )
     }
 
-    static func formatRoundsSummary(stepTokenCounts: [Int]) -> String? {
-        guard !stepTokenCounts.isEmpty else { return nil }
-        let rounds = stepTokenCounts.count
-        let totalTok = stepTokenCounts.reduce(0, +)
-        return String(format: "rounds=%d, mean=%.2f tok/rnd", rounds, Double(totalTok) / Double(rounds))
-    }
-
     static func recordGPUBusy(gpuSeconds: Double, wallSeconds: Double) {
         if gpuSeconds.isFinite, wallSeconds.isFinite, gpuSeconds > 0, wallSeconds > 0 {
             QWTelemetryRegistry.shared.record("gpu.busy_ratio", gpuSeconds / wallSeconds, provenance: .measured)

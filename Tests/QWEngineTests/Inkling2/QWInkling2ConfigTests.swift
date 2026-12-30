@@ -152,4 +152,20 @@ final class QWInkling2ConfigTests: XCTestCase {
             packPath: nil, descriptor: desc, lsaConfig: QWLSAConfig(mode: .auto), requestedTokens: 131_072)
         XCTAssertTrue(autoHint.isMultiHeadDirect)
     }
+
+    func testTightUMAMaxFittingContextScalesLinearlyWithLSA() {
+        let (desc, _, _) = makeInkling2Descriptor()
+        let uma24GiB = 24 * giB
+        let est1M = QWInkling2Runtime.estimateContextMemory(
+            descriptor: desc, packPath: nil, contextTokens: 1_048_576, kvMode: .q4,
+            mtpDrafts: 4, prefillChunkSize: 8192,
+            lsaConfig: QWLSAConfig(mode: .auto, budget: 2048, clusterBlock: 512),
+            physicalMemoryBytes: uma24GiB
+        )
+        XCTAssertFalse(est1M.fits, "1M q4 Inkling-2 exceeds 24 GiB UMA")
+        XCTAssertGreaterThanOrEqual(
+            est1M.maxFittingContext, 65_536,
+            "LSA linear per-token pricing must preserve realistic maxFittingContext on tight UMA"
+        )
+    }
 }

@@ -207,6 +207,46 @@ public struct QWSparseProposalBuffers: Sendable {
         }
         return QWSparseProposalBuffer(header: header, ids: ids, probs: probs)
     }
+
+    /// Stages 1-entry deterministic greedy proposals (`q(d) = 1.0`) for GPU LC stochastic verification.
+    public func stageGreedyProposals(_ tokens: [Int], vocabulary: Int) throws {
+        guard !tokens.isEmpty, tokens.count <= maxRows else {
+            throw QWHeadError.badShape("greedy proposal count \(tokens.count) out of range 1...\(maxRows)")
+        }
+        for tok in tokens {
+            guard (0..<vocabulary).contains(tok) else {
+                throw QWHeadError.badShape("greedy proposal token \(tok) outside 0..<\(vocabulary)")
+            }
+        }
+        let hdrBuf = proposalHeaders.region.buffer
+        let hdrBase = proposalHeaders.region.pointer.advanced(by: proposalHeaders.offset)
+            .assumingMemoryBound(to: UInt32.self)
+        let idBuf = proposalIds.region.buffer
+        let idBase = proposalIds.region.pointer.advanced(by: proposalIds.offset)
+            .assumingMemoryBound(to: UInt32.self)
+        let pBuf = proposalProbs.region.buffer
+        let pBase = proposalProbs.region.pointer.advanced(by: proposalProbs.offset)
+            .assumingMemoryBound(to: Float.self)
+        withExtendedLifetime(hdrBuf) {
+            withExtendedLifetime(idBuf) {
+                withExtendedLifetime(pBuf) {
+                    for row in 0..<tokens.count {
+                        let tok = tokens[row]
+                        let hRow = hdrBase.advanced(by: row * QWTokenSelector.headerStrideWords)
+                        hRow[0] = UInt32(bitPattern: Int32(tok))
+                        hRow[1] = 0
+                        hRow[2] = 1
+                        hRow[3] = 0
+                        hRow[4] = 1
+                        for w in 5..<QWTokenSelector.headerStrideWords { hRow[w] = 0 }
+                        let candBase = row * QWTokenSelector.maxSparseCandidates
+                        idBase[candBase] = UInt32(tok)
+                        pBase[candBase] = 1.0
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// GPU greedy and stochastic token selector with sparse top-k/top-p export and LC verifier.

@@ -260,6 +260,20 @@ extension QWEngineDriver {
         // between CBs are idle, not busy.
         let gpuUs = Self.gpuBusyMicros(allCbs)
         if gpuUs.isFinite, gpuUs > 0 { decodeGpuLedger.record(micros: gpuUs) }
+        if let lsa = lsaOperator, gpuUs.isFinite, gpuUs > 0,
+           let stoch = session.stochastic, !stoch.config.isGreedy, !stoch.config.hasExplicitSeed {
+            let thr = lsa.decodeSparseThreshold(
+                kvBits: kvMode.bitsPerElement, sequenceLength: pos, useOnlineKappa: true)
+            let wasSparse = QWLSARooflineCalibrator.shouldActivateSparse(
+                effectiveLength: pos, threshold: thr, wasPreviouslySparse: session.lsaWasSparseDecode)
+            session.lsaWasSparseDecode = wasSparse
+            if coldEvents == nil && allCbs.count == 1 && decodeTel.coldStaged == 0 {
+                lsa.observeRooflineStep(
+                    phase: .decode, kvBits: kvMode.bitsPerElement,
+                    effectiveLength: pos, threshold: thr,
+                    wasSparse: wasSparse, gpuSeconds: gpuUs / 1e6, rows: 1)
+            }
+        }
         // The engine's own GPU busy ratio: the step's GPU busy time over the
         // wall time the step took. A ratio, not a percentage the host had to
         // guess at.

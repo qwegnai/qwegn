@@ -1,5 +1,6 @@
 // QWQSACacheState.swift — Layer-4 QSA attention K/V and index cache state with coarse LSA clusters.
 import Foundation
+import Metal
 import QWAlloc
 import QWCore
 import QWGEMM
@@ -152,7 +153,7 @@ public enum QWQSAKVStorageMode: String, Sendable {
     }
 
     /// Config-sourced bytes per token for QSA + KV caches across all full-attention & MTP layers.
-    public func perTokenBytes(descriptor d: QWModelDescriptor) -> Int {
+    public func perTokenBytes(descriptor d: QWModelDescriptor, mzfMode: QWMZFMode = .off) -> Int {
         let qsaBase = max(1, d.numLayers - d.linearAttentionLayers.count)
         let qsaLayers = qsaBase + max(1, d.mtpLayers)
         let kvPerLayer: Int = switch self {
@@ -163,7 +164,14 @@ public enum QWQSAKVStorageMode: String, Sendable {
         }
         let idxDim = d.indexerHeadDim ?? 0
         let compress = max(1, d.indexerCompressRatio ?? 4)
-        let idxPerLayer = idxDim > 0 ? (idxDim * 2 + (idxDim * 2) / compress) : 0
+        let idxPerLayer: Int
+        if idxDim > 0 && mzfMode.usesPolarSidecars && (idxDim == 128 || idxDim == 256) && compress == 4 {
+            let polarPoolPerTok = ((idxDim / 2 + 2) + compress - 1) / compress
+            let fmsaPerTok = mzfMode.usesFMSA2 ? ((d.kvHeads * QWQSACacheState.mzfHeadMultipoleBytes + 255) / 256) : 0
+            idxPerLayer = polarPoolPerTok + fmsaPerTok
+        } else {
+            idxPerLayer = idxDim > 0 ? (idxDim * 2 + (idxDim * 2) / compress) : 0
+        }
         return qsaLayers * (kvPerLayer + idxPerLayer) + d.rotaryDims * 8
     }
 }
@@ -173,24 +181,79 @@ public typealias FNKVStorageMode = QWQSAKVStorageMode
 /// Per-layer decode state of one QSA full-attention layer: K/V cache (`f32`/`f16`/`q8`/`q4`)
 /// and QSA index caches (`f16` raw index keys per token, `f16` pooled block keys per block).
 public final class QWQSACacheState: @unchecked Sendable {
+    public struct QSAEmeansPipelines: @unchecked Sendable {
+        public let coarse: QWCoarsePoolIndex.Pipelines
+        public let scoreCoarse: any MTLComputePipelineState
+        public let scoreCoarseTiled: any MTLComputePipelineState
+        public let scoreCoarseFP32Tiled: any MTLComputePipelineState
+        public let scoreCands: any MTLComputePipelineState
+        public let flatFallback: any MTLComputePipelineState
+        public let scoreCoarseNAX: (any MTLComputePipelineState)?
+        public let scoreCandsNAX: (any MTLComputePipelineState)?
+
+        public init(hal: QWHal, indexHeadDim: Int) throws {
+            let idxH = hal.geometry.indexerHeads > 0 ? hal.geometry.indexerHeads : 4
+            let useNAX = hal.caps.isMetal4TensorCapable
+                && (indexHeadDim == 128 || indexHeadDim == 256)
+                && (idxH == 4 || idxH % 16 == 0)
+                && ProcessInfo.processInfo.environment["QW_FN_QSA_NAX"] != "0"
+            self.coarse = try QWCoarsePoolIndex.Pipelines(hal: hal)
+            self.scoreCoarse = try hal.pipeline("qwg_emeans_qsa_score_coarse")
+            self.scoreCoarseTiled = try hal.pipeline("qwg_emeans_qsa_score_coarse_tiled")
+            self.scoreCoarseFP32Tiled = try hal.pipeline("qwg_emeans_qsa_score_coarse_fp32_tiled")
+            self.scoreCands = try hal.pipeline("qwg_emeans_qsa_score_cands")
+            self.flatFallback = try hal.pipeline("qwg_emeans_qsa_flat_fallback")
+            self.scoreCoarseNAX = useNAX ? try hal.pipeline("qwg_emeans_qsa_score_coarse_nax") : nil
+            self.scoreCandsNAX = useNAX ? try hal.pipeline("qwg_emeans_qsa_score_cands_nax") : nil
+        }
+    }
+
     public struct LSAClusterState: Sendable {
+        public final class WatermarkBox: @unchecked Sendable {
+            public var clusteredUnits: Int
+            public init(_ clusteredUnits: Int = 0) { self.clusteredUnits = clusteredUnits }
+        }
+
         public let centroids: QWTensorValue
         public let bucketMembers: QWTensorValue
         public let bucketSizes: QWTensorValue
         public let emeansScratch: QWCoarsePoolIndex.Scratch?
+        public let emeansPipelines: QSAEmeansPipelines?
         public let maxUnits: Int
+        public let watermarkBox: WatermarkBox
         public var isEmeans: Bool { emeansScratch != nil }
+
+        public var clusteredUnits: Int {
+            get { watermarkBox.clusteredUnits }
+            nonmutating set { watermarkBox.clusteredUnits = max(0, newValue) }
+        }
+
+        public func clampWatermark(pos0: Int) {
+            let unitTok = isEmeans ? QWCoarsePoolIndex.macroChunkTokens : 512
+            let curUnit = max(0, pos0) / unitTok
+            if curUnit < watermarkBox.clusteredUnits {
+                watermarkBox.clusteredUnits = curUnit
+            }
+        }
+
+        public func resetWatermark() {
+            watermarkBox.clusteredUnits = 0
+        }
 
         public init(centroids: QWTensorValue,
                     bucketMembers: QWTensorValue,
                     bucketSizes: QWTensorValue,
                     emeansScratch: QWCoarsePoolIndex.Scratch? = nil,
-                    maxUnits: Int = 0) {
+                    emeansPipelines: QSAEmeansPipelines? = nil,
+                    maxUnits: Int = 0,
+                    watermarkBox: WatermarkBox = WatermarkBox()) {
             self.centroids = centroids
             self.bucketMembers = bucketMembers
             self.bucketSizes = bucketSizes
             self.emeansScratch = emeansScratch
+            self.emeansPipelines = emeansPipelines
             self.maxUnits = maxUnits
+            self.watermarkBox = watermarkBox
         }
     }
 
@@ -198,22 +261,28 @@ public final class QWQSACacheState: @unchecked Sendable {
     public let fullCapacity: Int, hidden: Int, rows: Int
     public let maxSplits: Int
     public let hasIndexCache: Bool
+    public let indexHeadDim: Int
+    public let mzfMode: QWMZFMode
     public private(set) var capacity: Int
+    public private(set) var indexKRingCap: Int
+    public private(set) var indexKRingMask: UInt32
+    public private(set) var pooledPolarRmsByteOff: Int
+    public let multipoleState: MultipoleState?
     public let kvMode: QWQSAKVStorageMode
     public var lsaClusters: LSAClusterState? {
         didSet {
             if !isPartitioned { fullLSAClusters = lsaClusters }
         }
     }
-    private var fullLSAClusters: LSAClusterState?
-    private var isPartitioned: Bool = false
+    internal var fullLSAClusters: LSAClusterState?
+    internal var isPartitioned: Bool = false
     public private(set) var k: QWTensorValue, v: QWTensorValue
     public private(set) var kMeta: QWTensorValue, vMeta: QWTensorValue
     public private(set) var indexK: QWTensorValue
     public private(set) var pooled: QWTensorValue
-    private let fullK: QWTensorValue, fullV: QWTensorValue
-    private let fullKMeta: QWTensorValue, fullVMeta: QWTensorValue
-    private let fullIndexK: QWTensorValue, fullPooled: QWTensorValue
+    internal let fullK: QWTensorValue, fullV: QWTensorValue
+    internal let fullKMeta: QWTensorValue, fullVMeta: QWTensorValue
+    internal let fullIndexK: QWTensorValue, fullPooled: QWTensorValue
     public let cos: QWTensorValue, sin: QWTensorValue
     public let bcos: QWTensorValue, bsin: QWTensorValue
     public let rot32: QWTensorValue
@@ -232,6 +301,7 @@ public final class QWQSACacheState: @unchecked Sendable {
 
     public init(arena: QWArena, mixer a: any QWQSAMixerSpec, hidden: Int, capacity: Int,
                 kvMode: QWQSAKVStorageMode = .f16,
+                mzfMode requestedMZF: QWMZFMode = .off,
                 sharedRope: (cos: QWTensorValue, sin: QWTensorValue, bcos: QWTensorValue, bsin: QWTensorValue)? = nil,
                 sharedQSAScores: QWTensorValue? = nil) throws {
         precondition(capacity % a.compress == 0, "capacity must be a multiple of the compress block")
@@ -242,6 +312,18 @@ public final class QWQSACacheState: @unchecked Sendable {
         self.maxSplits = Self.defaultMaxSplits
         let hasIdx = a.indexHeads > 0 && a.indexHeadDim > 0
         self.hasIndexCache = hasIdx
+        self.indexHeadDim = hasIdx ? a.indexHeadDim : 0
+        let mzfOK = Self.supportsMZF(
+            hasIndexCache: hasIdx, indexHeadDim: a.indexHeadDim, compress: a.compress,
+            headDim: a.headDim, bankRows: a.bankRows,
+            isMetal4TensorCapable: arena.hal.caps.isMetal4TensorCapable,
+            supportsSimdgroupMMA: arena.hal.caps.supportsSimdgroupMMA
+        )
+        let resolvedMZF = Self.resolveMZFMode(
+            supported: mzfOK, explicit: requestedMZF,
+            isMetal4TensorCapable: arena.hal.caps.isMetal4TensorCapable
+        )
+        self.mzfMode = resolvedMZF
         self.kvMode = kvMode
         let act = arena.activationsRegion()
         let kvAlloc = arena.regionSizes.kv > 0 ? arena.kvRegion() : act
@@ -278,10 +360,36 @@ public final class QWQSACacheState: @unchecked Sendable {
             kMeta = try kvF16(kvAlloc, capacity * a.kvHeads * 4)
             vMeta = try kvF16(kvVAlloc, capacity * a.kvHeads * 4)
         }
-        let idxCacheElems = hasIdx ? capacity * a.indexHeadDim : 1
-        let poolCacheElems = hasIdx ? blocks * a.indexHeadDim : 1
-        indexK = try kvF16(kvAlloc, idxCacheElems)
+        let usePolar = hasIdx && resolvedMZF.usesPolarSidecars
+        if usePolar && capacity > Self.mzfMaxRingRows {
+            self.indexKRingCap = Self.mzfMaxRingRows
+            self.indexKRingMask = UInt32(Self.mzfMaxRingRows - 1)
+        } else {
+            self.indexKRingCap = capacity
+            self.indexKRingMask = 0xFFFF_FFFF
+        }
+        let idxRowsToAlloc = hasIdx ? (usePolar ? min(capacity, Self.mzfMaxRingRows) : capacity) : 0
+        let idxCacheElems = hasIdx ? idxRowsToAlloc * a.indexHeadDim : 1
+        let poolCacheElems: Int
+        if usePolar {
+            let singleLayout = Self.polarPooledLayout(blocks: blocks, indexHeadDim: a.indexHeadDim)
+            self.pooledPolarRmsByteOff = singleLayout.rmsByteOff
+            poolCacheElems = Self.polarFullPooledAllocationBytes(fullBlocks: blocks, indexHeadDim: a.indexHeadDim) / 2
+        } else {
+            self.pooledPolarRmsByteOff = 0
+            poolCacheElems = hasIdx ? blocks * a.indexHeadDim : 1
+        }
+        indexK = try (usePolar && capacity > Self.mzfMaxRingRows ? act : kvAlloc).allocate(
+            QWTensorShape([max(1, idxCacheElems)], .f16))
         pooled = try kvF16(kvVAlloc, poolCacheElems)
+        if usePolar && resolvedMZF.usesFMSA2 {
+            let maxPages = max(1, (capacity + 255) / 256)
+            let mpBytes = maxPages * max(1, a.kvHeads) * Self.mzfHeadMultipoleBytes
+            let mpBuf = try kvF16(kvAlloc, mpBytes / 2)
+            self.multipoleState = MultipoleState(fullBuffer: mpBuf, fullMaxPages: maxPages, kvHeads: a.kvHeads)
+        } else {
+            self.multipoleState = nil
+        }
         fullK = k; fullV = v; fullKMeta = kMeta; fullVMeta = vMeta
         fullIndexK = indexK; fullPooled = pooled
         if let sr = sharedRope {
@@ -289,15 +397,16 @@ public final class QWQSACacheState: @unchecked Sendable {
         } else {
             let cosT = try f32(capacity * a.rotaryDim)
             let sinT = try f32(capacity * a.rotaryDim)
-            let bcosT = try f32(hasIdx ? blocks * a.rotaryDim : 1)
-            let bsinT = try f32(hasIdx ? blocks * a.rotaryDim : 1)
+            let needBlockRope = hasIdx && !usePolar
+            let bcosT = try f32(needBlockRope ? blocks * a.rotaryDim : 1)
+            let bsinT = try f32(needBlockRope ? blocks * a.rotaryDim : 1)
             withExtendedLifetime(arena) {
                 a.rope.writeTables(
                     count: capacity, stride: 1,
                     cosDst: arena.cpuPointer(of: cosT).assumingMemoryBound(to: Float.self),
                     sinDst: arena.cpuPointer(of: sinT).assumingMemoryBound(to: Float.self)
                 )
-                if hasIdx {
+                if needBlockRope {
                     a.rope.writeTables(
                         count: blocks, stride: a.compress,
                         cosDst: arena.cpuPointer(of: bcosT).assumingMemoryBound(to: Float.self),
@@ -341,6 +450,12 @@ public final class QWQSACacheState: @unchecked Sendable {
         self.rows = rows
         self.maxSplits = Self.defaultMaxSplits
         self.hasIndexCache = base.hasIndexCache
+        self.indexHeadDim = base.indexHeadDim
+        self.mzfMode = base.mzfMode
+        self.indexKRingCap = base.indexKRingCap
+        self.indexKRingMask = base.indexKRingMask
+        self.pooledPolarRmsByteOff = base.pooledPolarRmsByteOff
+        self.multipoleState = base.multipoleState
         self.kvMode = base.kvMode
         self.fullLSAClusters = base.fullLSAClusters ?? base.lsaClusters
         self.lsaClusters = base.lsaClusters
@@ -384,15 +499,40 @@ public final class QWQSACacheState: @unchecked Sendable {
     }
 
     /// Selects a contiguous KV/indexK/pooled partition `slot` out of `totalSlots`, or restores full capacity when `totalSlots <= 1`.
-    public func selectPartition(slot: Int, totalSlots: Int, mixer a: any QWQSAMixerSpec) {
+    public func selectPartition(
+        slot: Int,
+        totalSlots: Int,
+        mixer a: any QWQSAMixerSpec,
+        preservePolarBuffers: Bool = false
+    ) {
+        let usePolar = hasIndexCache && mzfMode.usesPolarSidecars
         if totalSlots <= 1 {
             let wasPartitioned = isPartitioned
             isPartitioned = false
             capacity = fullCapacity
             k = fullK; v = fullV; kMeta = fullKMeta; vMeta = fullVMeta
             indexK = fullIndexK; pooled = fullPooled
+            if usePolar && fullCapacity > Self.mzfMaxRingRows {
+                indexKRingCap = Self.mzfMaxRingRows
+                indexKRingMask = UInt32(Self.mzfMaxRingRows - 1)
+            } else {
+                indexKRingCap = fullCapacity
+                indexKRingMask = 0xFFFF_FFFF
+            }
+            pooledPolarRmsByteOff = usePolar ? Self.polarPooledLayout(blocks: fullCapacity / a.compress, indexHeadDim: a.indexHeadDim).rmsByteOff : 0
+            if wasPartitioned && usePolar && !preservePolarBuffers {
+                multipoleState?.resetAllSlots()
+                let idxPtr = fullIndexK.region.pointer.advanced(by: fullIndexK.offset)
+                let poolPtr = fullPooled.region.pointer.advanced(by: fullPooled.offset)
+                withExtendedLifetime((fullIndexK.region.buffer, fullPooled.region.buffer)) {
+                    memset(idxPtr, 0, fullIndexK.bytes)
+                    memset(poolPtr, 0, fullPooled.bytes)
+                }
+            }
+            multipoleState?.selectFull()
             lsaClusters = fullLSAClusters
             if wasPartitioned, let cs = fullLSAClusters {
+                cs.resetWatermark()
                 memset(cs.bucketSizes.region.pointer.advanced(by: cs.bucketSizes.offset), 0, cs.bucketSizes.bytes)
                 memset(cs.bucketMembers.region.pointer.advanced(by: cs.bucketMembers.offset), 0, cs.bucketMembers.bytes)
             }
@@ -411,11 +551,53 @@ public final class QWQSACacheState: @unchecked Sendable {
         capacity = slotCap
         k = kvSlice.k; v = kvSlice.v; kMeta = kvSlice.kMeta; vMeta = kvSlice.vMeta
         if hasIndexCache {
-            indexK = fullIndexK.slice(byteOffset: pos0 * a.indexHeadDim * 2, count: slotCap * a.indexHeadDim, dtype: .f16)
+            if usePolar && fullCapacity > Self.mzfMaxRingRows {
+                let slotRing = Self.mzfMaxRingRows / Self.mzfMaxPartitionSlots // 4096 power-of-two
+                let safeSlot = max(0, min(Self.mzfMaxPartitionSlots - 1, slot))
+                indexKRingCap = slotRing
+                indexKRingMask = UInt32(slotRing - 1)
+                indexK = fullIndexK.slice(
+                    byteOffset: safeSlot * slotRing * a.indexHeadDim * 2,
+                    count: slotRing * a.indexHeadDim,
+                    dtype: .f16
+                )
+            } else {
+                indexKRingCap = slotCap
+                indexKRingMask = 0xFFFF_FFFF
+                indexK = fullIndexK.slice(byteOffset: pos0 * a.indexHeadDim * 2, count: slotCap * a.indexHeadDim, dtype: .f16)
+            }
             let block0 = pos0 / a.compress
             let blocks = slotCap / a.compress
-            pooled = fullPooled.slice(byteOffset: block0 * a.indexHeadDim * 2, count: blocks * a.indexHeadDim, dtype: .f16)
+            if usePolar {
+                let slotLayout = Self.polarPooledLayout(blocks: blocks, indexHeadDim: a.indexHeadDim)
+                let safeSlot = max(0, min(Self.mzfMaxPartitionSlots - 1, slot))
+                pooledPolarRmsByteOff = slotLayout.rmsByteOff
+                pooled = fullPooled.slice(
+                    byteOffset: safeSlot * slotLayout.totalBytes,
+                    count: slotLayout.totalBytes / 2,
+                    dtype: .f16
+                )
+            } else {
+                pooledPolarRmsByteOff = 0
+                pooled = fullPooled.slice(byteOffset: block0 * a.indexHeadDim * 2, count: blocks * a.indexHeadDim, dtype: .f16)
+            }
         }
+        if let mp = multipoleState {
+            let slotPages = max(1, slotCap / 256)
+            mp.selectSlot(slot: slot, page0: slot * slotPages, pages: slotPages)
+        }
+    }
+
+    /// Mirrors partition view slices and ring masks from `other` onto a companion verify state without mutating buffer bytes.
+    public func syncPartitionViews(from other: QWQSACacheState) {
+        isPartitioned = other.isPartitioned
+        capacity = other.capacity
+        k = other.k; v = other.v; kMeta = other.kMeta; vMeta = other.vMeta
+        indexK = other.indexK; pooled = other.pooled
+        indexKRingCap = other.indexKRingCap
+        indexKRingMask = other.indexKRingMask
+        pooledPolarRmsByteOff = other.pooledPolarRmsByteOff
+        lsaClusters = other.lsaClusters
     }
 
     /// Slices K, V, kMeta, and vMeta at `pos` for `count` rows.
@@ -502,6 +684,7 @@ public final class QWQSACacheState: @unchecked Sendable {
             clusterStride: maxBuckets,
             candCap: candCap
         ) : nil
+        let sharedPipelines = useEmeans ? try QSAEmeansPipelines(hal: hal, indexHeadDim: indexHeadDim) : nil
         for (i, (st, vSt)) in states.enumerated() {
             let (cOff, mOff, sOff) = offsets[i]
             let cs = LSAClusterState(
@@ -511,6 +694,7 @@ public final class QWQSACacheState: @unchecked Sendable {
                 bucketSizes: QWTensorValue(region: reg, offset: sOff,
                                            shape: QWTensorShape([useEmeans ? maxBuckets : max(1, maxBuckets / 4)], .i32)),
                 emeansScratch: sharedScratch,
+                emeansPipelines: sharedPipelines,
                 maxUnits: maxUnits
             )
             st.lsaClusters = cs

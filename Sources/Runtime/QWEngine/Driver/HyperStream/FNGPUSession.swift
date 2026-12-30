@@ -50,6 +50,8 @@ public struct FNGPUSessionData {
     var mtpStreamState: QWMTPRandomStream.State? = nil
     /// Cached sparse draft proposals matching `[mtpDraft]` / `mtpChain`.
     var mtpProposals: [QWSparseProposalBuffer] = []
+    /// Whether the shared `mtpHead.selector` GPU proposal buffer still belongs to this session.
+    var mtpGPUProposalsValidOnSlot: Bool = true
     /// Full-vocab draft logits when slot 0 overflowed sparse candidate capacity.
     var mtpOverflowLogits: [Float]? = nil
     /// Whether the session runs the speculative path.
@@ -194,26 +196,72 @@ public struct FNGPUSessionData {
         self.moeDraftProbs.reserveCapacity(16)
     }
 
-    mutating func ensureDFlashPolicyGeometry(geometry: QWModelGeometry, drafterWeightBytes: Double? = nil) {
+    mutating func ensureDFlashPolicyGeometry(
+        geometry: QWModelGeometry,
+        drafterWeightBytes: Double? = nil,
+        denseMaxPairRows: Int = 16,
+        headBits: Double? = nil,
+        headMaxPairRows: Int? = nil
+    ) {
         guard !dflashPolicySeeded else { return }
         dflashPolicySeeded = true
         dflashPolicy = QWAdaptiveDraftPolicy(
             mode: .blockDiffusion(isSparseMoE: geometry.numExperts > 1),
             geometry: geometry,
-            drafterWeightBytes: drafterWeightBytes
+            drafterWeightBytes: drafterWeightBytes,
+            denseMaxPairRows: denseMaxPairRows,
+            headBits: headBits,
+            headMaxPairRows: headMaxPairRows
         )
     }
 
     @discardableResult
-    mutating func ensureMoECostPolicy(geometry: QWModelGeometry, drafterWeightBytes: Double? = nil) -> Bool {
+    mutating func ensureMoECostPolicy(
+        geometry: QWModelGeometry,
+        denseBits: Double = 4.5,
+        expertBits: Double = 3.5,
+        headBits: Double? = nil,
+        drafterWeightBytes: Double? = nil,
+        denseMaxPairRows: Int = 16,
+        headMaxPairRows: Int? = nil,
+        residentExpertsPerLayer: Int? = nil,
+        coldStagingSlots: Int? = nil
+    ) -> Bool {
+        let clampedCap = max(1, denseMaxPairRows)
+        let clampedHeadCap = headMaxPairRows.map { max(1, $0) }
+        let normRes: Int? = residentExpertsPerLayer.flatMap {
+            ($0 >= 0 && geometry.numExperts > 0 && $0 < geometry.numExperts) ? $0 : nil
+        }
+        let normSlots: Int? = (normRes != nil) ? coldStagingSlots.flatMap({ $0 > 0 ? $0 : nil }) : nil
         if let existing = moeCostPolicy {
-            if let bytes = drafterWeightBytes, abs(existing.draftOverheadBytes - max(0.0, bytes)) > 1.0 {
-                moeCostPolicy = existing.withDraftOverheadBytes(bytes)
+            let newBytes = drafterWeightBytes.map { max(0.0, $0) } ?? existing.draftOverheadBytes
+            let resolvedHead = headBits ?? denseBits
+            let headCapChanged = clampedHeadCap.map { $0 != existing.headMaxPairRows } ?? false
+            if abs(existing.draftOverheadBytes - newBytes) > 1.0
+                || abs(existing.denseBits - max(1.0, denseBits)) > 1e-3
+                || abs(existing.expertBits - max(1.0, expertBits)) > 1e-3
+                || abs(existing.headBits - max(1.0, resolvedHead)) > 1e-3
+                || existing.denseMaxPairRows != clampedCap
+                || headCapChanged
+                || existing.residentExpertsPerLayer != normRes
+                || existing.coldStagingSlots != normSlots {
+                moeCostPolicy = existing.withDraftOverheadBytes(
+                    newBytes, denseBits: denseBits, expertBits: expertBits, headBits: resolvedHead,
+                    denseMaxPairRows: clampedCap, headMaxPairRows: clampedHeadCap,
+                    residentExpertsPerLayer: normRes, coldStagingSlots: normSlots,
+                    clearResidency: normRes == nil)
             }
         } else {
             moeCostPolicy = QWMoECostDraftPolicy(
                 geometry: geometry,
-                draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0
+                denseBits: denseBits,
+                expertBits: expertBits,
+                headBits: headBits,
+                draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0,
+                denseMaxPairRows: clampedCap,
+                headMaxPairRows: clampedHeadCap,
+                residentExpertsPerLayer: normRes,
+                coldStagingSlots: normSlots
             )
         }
         return moeCostPolicy?.isApplicable ?? false
@@ -319,23 +367,7 @@ extension QWHyperStreamRuntime {
     @inline(__always)
     static func zeroAttentionTail(_ a: FNGPUAttnDecodeState, from startPos: Int, to endPos: Int,
                                   blockStart: Int, arena: QWArena) {
-        guard a.hasIndexCache else { return }
-        let cap = max(1, a.capacity)
-        let u = min(cap, endPos), s = min(cap, startPos)
-        if u > s {
-            let rowStride = a.indexK.bytes / cap
-            memset(arena.cpuPointer(of: a.indexK).advanced(by: s * rowStride), 0, (u - s) * rowStride)
-        }
-        let bStart = min(cap / 4, blockStart)
-        let bEnd = (u + 3) / 4
-        if bEnd > bStart {
-            let blockStride = a.pooled.bytes / max(1, cap / 4)
-            let startByte = min(a.pooled.bytes, bStart * blockStride)
-            let endByte = min(a.pooled.bytes, bEnd * blockStride)
-            if endByte > startByte {
-                memset(arena.cpuPointer(of: a.pooled).advanced(by: startByte), 0, endByte - startByte)
-            }
-        }
+        a.zeroIndexCacheTail(arena: arena, from: startPos, to: endPos, blockStart: blockStart)
     }
 
     /// Wipes the recurrent state this session used: the GDN states, the PLE
@@ -395,7 +427,17 @@ extension QWHyperStreamRuntime {
             )
         }
         session.dflashPreprojGen = 0
-        session.ensureMoECostPolicy(geometry: geometry, drafterWeightBytes: drafterBytes)
+        let bpws = FNGPUDFlash.loadedCostBPWs(for: self)
+        let headCap = dflashHeadStorage?.singlePassMaxRows(vocab: vocab)
+        session.ensureMoECostPolicy(
+            geometry: geometry,
+            denseBits: bpws.dense,
+            expertBits: bpws.expert,
+            headBits: bpws.head,
+            drafterWeightBytes: drafterBytes,
+            denseMaxPairRows: FNGPUDFlash.denseMaxPairRows(for: self),
+            headMaxPairRows: headCap
+        )
         session.resetMoECostState()
         session.tokenRecycler.reset()
         session.suffixCopyIndex.reset()

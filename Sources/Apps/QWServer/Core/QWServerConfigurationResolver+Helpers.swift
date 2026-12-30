@@ -17,6 +17,7 @@ extension QWServerConfigurationResolver {
         let prefillChunkSize: Int
         let maxConcurrentSessions: Int
         let lsaMode: String
+        let mzfMode: String
         let lsaBudget: Int
         let lsaClusterBlock: Int
         let lsaSidecarPath: String
@@ -58,7 +59,7 @@ extension QWServerConfigurationResolver {
         cliDSparkConfidenceSchedule: Bool? = nil,
         cliGDNPrefill: String?, cliEvictScratch: String?,
         cliPrefillChunkSize: Int?, cliMaxConcurrentSessions: Int?,
-        cliLSAMode: String?, cliLSABudget: Int?,
+        cliLSAMode: String?, cliMZFMode: String? = nil, cliLSABudget: Int?,
         cliLSAClusterBlock: Int?, cliLSASidecarPath: String?,
         cliLSACrossLoopReuse: Bool? = nil,
         cliWarmRAMLimitGB: Double?, cliSSDCacheLimitGB: Double?,
@@ -88,9 +89,17 @@ extension QWServerConfigurationResolver {
                 sources["dflashDraftPackPath"] = "env"; return p.canonicalPath
             }
             if !fileSettings.dflashDraftPackPath.isEmpty {
-                sources["dflashDraftPackPath"] = "config-file"; return fileSettings.dflashDraftPackPath.canonicalPath
+                let candidate = fileSettings.dflashDraftPackPath.canonicalPath
+                let compatible = targetDescriptor.map {
+                    QWServerSettings.isDrafterCompatible(packPath: candidate, with: $0)
+                } ?? true
+                if compatible {
+                    sources["dflashDraftPackPath"] = "config-file"; return candidate
+                }
             }
-            let availableDrafters = drafters ?? QWServerSettings.scanDrafterModelsDirectory()
+            let availableDrafters = drafters ?? QWServerSettings.scanDrafterModelsDirectory(
+                in: fileSettings.resolvedModelsDirectoryURL.path
+            )
             if let match = QWServerSettings.resolveDefaultDrafterPack(
                 for: targetDescriptor,
                 preferredBackend: requestedMTPBackend,
@@ -99,6 +108,18 @@ extension QWServerConfigurationResolver {
             ) {
                 sources["dflashDraftPackPath"] = "discovered (~/.qwg/models/\(match.name))"
                 return match.packPath
+            }
+            if drafters == nil, !resolvedPack.isEmpty, let desc = targetDescriptor {
+                let nested = QWDFlashConfig.resolveAutoDrafterPath(
+                    for: desc,
+                    targetPackPath: resolvedPack,
+                    preferDSpine: QWServerSettings.normalizeExternalDrafterBackend(requestedMTPBackend) == "dspine",
+                    requirePrefixMatch: true
+                )
+                if !nested.isEmpty {
+                    sources["dflashDraftPackPath"] = "auto (companion drafter)"
+                    return nested
+                }
             }
             sources["dflashDraftPackPath"] = "default"
             if targetDescriptor != nil {
@@ -122,17 +143,43 @@ extension QWServerConfigurationResolver {
             if let b = environment["QWG_MTP_BACKEND"], !b.isEmpty { sources["mtpBackend"] = "env"; return b }
             if !resolvedPack.isEmpty, let desc = targetDescriptor, desc.dsparkConfig != nil,
                QWModelDescriptor.DSparkConfig.resolvePackURL(near: resolvedPack) != nil,
-               !desc.supportsNativeMTP, fileSettings.mtpBackend == "variational" {
+               fileSettings.mtpBackend == "variational" {
                 sources["mtpBackend"] = "auto (dspark.qwp)"
                 return "dspark"
             }
             if !resolvedPack.isEmpty, let desc = targetDescriptor, desc.dflyConfig != nil,
                QWDFlyConfig.resolvePackURL(near: resolvedPack) != nil,
-               !desc.supportsNativeMTP, fileSettings.mtpBackend == "variational" {
+               fileSettings.mtpBackend == "variational" {
                 sources["mtpBackend"] = "auto (dfly.qwp)"
                 return "dfly2"
             }
-            if !fileSettings.mtpBackend.isEmpty { sources["mtpBackend"] = "config-file"; return fileSettings.mtpBackend }
+            if drafters == nil, !resolvedPack.isEmpty, let desc = targetDescriptor,
+               fileSettings.mtpBackend == "variational",
+               cliMTPDrafts == nil, fileSettings.speculativeDecodingEnabled {
+                let companion = QWDFlashConfig.resolveAutoDrafterPath(
+                    for: desc,
+                    targetPackPath: resolvedPack,
+                    preferDSpine: false,
+                    requirePrefixMatch: true
+                )
+                if !companion.isEmpty {
+                    sources["mtpBackend"] = "auto (companion drafter)"
+                    return QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: companion).backend
+                }
+            }
+            if !fileSettings.mtpBackend.isEmpty {
+                if QWServerSettings.normalizeExternalDrafterBackend(fileSettings.mtpBackend) != nil,
+                   !resolvedDFlashDraftPackPath.isEmpty,
+                   (sources["dflashDraftPackPath"]?.hasPrefix("discovered ") == true
+                       || sources["dflashDraftPackPath"]?.hasPrefix("auto ") == true) {
+                    let inferred = QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: resolvedDFlashDraftPackPath)
+                    if fileSettings.mtpBackend.lowercased() != inferred.backend {
+                        sources["mtpBackend"] = sources["dflashDraftPackPath"] ?? "auto (drafter pack)"
+                        return inferred.backend
+                    }
+                }
+                sources["mtpBackend"] = "config-file"; return fileSettings.mtpBackend
+            }
             return nil
         }()
 
@@ -147,6 +194,10 @@ extension QWServerConfigurationResolver {
             }
             if fileSettings.dsparkConfidenceSchedule {
                 sources["dsparkConfidenceSchedule"] = "config-file"
+                return true
+            }
+            if sources["mtpBackend"] == "auto (dspark.qwp)" {
+                sources["dsparkConfidenceSchedule"] = "auto (dspark.qwp)"
                 return true
             }
             return nil
@@ -199,6 +250,14 @@ extension QWServerConfigurationResolver {
                 sources["lsaMode"] = "env"; return m.lowercased()
             }
             sources["lsaMode"] = "config-file"; return fileSettings.lsaMode.lowercased()
+        }()
+
+        let resolvedMZFMode: String = {
+            if let m = cliMZFMode, !m.isEmpty { sources["mzfMode"] = "cli"; return m.lowercased() }
+            if let m = QWMZFMode.environmentOverride(from: environment), !m.isEmpty {
+                sources["mzfMode"] = "env"; return m.lowercased()
+            }
+            sources["mzfMode"] = "config-file"; return fileSettings.mzfMode.lowercased()
         }()
 
         let resolvedLSABudget: Int = {
@@ -376,7 +435,7 @@ extension QWServerConfigurationResolver {
 
         let resolvedLoadVision: Bool = {
             if let cli = cliLoadVision {
-                sources["loadVision"] = "cli (--load-vision)"; return cli
+                sources["loadVision"] = cli ? "cli (--load-vision)" : "cli (--no-load-vision)"; return cli
             }
             if let envStr = environment["QWG_LOAD_VISION"] ?? environment["QW_LOAD_VISION"] ?? environment["QW_VISION_EAGER"] {
                 sources["loadVision"] = "env"; return envStr == "1" || envStr.lowercased() == "true"
@@ -478,6 +537,7 @@ extension QWServerConfigurationResolver {
             prefillChunkSize: resolvedPrefillChunkSize,
             maxConcurrentSessions: resolvedMaxConcurrentSessions,
             lsaMode: resolvedLSAMode,
+            mzfMode: resolvedMZFMode,
             lsaBudget: resolvedLSABudget,
             lsaClusterBlock: resolvedLSAClusterBlock,
             lsaSidecarPath: resolvedLSASidecarPath,

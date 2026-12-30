@@ -39,33 +39,10 @@ final class QWBatchScheduledJob: @unchecked Sendable {
 extension QWEngineDriver {
     nonisolated(unsafe) private static var batchHeadScratchAssocKey: UInt8 = 0
     nonisolated(unsafe) private static var batchMLPAssocKey: UInt8 = 0
-    nonisolated(unsafe) private static var batchAttnPartialsAssocKey: UInt8 = 0
 
     struct QWBatchSlotSamplingPlan {
         let params: QWStochasticSelectionParams
         let repHistory: [Int]
-    }
-
-    func sharedBatchAttentionPartials(rows B: Int) throws -> (region: QWMRegion, rowBytes: Int)? {
-        guard B >= 2 else { return nil }
-        let rowBytes = sc.partials.length
-        guard rowBytes > 0 else { return nil }
-        if let shared = mtpSharedAttentionPartials, shared.length >= B * rowBytes {
-            return (shared, rowBytes)
-        }
-        let maxTotal = QWBatchHeadScratch.maxBatchRows * rowBytes
-        let buf: any MTLBuffer = try slotLock.withLock {
-            if let existing = objc_getAssociatedObject(self, &Self.batchAttnPartialsAssocKey) as? (any MTLBuffer),
-               existing.length >= maxTotal {
-                return existing
-            }
-            guard let created = hal.device.makeBuffer(length: maxTotal, options: .storageModeShared) else {
-                throw QWEngineDriverError.state("failed to allocate batched attention partials")
-            }
-            objc_setAssociatedObject(self, &Self.batchAttnPartialsAssocKey, created, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-            return created
-        }
-        return (QWMRegion(buffer: buf, base: 0, length: maxTotal), rowBytes)
     }
 
     var canRunBatchedDecode: Bool {
@@ -226,7 +203,15 @@ extension QWEngineDriver {
             let pos = sessions[b].position
             sessions[b].position += 1; sessions[b].generated += 1
             sessions[b].neuralDraftBackoff?.recordSerialStep()
-            sessions[b].batchedDecodeTouched = true; sessions[b].mlaIndexerStash = nil
+            if isWeightFreeSpeculation {
+                sessions[b].roundRecord.consumedCount = sessions[b].position
+                sessions[b].roundRecord.absolutePosition = sessions[b].position
+                sessions[b].roundRecord.outputCount = sessions[b].generated
+                sessions[b].trunkHiddenValid = sessions[b].trunkHidden != nil
+            } else {
+                sessions[b].batchedDecodeTouched = true
+            }
+            sessions[b].mlaIndexerStash = nil
             kvCache.markWritten(sessions[b].kv, upTo: pos + 1)
             if geometry.hasAnySlidingWindow || kvCache.hasSlidingWindow {
                 try kvCache.recycleExpiredWindowPages(
@@ -279,14 +264,14 @@ extension QWEngineDriver {
         let softcap = geometry.finalLogitSoftcapping ?? 0.0
         let logitScale = geometry.logitOutputMultiplier
         if greedyOnly,
-           multimaxParams == nil,
+           supportsBatchGreedyMultiMax,
            (softcap == 0 && logitScale == 1.0) || QWHead.supportsStage1SoftcapArgmax(headStorage) {
             try head.encodeBatchedGreedyArgmax(
                 enc, storage: headStorage, x: xBatch,
-                keysHi: scratch.keysHiView(rows: B),
-                keysLo: scratch.keysLoView(rows: B),
+                keysHi: scratch.keysHiView(rows: B), keysLo: scratch.keysLoView(rows: B),
                 tokens: scratch.tokensView(rows: B),
-                M: B, N: geometry.vocab, softcap: softcap, logitScale: logitScale
+                M: B, N: geometry.vocab, softcap: softcap, logitScale: logitScale,
+                multimaxParams: multimaxParams
             )
             return
         }
@@ -298,7 +283,7 @@ extension QWEngineDriver {
             try head.encodeMultiMax(enc, logits: logitsBatch, params: mm, count: B * geometry.vocab)
         }
         enc.memoryBarrier(scope: .buffers)
-        let selector = (multimaxParams == nil) ? scratch.tokenSelector : nil
+        let selector = scratch.tokenSelector
         var usedSelector = false
         for b in 0..<B {
             if let plan = gpuSamplingPlans?[b], let selector {
@@ -371,17 +356,19 @@ extension QWEngineDriver {
                 return
             }
             let waveCommonPrefix = Self.commonWavePrefixLength(for: jobs)
+            let hadExistingDecodingPeers = active.contains(where: \.isDecoding)
             var waveLeaderUsed = false
             var deferred: [QWBatchScheduledJob] = []
             for job in jobs {
                 if !deferred.isEmpty { deferred.append(job); continue }
-                let hasDecodingPeers = active.contains(where: \.isDecoding)
                 let isLeader = !waveLeaderUsed && job.request.usePrefixCache && job.request.visualSpans.isEmpty
                 if isLeader { waveLeaderUsed = true }
                 do {
                     if let slot = try admitBatchJobForScheduling(
                         job, commonWavePrefix: waveCommonPrefix, isWaveLeader: isLeader,
-                        hasDecodingPeers: hasDecodingPeers, permit: permit
+                        hasDecodingPeers: hadExistingDecodingPeers,
+                        hasLiveDecodingPeers: active.contains(where: \.isDecoding),
+                        permit: permit
                     ) {
                         if slot.output.finished { finishAndCompleteSlot(slot) } else { active.append(slot) }
                     }
@@ -397,6 +384,8 @@ extension QWEngineDriver {
         }
 
         admitQueue(initialJobs)
+        var decodeStepsBeforePrefill = 0
+        var lastDecodeWaveMs: Double? = nil
         while !active.isEmpty {
             wave.refreshBlock(currentFree: kvCache.freePageCount)
             let openSlots = slotLock.withLock { freeSlots.count }
@@ -408,7 +397,12 @@ extension QWEngineDriver {
             if active.isEmpty { break }
 
             let decodingIndices = active.indices.filter { active[$0].isDecoding }
+            let hasPrefillingPeer = active.contains(where: { !$0.isDecoding })
             if !decodingIndices.isEmpty {
+                if hasPrefillingPeer && decodeStepsBeforePrefill <= 0 {
+                    decodeStepsBeforePrefill = Self.prefillDecodeCadenceBudget(for: active, lastDecodeMs: lastDecodeWaveMs)
+                }
+                let waveT0 = Date()
                 let localEligible = eligibleBatchSlotIndices(
                     slots: decodingIndices.map { idx in
                         (active[idx].session.position, active[idx].maxNew - active[idx].output.generated.count)
@@ -417,92 +411,112 @@ extension QWEngineDriver {
                 )
                 let stepIndices = localEligible.map { decodingIndices[$0] }
                 let decRoundRobin = decodingIndices[wave.roundRobinIndex % decodingIndices.count]
-                let useBatched = QWBatchPartitionSelection.shouldRunBatchedStep(
-                    stepIndices: stepIndices, activeCount: decodingIndices.count, roundRobinIndex: decRoundRobin,
-                    canRunBatchedDecode: canRunBatchedDecode,
-                    hasSpeculative: stepIndices.contains { canSpeculateSlot(active[$0]) },
-                    allowsSpeculativeBatch: geometry.numExperts == 0
-                        || (dflashDrafter == nil && dsparkDrafter == nil)
-                        || (dsparkDrafter == nil && stepIndices.count >= 2)
-                        || stepIndices.count >= 3
+                let execMode = selectDriverBatchExecutionMode(
+                    stepIndices: stepIndices, active: active,
+                    decodingCount: decodingIndices.count, decRoundRobin: decRoundRobin
                 )
-                if useBatched {
+                if execMode != .speculativeRoundRobin {
                     do { try drainActiveCommits() } catch {
                         for slotIdx in stepIndices.sorted(by: >) { failSlot(at: slotIdx, error: error) }
                         recoverFromCommandQueueFaultIfNeeded(error)
                         continue
                     }
-                    let greedyOnly = multimaxParams == nil && stepIndices.allSatisfy { idx in
-                        let slot = active[idx]
-                        return slot.lpSampler == nil && slot.constraint == nil && slot.session.stochastic == nil
-                    }
-                    var gpuPlans: [QWBatchSlotSamplingPlan?]? = nil
-                    if !greedyOnly && multimaxParams == nil, scratch?.tokenSelector != nil {
-                        var built: [QWBatchSlotSamplingPlan?] = []
-                        built.reserveCapacity(stepIndices.count)
-                        var anyGPU = false
-                        for idx in stepIndices {
-                            let slot = active[idx]
-                            if slot.lpSampler == nil, slot.constraint == nil,
-                               let owner = slot.session.stochastic, !owner.config.isGreedy,
-                               !owner.config.hasExplicitSeed {
-                                let cfg = owner.config
-                                let effTopK = cfg.topK > 0 ? min(cfg.topK, geometry.vocab) : geometry.vocab
-                                let isPureT = cfg.topP >= 1.0 && effTopK >= geometry.vocab
-                                let repArr = cfg.repetitionPenalty == 1.0 ? [] : slot.session.activeRepetitionHistory()
-                                let drawCount: UInt64 = isPureT ? UInt64(geometry.vocab) : 1
-                                if repArr.count <= QWTokenSelector.maxRepetitionTokens,
-                                   let drawBase = try? owner.stream.reserveDraws(drawCount) {
-                                    let p = QWStochasticSelectionParams(
-                                        temperature: cfg.temperature, topK: effTopK, topP: cfg.topP,
-                                        repetitionPenalty: cfg.repetitionPenalty,
-                                        seed: owner.stream.seed, philoxOffsetBase: drawBase
-                                    )
-                                    built.append(QWBatchSlotSamplingPlan(params: p, repHistory: repArr))
-                                    anyGPU = true
-                                    continue
-                                }
-                            }
-                            built.append(nil)
-                        }
-                        if anyGPU { gpuPlans = built }
-                    }
-                    let stepResult: (rawIds: [Int], stepMs: Double, scratch: QWBatchHeadScratch)
+                    let packedRan: Bool
                     do {
-                        stepResult = try forwardBatchStep(
-                            stepIndices.map { active[$0].session }, tokens: stepIndices.map { active[$0].pendingToken },
-                            permit: permit, headScratch: scratch, greedyOnly: greedyOnly, gpuSamplingPlans: gpuPlans)
+                        packedRan = execMode == .packedSpeculative
+                            ? try runPackedSpeculativeBatchStep(
+                                stepIndices: stepIndices, active: &active, permit: permit
+                            )
+                            : false
                     } catch {
                         for slotIdx in stepIndices.sorted(by: >) { failSlot(at: slotIdx, error: error) }
                         recoverFromCommandQueueFaultIfNeeded(error)
                         continue
                     }
-                    var failed: [(Int, any Error)] = []
-                    for (batchIdx, slotIdx) in stepIndices.enumerated() {
-                        active[slotIdx].output.markDecodeStartedIfNeeded()
-                        let rawId = stepResult.rawIds[batchIdx]
-                        guard (0..<geometry.vocab).contains(rawId) else {
-                            failed.append((slotIdx, QWEngineDriverError.state(
-                                "batched head row \(batchIdx) rejected non-finite logits or invalid token \(rawId)")))
+                    if packedRan {
+                        pruneSlots { $0.output.finished }
+                        wave.advanceRoundRobin(
+                            stepIndices: localEligible, activeCount: decodingIndices.count,
+                            mixedShortAndLong: localEligible.count < decodingIndices.count
+                        )
+                    } else {
+                        let greedyOnly = supportsBatchGreedyMultiMax && stepIndices.allSatisfy { idx in
+                            let slot = active[idx]
+                            return slot.lpSampler == nil && slot.constraint == nil && slot.session.stochastic == nil
+                        }
+                        var gpuPlans: [QWBatchSlotSamplingPlan?]? = nil
+                        if !greedyOnly, scratch?.tokenSelector != nil {
+                            var built: [QWBatchSlotSamplingPlan?] = []
+                            built.reserveCapacity(stepIndices.count)
+                            var anyGPU = false
+                            for idx in stepIndices {
+                                let slot = active[idx]
+                                if slot.lpSampler == nil, slot.constraint == nil,
+                                   let owner = slot.session.stochastic, !owner.config.isGreedy,
+                                   !owner.config.hasExplicitSeed {
+                                    let cfg = owner.config
+                                    let effTopK = cfg.topK > 0 ? min(cfg.topK, geometry.vocab) : geometry.vocab
+                                    let isPureT = cfg.topP >= 1.0 && effTopK >= geometry.vocab
+                                    let repArr = cfg.repetitionPenalty == 1.0 ? [] : slot.session.activeRepetitionHistory()
+                                    let drawCount: UInt64 = isPureT ? UInt64(geometry.vocab) : 1
+                                    if repArr.count <= QWTokenSelector.maxRepetitionTokens,
+                                       let drawBase = try? owner.stream.reserveDraws(drawCount) {
+                                        let p = QWStochasticSelectionParams(
+                                            temperature: cfg.temperature, topK: effTopK, topP: cfg.topP,
+                                            repetitionPenalty: cfg.repetitionPenalty,
+                                            seed: owner.stream.seed, philoxOffsetBase: drawBase
+                                        )
+                                        built.append(QWBatchSlotSamplingPlan(params: p, repHistory: repArr))
+                                        anyGPU = true
+                                        continue
+                                    }
+                                }
+                                built.append(nil)
+                            }
+                            if anyGPU { gpuPlans = built }
+                        }
+                        let stepResult: (rawIds: [Int], stepMs: Double, scratch: QWBatchHeadScratch)
+                        do {
+                            stepResult = try forwardBatchStep(
+                                stepIndices.map { active[$0].session }, tokens: stepIndices.map { active[$0].pendingToken },
+                                permit: permit, headScratch: scratch, greedyOnly: greedyOnly, gpuSamplingPlans: gpuPlans)
+                        } catch {
+                            for slotIdx in stepIndices.sorted(by: >) { failSlot(at: slotIdx, error: error) }
+                            recoverFromCommandQueueFaultIfNeeded(error)
                             continue
                         }
-                        do {
-                            try consumeBatchPredictedToken(
-                                slot: &active[slotIdx], rawArgmax: rawId,
-                                logitsTensor: stepResult.scratch.logitRow(batchIdx),
-                                logitBuf: stepResult.scratch.logitBuffer(batchIdx), stepMsValue: stepResult.stepMs,
-                                preSampledToken: gpuPlans?[batchIdx] != nil ? rawId : nil)
-                        } catch { failed.append((slotIdx, error)) }
+                        observeDriverBatchStep(
+                            stepIndices: stepIndices, active: active,
+                            isStochastic: stepIndices.contains { active[$0].session.stochastic != nil },
+                            ms: stepResult.stepMs
+                        )
+                        var failed: [(Int, any Error)] = []
+                        for (batchIdx, slotIdx) in stepIndices.enumerated() {
+                            active[slotIdx].output.markDecodeStartedIfNeeded()
+                            let rawId = stepResult.rawIds[batchIdx]
+                            guard (0..<geometry.vocab).contains(rawId) else {
+                                failed.append((slotIdx, QWEngineDriverError.state(
+                                    "batched head row \(batchIdx) rejected non-finite logits or invalid token \(rawId)")))
+                                continue
+                            }
+                            do {
+                                try consumeBatchPredictedToken(
+                                    slot: &active[slotIdx], rawArgmax: rawId,
+                                    logitsTensor: stepResult.scratch.logitRow(batchIdx),
+                                    logitBuf: stepResult.scratch.logitBuffer(batchIdx), stepMsValue: stepResult.stepMs,
+                                    preSampledToken: gpuPlans?[batchIdx] != nil ? rawId : nil)
+                            } catch { failed.append((slotIdx, error)) }
+                        }
+                        for (slotIdx, slotError) in failed.sorted(by: { $0.0 > $1.0 }) { failSlot(at: slotIdx, error: slotError) }
+                        if let poisonErr = failed.first(where: { QWHal.isCommandQueuePoisonError($0.1) })?.1 {
+                            recoverFromCommandQueueFaultIfNeeded(poisonErr)
+                        }
+                        pruneSlots { $0.output.finished }
+                        wave.advanceRoundRobin(
+                            stepIndices: localEligible, activeCount: decodingIndices.count,
+                            mixedShortAndLong: localEligible.count < decodingIndices.count
+                        )
                     }
-                    for (slotIdx, slotError) in failed.sorted(by: { $0.0 > $1.0 }) { failSlot(at: slotIdx, error: slotError) }
-                    if let poisonErr = failed.first(where: { QWHal.isCommandQueuePoisonError($0.1) })?.1 {
-                        recoverFromCommandQueueFaultIfNeeded(poisonErr)
-                    }
-                    pruneSlots { $0.output.finished }
-                    wave.advanceRoundRobin(
-                        stepIndices: localEligible, activeCount: decodingIndices.count,
-                        mixedShortAndLong: localEligible.count < decodingIndices.count
-                    )
                 } else {
                     let decPos = wave.roundRobinIndex % decodingIndices.count
                     let idx = decodingIndices[decPos]
@@ -535,7 +549,15 @@ extension QWEngineDriver {
                         wave.advanceSerialSlot(activeCount: active.filter(\.isDecoding).count)
                     }
                 }
+                lastDecodeWaveMs = Date().timeIntervalSince(waveT0) * 1000.0
+                if hasPrefillingPeer {
+                    decodeStepsBeforePrefill -= 1
+                    if active.contains(where: \.isDecoding) && decodeStepsBeforePrefill > 0 {
+                        continue
+                    }
+                }
             }
+            decodeStepsBeforePrefill = 0
 
             if let pfIdx = active.firstIndex(where: { !$0.isDecoding }) {
                 let hasDecodingNow = active.contains(where: \.isDecoding)
@@ -595,7 +617,7 @@ extension QWEngineDriver {
         }
     }
 
-    private func canSpeculateSlot(_ slot: QWBatchSlotState) -> Bool {
+    func canSpeculateSlot(_ slot: QWBatchSlotState) -> Bool {
         slot.isDecoding && QWBatchPartitionSelection.isSlotSpeculatable(
             speculativeEnabled: slot.speculativeEnabled,
             remaining: slot.maxNew - slot.output.generated.count,
@@ -623,6 +645,7 @@ extension QWEngineDriver {
         if canSpeculateSlot(slot) {
             activeConstraint = slot.constraint.flatMap { c in slot.constraintSampler.map { (c, $0) } }
             activeCollectLogprobs = false
+            let accBefore = mtpDraftAccepted, propBefore = mtpDraftProposals
             let t0 = Date()
             let decision = try executeSpeculativeRoundStep(
                 slot.session, remaining: remaining, stopIDs: slot.stopIDs,
@@ -630,12 +653,16 @@ extension QWEngineDriver {
                 waitForStreamCommit: allowAsyncCommit && slot.job.onToken != nil,
                 store: prefixStore, permit: permit
             )
+            let accDelta = max(0, mtpDraftAccepted - accBefore)
+            let propDelta = max(0, mtpDraftProposals - propBefore)
             if let next = decision.pendingToken { slot.pendingToken = next }
+            let roundMs = Date().timeIntervalSince(t0) * 1000
             slot.output.recordSpeculativeRound(
-                tokens: decision.tokens, stepMsValue: Date().timeIntervalSince(t0) * 1000,
+                tokens: decision.tokens, stepMsValue: roundMs,
                 maxNew: slot.maxNew, stopped: decision.stopped, stoppedToken: decision.stoppedToken,
-                onToken: slot.job.onToken
+                onToken: slot.job.onToken, acceptedDelta: accDelta, proposalsDelta: propDelta
             )
+            observeDriverSingleSpecStep(slot: slot, ms: roundMs, accepted: accDelta, proposed: propDelta)
             return
         }
         activeConstraint = nil
@@ -720,7 +747,10 @@ extension QWEngineDriver {
         finishSession(slot.session)
         let decodeSec = slot.output.decodeDurationSeconds() ?? 0
         let summary = slot.output.speculativeSummary(
-            enabled: slot.speculativeEnabled, proposals: mtpDraftProposals, accepted: mtpDraftAccepted
+            enabled: slot.speculativeEnabled,
+            proposals: slot.output.speculativeProposals,
+            accepted: slot.output.speculativeAccepted,
+            label: speculativeSummaryLabel
         )
         lastPromptTokens = slot.job.request.prompt.count
         lastStopToken = slot.output.stoppedToken

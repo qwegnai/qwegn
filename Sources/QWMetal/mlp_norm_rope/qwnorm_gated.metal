@@ -17,7 +17,7 @@ struct QWGatedNormParams {
     float eps;
     float gatingWeight;
     uint  rowTile;
-    uint  pad0;
+    uint  outRowStride;
 };
 
 struct QWGatedSandwichParams {
@@ -101,6 +101,7 @@ METAL_FUNC void qw_gated_emit_output(
         uint rowIdx,
         uint colIdx,
         uint hidden,
+        uint outRowStride,
         uint lane,
         bool applyFwht32,
         bool emitMoE,
@@ -113,9 +114,9 @@ METAL_FUNC void qw_gated_emit_output(
         outVal = qwg_fwht32_lane_f32(yUnrot, lane);
     }
     const half outH = half(outVal);
-    const size_t off = (size_t)rowIdx * hidden + colIdx;
-    outBase[off] = outH;
+    outBase[(size_t)rowIdx * outRowStride + colIdx] = outH;
     if (!emitMoE) return;
+    const size_t off = (size_t)rowIdx * hidden + colIdx;
     const float outF = float(outH);
     if (!skipRot32) {
         xRot32Base[off] = outF;
@@ -244,6 +245,7 @@ kernel void qwg_gated_rmsnorm_f16(
         x, w, gateUp, row0, mRows, hidden, rank, p.eps,
         wBF16, upBF16, zeroCentered, inIsF32, tid, sg, lane, tptg, shH, shG1, sgRed);
 
+    const uint outStride = p.outRowStride > 0u ? p.outRowStride : hidden;
     const uint nBlocks = (hidden + 31u) >> 5u;
     const bool vecDown16 = (rank == 16u) && (((size_t)gateDown & 15u) == 0u);
     for (uint blk = sg; blk < nBlocks; blk += nSg) {
@@ -273,11 +275,11 @@ kernel void qwg_gated_rmsnorm_f16(
             }
             if (applyFwht32) {
                 qw_gated_emit_output(
-                    yUnrot, row0 + m, col, hidden, lane, true,
+                    yUnrot, row0 + m, col, hidden, outStride, lane, true,
                     emitMoE, skipRot32, out, xRot32, xPlain32);
             } else if (col < hidden) {
                 qw_gated_emit_output(
-                    yUnrot, row0 + m, col, hidden, lane, false,
+                    yUnrot, row0 + m, col, hidden, outStride, lane, false,
                     emitMoE, skipRot32, out, xRot32, xPlain32);
             }
         }
@@ -463,11 +465,11 @@ kernel void qwg_gated_rmsnorm_sandwich_residual_f16(
             }
             if (applyFwht32) {
                 qw_gated_emit_output(
-                    yUnrot, row0 + m, col, hidden, lane, true,
+                    yUnrot, row0 + m, col, hidden, hidden, lane, true,
                     emitMoE, skipRot32, out, xRot32, xPlain32);
             } else if (col < hidden) {
                 qw_gated_emit_output(
-                    yUnrot, row0 + m, col, hidden, lane, false,
+                    yUnrot, row0 + m, col, hidden, hidden, lane, false,
                     emitMoE, skipRot32, out, xRot32, xPlain32);
             }
         }
@@ -482,11 +484,11 @@ kernel void qwg_gated_stage_h_g1_f16(
         device ushort*              hScratch  [[buffer(3)]],
         device float*               g1Scratch [[buffer(4)]],
         constant QWGatedNormParams& p         [[buffer(5)]],
+        threadgroup float*          shProd    [[threadgroup(0)]],
         uint2 tg  [[threadgroup_position_in_grid]],
         uint  tid [[thread_index_in_threadgroup]],
         uint  sg  [[simdgroup_index_in_threadgroup]],
         uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float shProd[1024];
     const uint r = tg.x;
     const uint row = tg.y;
     if (r >= p.rank || row >= p.rows) return;
@@ -511,8 +513,8 @@ kernel void qwg_gated_stage_h_g1_f16(
     device ushort* hRow = hScratch + (size_t)row * hidden;
     const size_t upRowOff = (size_t)r * hidden;
     float acc = 0.0f;
-    for (uint c0 = 0u; c0 < hidden; c0 += 1024u) {
-        const uint tileLen = min(1024u, hidden - c0);
+    for (uint c0 = 0u; c0 < hidden; c0 += 4096u) {
+        const uint tileLen = min(4096u, hidden - c0);
         for (uint off = tid; off < tileLen; off += 256u) {
             const uint c = c0 + off;
             const float wv = qw_gated_load_w(w, c, wBF16);
@@ -523,11 +525,15 @@ kernel void qwg_gated_stage_h_g1_f16(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            for (uint off = lane; off < tileLen; off += 32u) {
+            uint off = lane;
+            for (; off + 96u < tileLen; off += 128u) {
+                acc = (((acc + shProd[off]) + shProd[off + 32u]) + shProd[off + 64u]) + shProd[off + 96u];
+            }
+            for (; off < tileLen; off += 32u) {
                 acc += shProd[off];
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (c0 + 4096u < hidden) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (sg == 0u) {
         acc = qwg_simd_reduce_down<32u>(acc);
@@ -580,20 +586,23 @@ kernel void qwg_gated_stage_g1_f16(
         device const ushort*        gateUp    [[buffer(1)]],
         device float*               g1Scratch [[buffer(2)]],
         constant QWGatedNormParams& p         [[buffer(3)]],
-        uint2 tg  [[threadgroup_position_in_grid]],
-        uint  tid [[thread_index_in_threadgroup]],
-        uint  sg  [[simdgroup_index_in_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float shProd[4096];
+        threadgroup float*          shProd    [[threadgroup(0)]],
+        uint2 tg   [[threadgroup_position_in_grid]],
+        uint  tid  [[thread_index_in_threadgroup]],
+        uint  sg   [[simdgroup_index_in_threadgroup]],
+        uint  lane [[thread_index_in_simdgroup]],
+        uint2 tptg [[threads_per_threadgroup]]) {
     const uint r = tg.x;
-    const uint row0 = tg.y * 4u;
+    const bool wideMode = (p.flags & 512u) != 0u && p.hidden <= 4096u;
+    const uint nSg = max(1u, tptg.x >> 5u);
+    const uint row0 = wideMode ? (tg.y * 4u) : ((tg.y * nSg + sg) * 4u);
     if (r >= p.rank || row0 >= p.rows) return;
     const uint mRows = min(4u, p.rows - row0);
     const uint hidden = p.hidden;
     const bool upBF16 = (p.flags & 2u) != 0u;
     const size_t upRowOff = (size_t)r * hidden;
     device const ushort* h0 = hScratch + (size_t)row0 * hidden;
-    if ((p.flags & 512u) != 0u && hidden <= 4096u) {
+    if (wideMode) {
         for (uint m = 0u; m < mRows; ++m) {
             device const ushort* hm = h0 + (size_t)m * hidden;
             for (uint c = tid; c < hidden; c += 256u) {
@@ -670,7 +679,7 @@ kernel void qwg_gated_stage_g1_f16(
     }
 }
 
-// Multi-TG Stage 3: 256-thread (`8` SIMDgroup) TGs across all 40 cores (`256` cols x `4` rows per TG).
+// Multi-TG Stage 3: dynamic-width TGs (`tptg` = 64 decode / 256 prefill) x `rowTile` rows per TG.
 kernel void qwg_gated_apply_down_f16(
         device const ushort*        hScratch  [[buffer(0)]],
         device const float*         g1Scratch [[buffer(1)]],
@@ -679,14 +688,18 @@ kernel void qwg_gated_apply_down_f16(
         constant QWGatedNormParams& p         [[buffer(4)]],
         device float*               xRot32    [[buffer(5)]],
         device float*               xPlain32  [[buffer(6)]],
-        uint2 tg  [[threadgroup_position_in_grid]],
-        uint  sg  [[simdgroup_index_in_threadgroup]],
-        uint lane [[thread_index_in_simdgroup]]) {
-    const uint col = (tg.x * 8u + sg) * 32u + lane;
-    const uint row0 = tg.y * 4u;
+        uint2 tg   [[threadgroup_position_in_grid]],
+        uint  sg   [[simdgroup_index_in_threadgroup]],
+        uint  lane [[thread_index_in_simdgroup]],
+        uint2 tptg [[threads_per_threadgroup]]) {
+    const uint nSg = max(1u, tptg.x >> 5u);
+    const uint col = (tg.x * nSg + sg) * 32u + lane;
+    const uint rt = p.rowTile > 0u ? p.rowTile : 4u;
+    const uint row0 = tg.y * rt;
     if (row0 >= p.rows) return;
-    const uint mRows = min(4u, p.rows - row0);
+    const uint mRows = min(rt, p.rows - row0);
     const uint hidden = p.hidden;
+    const uint outStride = p.outRowStride > 0u ? p.outRowStride : hidden;
     const uint rank = p.rank;
     const bool downBF16 = (p.flags & 4u) != 0u;
     const bool applyFwht32 = (p.flags & 16u) != 0u;
@@ -758,13 +771,13 @@ kernel void qwg_gated_apply_down_f16(
                     ((device half*)outOrRes)[off] = half(float(((device half*)outOrRes)[off]) + yUnrot);
                 }
             }
-        } else if (applyFwht32) {
+        } else if (applyFwht32 && col < hidden) {
             qw_gated_emit_output(
-                yUnrot, rowIdx, col, hidden, lane, true,
+                yUnrot, rowIdx, col, hidden, outStride, lane, true,
                 emitMoE, skipRot32, (device half*)outOrRes, xRot32, xPlain32);
         } else if (col < hidden) {
             qw_gated_emit_output(
-                yUnrot, rowIdx, col, hidden, lane, false,
+                yUnrot, rowIdx, col, hidden, outStride, lane, false,
                 emitMoE, skipRot32, (device half*)outOrRes, xRot32, xPlain32);
         }
     }

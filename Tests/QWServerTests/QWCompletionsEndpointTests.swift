@@ -496,4 +496,42 @@ final class QWCompletionsEndpointTests: XCTestCase {
         let lps = try XCTUnwrap(lpObj["token_logprobs"] as? [Double])
         XCTAssertEqual(lps.first ?? 0, -9999.0, accuracy: 1e-3)
     }
+
+    func testTextCompletionPropagatesTelemetryAndSpeculativeSummary() async throws {
+        let (tok, tpl) = try makeTokenizerAndTemplate()
+        let config = QWEngineLifecycleActor.Config(
+            packPath: "/dummy/Qwen3.8-27B.qwp",
+            modelName: "test-model",
+            maxContext: 4096,
+            host: "127.0.0.1",
+            port: 0,
+            enableThinking: false
+        )
+        let emitIds = try tok.encode("hello world", addSpecialTokens: false)
+        let backend = StubModelBackend(config: config, onGenerate: { _, _, onToken, info in
+            for id in emitIds { _ = onToken?(id) }
+            return QWModelCompletionMetrics(
+                tokens: emitIds, prefillSec: 0.05, decodeSec: 0.10, firstTokenSec: 0.06,
+                activeContextCapacity: info.contextBudget,
+                cacheHitTokens: 12, cacheTier: "warm", cacheActive: true,
+                speculativeSummary: "dflash2=5/7, rounds=2, mean=3.50 tok/rnd"
+            )
+        })
+        let actor = QWEngineLifecycleActor(
+            config: config,
+            logger: QWServerLogger(level: .none),
+            load: { _, _, _ in QWEngineLifecycleActor.LoadedState(modelBackend: backend, tokenizer: tok, chatTemplate: tpl) }
+        )
+        let reqData = try JSONSerialization.data(withJSONObject: [
+            "model": "test-model", "prompt": "Say hi", "max_tokens": 8
+        ])
+        let req = try QWServerRequestDecoder.decode(CompletionRequest.self, from: reqData)
+        let result = try await actor.handleTextCompletion(request: req)
+        XCTAssertEqual(try XCTUnwrap(result.ttftMs), 60.0, accuracy: 0.5)
+        XCTAssertNotNil(result.decodeTokPerSec)
+        XCTAssertEqual(result.cacheHitTokens, 12)
+        XCTAssertEqual(result.cacheTier, "warm")
+        XCTAssertTrue(result.cacheActive)
+        XCTAssertEqual(result.speculativeSummary, "dflash2=5/7, rounds=2, mean=3.50 tok/rnd")
+    }
 }

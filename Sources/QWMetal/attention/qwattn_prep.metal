@@ -41,9 +41,14 @@ inline void qwg_attn_prep_impl(device const float* src,
     const uint sg = d >> 5u, lane = d & 31u;
     if (role == 2u) {
         const float v = src[rowBase + vOff + h * D + d];
-        if (ikOff > 0u && h == 0u) {
+        const bool isRingIk = (ikOff & 0x80000000u) != 0u;
+        const uint rawIkOff = isRingIk ? ((ikOff & 0x7FFFu) << 3u) : ikOff;
+        if (rawIkOff > 0u && h == 0u) {
+            const size_t idxRow = isRingIk
+                ? size_t((((ikOff >> 15u) & 0x3FFFu) + t) & ((2048u << ((ikOff >> 29u) & 3u)) - 1u))
+                : size_t(t);
             for (uint kd = d; kd < DI; kd += D) {
-                idxK[(size_t)t * DI + kd] = half(src[rowBase + ikOff + kd]);
+                idxK[idxRow * DI + kd] = half(src[rowBase + rawIkOff + kd]);
             }
         }
         const size_t seg = (size_t)t * nkv + h;

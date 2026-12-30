@@ -137,7 +137,9 @@ extension QWEngineDriver {
         activeNormalized: QWTensorValue,
         mtpBatchedTrunk: QWMTPBatchedTrunk,
         mtpBatchedMLP: QWMTPBatchedMLP,
-        activeRows: Int
+        activeRows: Int,
+        rank1UniformScale: Float = 0,
+        rank1RowScales: [Float]? = nil
     ) throws {
         switch weights.kind {
         case .gdn, .gdnMoe:
@@ -177,6 +179,12 @@ extension QWEngineDriver {
                 let attnOutSlice = prefixRows(mtpBatchedTrunk.attentionProjection, rows: activeRows, cols: wAttn.n, dt: .f16)
                 try mtpBatchedMLP.encodeProjection(enc, input: activeNormalized, weight: wAttn,
                                                    output: attnOutSlice, activeRows: activeRows)
+                try encodeAttnGateRank1IfNeeded(
+                    enc, attn: weights.attn!, x: activeNormalized, y: attnOutSlice,
+                    rows: activeRows, yRowStride: wAttn.n,
+                    uniformScale: rank1UniformScale, perRowScales: rank1RowScales,
+                    emitBarrier: true
+                )
             }
             if let mbsa = mbsaOperator, let idxProj = weights.attn?.mbsa?.qkvIdxProj {
                 let idxCols = (geometry.kvHeads + 1) * geometry.headDim
@@ -290,12 +298,19 @@ extension QWEngineDriver {
     }
 
     /// Shared LSA sparse threshold for speculative verify windows (`verifyNAX` vs batched decode).
-    func mtpVerifySparseThreshold(activeRows: Int, kvMode: QWKVMode) -> Int {
-        guard let lsa = lsaOperator else { return lsaConfig.denseBypassThreshold }
+    func mtpVerifySparseThreshold(
+        activeRows: Int, kvMode: QWKVMode, sequenceLength: Int, useOnlineKappa: Bool = false
+    ) -> Int {
+        guard let lsa = lsaOperator else {
+            return lsaConfig.denseBypassThreshold(forSequenceLength: sequenceLength)
+        }
         return lsa.verifySparseThreshold(
             activeRows: activeRows,
             supportsVerifyNAX: attnDecode?.supportsVerifyNAX ?? false,
-            kvBits: kvMode.bitsPerElement
+            kvBits: kvMode.bitsPerElement,
+            hasTiledSparseVerify: attnDecode?.supportsVerifyNAXSparse ?? false,
+            sequenceLength: sequenceLength,
+            useOnlineKappa: useOnlineKappa
         )
     }
 
@@ -390,13 +405,24 @@ extension QWEngineDriver {
         }
         enc.memoryBarrier(scope: .buffers)
         let layerSW = geometry.virtualLayerSlidingWindow(layer)
-        let mtpSparseThreshold = mtpVerifySparseThreshold(activeRows: activeRows, kvMode: views.k.mode)
+        let effSeqLen = session.position + activeRows / 2
+        let useOnlineKappa = session.stochastic.map { !$0.config.isGreedy && !$0.config.hasExplicitSeed } ?? false
+        let mtpSparseThreshold = mtpVerifySparseThreshold(
+            activeRows: activeRows, kvMode: views.k.mode,
+            sequenceLength: effSeqLen, useOnlineKappa: useOnlineKappa)
+        let isSparseVerify = useOnlineKappa
+            ? QWLSARooflineCalibrator.shouldActivateSparse(
+                effectiveLength: effSeqLen, threshold: mtpSparseThreshold,
+                wasPreviouslySparse: session.lsaWasSparseVerify(rows: activeRows))
+            : (effSeqLen >= mtpSparseThreshold)
+        let useTiledSparseVerify = attnDecode.supportsVerifyNAXSparse
+            ? (QWAttnDecode.verifyNAXMinRows...16).contains(activeRows)
+            : (9...16).contains(activeRows)
         if layerSW == 0, let lsa = lsaOperator {
-            let isSparse = session.position >= mtpSparseThreshold
             lsa.encodeIndexAndCluster(enc, qgate: qgate, kIn: keys,
                                       fullAttnLayer: fullAttnIdx,
                                       pos0: session.position, rows: activeRows,
-                                      qMode: isSparse ? .allRows : .none)
+                                      qMode: isSparseVerify ? (useTiledSparseVerify ? .anchor0 : .allRows) : .none)
         }
         if let mbsa = mbsaOperator, let mbsaW = weights.attn?.mbsa,
            session.position + activeRows <= mbsa.maxContext {
@@ -424,54 +450,104 @@ extension QWEngineDriver {
                 layerIndex: fullAttnIdx, pos0: session.position, rows: activeRows,
                 partials: partials)
             enc.memoryBarrier(scope: .buffers)
-        } else if layerSW == 0, let lsa = lsaOperator, session.position >= mtpSparseThreshold {
+        } else if layerSW == 0, let lsa = lsaOperator, isSparseVerify {
             lsa.encodeSelectBlocks(enc, fullAttnLayer: fullAttnIdx,
-                                   pos0: session.position, rows: activeRows)
-            let budgetCap = lsa.config.alignedBudget + 640
+                                   pos0: session.position,
+                                   rows: useTiledSparseVerify ? 1 : activeRows,
+                                   tiled32: false)
+            enc.memoryBarrier(scope: .buffers)
+            let budgetCap = lsa.effectiveBudget(
+                forSequenceLength: session.position + (useTiledSparseVerify ? 1 : activeRows)) + 640
             let outCols = geometry.qHeads * geometry.headDim
-            var r0 = 0
-            while r0 < activeRows {
+            let blockListTV = lsa.blockList(forFullAttnLayer: fullAttnIdx)
+            let blockCountTV = lsa.blockCount(forFullAttnLayer: fullAttnIdx)
+            let desiredSplits = kvCache.maxTokensPerSeq > 262_144
+                ? QWAttnDecode.maxLongContextSplits : QWAttnDecode.maxSplits
+            let splitUnit = max(1, activeRows * QWAttnDecode.decodePartialsBytes(geometry: geometry, maxSplits: 1))
+            let maxNAXSplits = min(desiredSplits, max(1, partials.length / splitUnit))
+            if attnDecode.supportsVerifyNAXSparse && useTiledSparseVerify {
+                let vSplits = QWAttnDecode.verifyNAXSplits(
+                    keys: min(session.position + activeRows, budgetCap),
+                    kvHeads: geometry.kvHeads, gqaRatio: geometry.gqaRatio,
+                    gpuCores: hal.caps.gpuCores, maxSplits: maxNAXSplits)
+                try attnDecode.encodeVerifyNAXSparse(
+                    enc, qgate: qgate, kv: views, partials: partials,
+                    out: prefixRows(attnOut, rows: activeRows, cols: outCols, dt: .f16),
+                    blockList: blockListTV, blockCount: blockCountTV,
+                    pos: session.position, T: activeRows, splits: vSplits, listStride: lsa.listStride)
+                enc.memoryBarrier(scope: .buffers)
+            } else if useTiledSparseVerify {
                 let runSplits = QWAttnDecode.splits(
-                    forKeys: min(session.position + r0 + 1, budgetCap),
+                    forKeys: min(session.position + activeRows, budgetCap),
                     kvHeads: geometry.kvHeads, gpuCores: hal.caps.gpuCores)
-                var r1 = r0 + 1
-                while r1 < activeRows,
-                      r1 - r0 < 8,
-                      QWAttnDecode.splits(
-                          forKeys: min(session.position + r1 + 1, budgetCap),
-                          kvHeads: geometry.kvHeads, gpuCores: hal.caps.gpuCores) == runSplits {
-                    r1 += 1
-                }
-                let chunk = r1 - r0
-                let fullWindow = (r0 == 0 && chunk == activeRows)
-                let blockListTV = lsa.blockList(forFullAttnLayer: fullAttnIdx)
-                let blockCountTV = lsa.blockCount(forFullAttnLayer: fullAttnIdx)
                 try attnDecode.encodeSparseBatched(
                     enc,
-                    qgate: fullWindow ? qgate : qgate.slice(byteOffset: r0 * geometry.qProjOut * 2, count: chunk * geometry.qProjOut),
-                    kv: views,
-                    knew: fullWindow ? keys : keys.slice(byteOffset: r0 * geometry.kvChannels * 2, count: chunk * geometry.kvChannels),
-                    vnew: fullWindow ? values : values.slice(byteOffset: r0 * geometry.kvChannels * 2, count: chunk * geometry.kvChannels),
+                    qgate: qgate, kv: views, knew: keys, vnew: values,
                     partials: partials,
-                    out: fullWindow ? attnOut : attnOut.slice(byteOffset: r0 * outCols * 2, count: chunk * outCols),
-                    blockList: fullWindow ? blockListTV : QWTensorValue(
+                    out: prefixRows(attnOut, rows: activeRows, cols: outCols, dt: .f16),
+                    blockList: QWTensorValue(
+                        region: blockListTV.region,
+                        offset: blockListTV.offset,
+                        shape: QWTensorShape([lsa.listStride], .i32)),
+                    blockCount: QWTensorValue(
+                        region: blockCountTV.region,
+                        offset: blockCountTV.offset,
+                        shape: QWTensorShape([1], .i32)),
+                    cBase: session.position, T: activeRows, splits: runSplits,
+                    listStride: 0, writeKV: false)
+                enc.memoryBarrier(scope: .buffers)
+            } else {
+                var r0 = 0
+                while r0 < activeRows {
+                    let runSplits = QWAttnDecode.splits(
+                        forKeys: min(session.position + r0 + 1, budgetCap),
+                        kvHeads: geometry.kvHeads, gpuCores: hal.caps.gpuCores)
+                    var r1 = r0 + 1
+                    while r1 < activeRows,
+                          r1 - r0 < 8,
+                          QWAttnDecode.splits(
+                              forKeys: min(session.position + r1 + 1, budgetCap),
+                              kvHeads: geometry.kvHeads, gpuCores: hal.caps.gpuCores) == runSplits {
+                        r1 += 1
+                    }
+                    let chunk = r1 - r0
+                    let fullWindow = (r0 == 0 && chunk == activeRows)
+                    let chunkList = fullWindow ? blockListTV : QWTensorValue(
                         region: blockListTV.region,
                         offset: blockListTV.offset + r0 * lsa.listStride * 4,
-                        shape: QWTensorShape([chunk * lsa.listStride], .i32)),
-                    blockCount: fullWindow ? blockCountTV : QWTensorValue(
+                        shape: QWTensorShape([chunk * lsa.listStride], .i32))
+                    let chunkCount = fullWindow ? blockCountTV : QWTensorValue(
                         region: blockCountTV.region,
                         offset: blockCountTV.offset + r0 * 4,
-                        shape: QWTensorShape([chunk], .i32)),
-                    cBase: session.position + r0, T: chunk, splits: runSplits,
-                    listStride: lsa.listStride, writeKV: false)
-                enc.memoryBarrier(scope: .buffers)
-                r0 = r1
+                        shape: QWTensorShape([chunk], .i32))
+                    try attnDecode.encodeSparseBatched(
+                        enc,
+                        qgate: fullWindow ? qgate : qgate.slice(byteOffset: r0 * geometry.qProjOut * 2, count: chunk * geometry.qProjOut),
+                        kv: views,
+                        knew: fullWindow ? keys : keys.slice(byteOffset: r0 * geometry.kvChannels * 2, count: chunk * geometry.kvChannels),
+                        vnew: fullWindow ? values : values.slice(byteOffset: r0 * geometry.kvChannels * 2, count: chunk * geometry.kvChannels),
+                        partials: partials,
+                        out: fullWindow ? attnOut : attnOut.slice(byteOffset: r0 * outCols * 2, count: chunk * outCols),
+                        blockList: chunkList,
+                        blockCount: chunkCount,
+                        cBase: session.position + r0, T: chunk, splits: runSplits,
+                        listStride: lsa.listStride, writeKV: false)
+                    enc.memoryBarrier(scope: .buffers)
+                    r0 = r1
+                }
             }
-        } else if attnDecode.supportsVerifyNAX && (9...16).contains(activeRows) {
+        } else if attnDecode.supportsVerifyNAX
+            && (QWAttnDecode.denseVerifyNAXMinRows(gqaRatio: geometry.gqaRatio)...16).contains(activeRows)
+            && (layerSW > 0 ? min(session.position + activeRows, layerSW) : (session.position + activeRows))
+                >= QWAttnDecode.denseVerifyNAXMinKeys {
             let maxKeys = layerSW > 0 ? min(session.position + activeRows, layerSW) : (session.position + activeRows)
+            let desiredSplits = kvCache.maxTokensPerSeq > 262_144
+                ? QWAttnDecode.maxLongContextSplits : QWAttnDecode.maxSplits
+            let splitUnit = max(1, activeRows * QWAttnDecode.decodePartialsBytes(geometry: geometry, maxSplits: 1))
+            let maxNAXSplits = min(desiredSplits, max(1, partials.length / splitUnit))
             let vSplits = QWAttnDecode.verifyNAXSplits(
                 keys: maxKeys, kvHeads: geometry.kvHeads, gqaRatio: geometry.gqaRatio,
-                gpuCores: hal.caps.gpuCores, maxSplits: QWAttnDecode.maxSplits)
+                gpuCores: hal.caps.gpuCores, maxSplits: maxNAXSplits)
             try attnDecode.encodeVerifyNAX(
                 enc, qgate: qgate, kv: views, partials: partials,
                 out: prefixRows(attnOut, rows: activeRows, cols: geometry.qHeads * geometry.headDim, dt: .f16),
@@ -479,6 +555,7 @@ extension QWEngineDriver {
             enc.memoryBarrier(scope: .buffers)
         } else {
             let outCols = geometry.qHeads * geometry.headDim
+            let maxShared = max(1, attnDecode.maxSharedPrefixRows ?? 1)
             func keysForRow(_ rowOffset: Int) -> Int {
                 let total = session.position + rowOffset + 1
                 return layerSW > 0 ? min(total, layerSW) : total
@@ -488,7 +565,7 @@ extension QWEngineDriver {
                 let runSplits = QWAttnDecode.splits(forKeys: keysForRow(r0), kvHeads: geometry.kvHeads, gpuCores: hal.caps.gpuCores)
                 var r1 = r0 + 1
                 while r1 < activeRows,
-                      r1 - r0 < 8,
+                      r1 - r0 < maxShared,
                       QWAttnDecode.splits(forKeys: keysForRow(r1), kvHeads: geometry.kvHeads, gpuCores: hal.caps.gpuCores) == runSplits {
                     r1 += 1
                 }

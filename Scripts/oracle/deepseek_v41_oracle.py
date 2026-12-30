@@ -25,9 +25,10 @@ from deepseek_v41_adapter import (  # noqa: E402
 from hq_blocks import dequant_hq_blocks  # noqa: E402
 from verify import read_header  # noqa: E402
 
-DEFAULT_SNAPSHOT = Path(
-    "/Users/andrei/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/"
-    "snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522"
+DEFAULT_SNAPSHOT = (
+    Path.home()
+    / ".cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214"
+    / "snapshots/1589ebaad349c28fa53ee02584ff0b48c1728522"
 )
 
 

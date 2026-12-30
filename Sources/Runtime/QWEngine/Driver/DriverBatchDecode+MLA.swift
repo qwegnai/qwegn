@@ -66,10 +66,13 @@ extension QWEngineDriver {
                        live.data, into: created, trunkPosition: live.trunkPosition,
                        mtpLayerIndex: mtpLayer, mtpPosition: live.mtpPosition) {
                     sess.mlaLiveStash = nil
-                    sess.mlaIndexerStash = nil
+                    if hcaOperator == nil { sess.mlaIndexerStash = nil }
                 } else if let stash = sess.mlaIndexerStash,
                           stash.position == sess.position,
-                          mla.restoreIndexerState(stash.data, position: stash.position) {
+                          let subData = (hcaOperator != nil || engramRuntime != nil)
+                              ? Self.unpackCompositeSparseState(stash.data)?.sub
+                              : stash.data,
+                          mla.restoreIndexerState(subData, position: stash.position) {
                     let liveData = mla.captureLiveSessionStash(
                         trunkPosition: sess.position, mtpLayerIndex: mtpLayer, mtpPosition: 0)
                     guard mla.restoreLiveSessionStash(
@@ -78,7 +81,7 @@ extension QWEngineDriver {
                         sess.stateFailed = true
                         throw QWEngineDriverError.state("failed to restore MLA indexer stash into batch state")
                     }
-                    sess.mlaIndexerStash = nil
+                    if hcaOperator == nil { sess.mlaIndexerStash = nil }
                     sess.mlaLiveStash = nil
                 } else {
                     sess.stateFailed = true

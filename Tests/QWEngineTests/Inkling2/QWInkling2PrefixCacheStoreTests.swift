@@ -7,7 +7,9 @@ import QWAlloc
 import QWAttn
 import QWCore
 @testable import QWEngine
+import QWHAL
 import QWMTP
+import QWQuant
 
 final class QWInkling2PrefixCacheStoreTests: XCTestCase {
     private func makeEntry(
@@ -485,5 +487,62 @@ final class QWInkling2PrefixCacheStoreTests: XCTestCase {
             sizing: sizing, maxConcurrentSessions: 4, requestedWarmCacheBytes: 2 * giB
         )
         XCTAssertGreaterThan(roomy.targetSlots, 1)
+    }
+
+    func testLSAMZFPolarWarmKeyAndStandaloneCacheFailClosed() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "Requires Metal HAL")
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let slab = device.makeBuffer(length: 16, options: .storageModeShared) else { return }
+        let cache = QWInkling2PrefixCache(warmByteLimit: 8192, maxEntries: 8)
+        let polarEntry = QWInkling2PrefixCache.Entry(
+            key: QWInkling2PrefixCache.Key(salt: "s1", lsaMZFPolar: true, tokens: [1, 2, 3, 4]),
+            convData: Data(repeating: 1, count: 16), visitSlices: [],
+            lsaIndexerData: Data(repeating: 7, count: 34),
+            finalNormRow: Data(repeating: 3, count: 16), byteCount: 128
+        )
+        cache.store(entry: polarEntry)
+        XCTAssertNil(cache.matchLongestPrefix(
+            tokens: [1, 2, 3, 4], salt: "s1", limit: 4, allowExact: true, requireLSA: true, lsaMZFPolar: false))
+        XCTAssertNotNil(cache.matchLongestPrefix(
+            tokens: [1, 2, 3, 4], salt: "s1", limit: 4, allowExact: true, requireLSA: true, lsaMZFPolar: true))
+
+        let hal = try QWHal(geometry: .qwen38_27b)
+        let basis = QWLSASidecar.synthesizeDeterministicOrthogonalBasis(
+            inDim: QWModelGeometry.qwen38_27b.lsaInputDim, indexDim: 64, seed: 9)
+        let lw = QWLSAOperator.LayerWeights(physicalLayer: 3, wqIdxF16: basis, wkIdxF16: basis)
+        let opPolar = try QWLSAOperator(
+            hal: hal, geometry: .qwen38_27b,
+            config: QWLSAConfig(mode: .svd, budget: 512, clusterBlock: 512, mzfMode: .polarNAX),
+            indexDim: 64, layerWeights: [lw], maxContext: 4096, maxPrefillChunk: 128, mzfMode: .polarNAX)
+        let opOff = try QWLSAOperator(
+            hal: hal, geometry: .qwen38_27b,
+            config: QWLSAConfig(mode: .svd, budget: 512, clusterBlock: 512, mzfMode: .off),
+            indexDim: 64, layerWeights: [lw], maxContext: 4096, maxPrefillChunk: 128, mzfMode: .off)
+
+        let slot = Ink2SlotState(
+            slotIndex: 0, capacity: 64, visitKVs: [],
+            convStatesSlab: slab, residentStateBytes: 16, stateBuffers: [slab]
+        )
+        let captured = QWInkling2PrefixCache.capture(
+            slot: slot, kvModeRaw: 0, lsaOperator: opPolar,
+            tokens: [1, 2, 3, 4], salt: nil, slidingWindow: 64,
+            finalNormRow: Data(repeating: 2, count: 16)
+        )
+        XCTAssertTrue(captured.key.lsaMZFPolar)
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ink2-polar-\(UUID().uuidString).qwcache")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+        _ = try QWInkling2PrefixCache.writeStandaloneFile(
+            entry: captured, to: tmpURL, geometryDigest: "dig1",
+            kvModeRaw: 0, slidingWindow: 64, hidden: 8, vocab: 64)
+        let readPolar = try QWInkling2PrefixCache.readStandaloneFile(
+            from: tmpURL, expectedGeometryDigest: "dig1", expectedKVModeRaw: 0,
+            expectedSlidingWindow: 64, expectedHidden: 8, expectedVocab: 64,
+            slot: slot, lsaOperator: opPolar, hasDFlash: false)
+        XCTAssertTrue(readPolar.key.lsaMZFPolar)
+        XCTAssertThrowsError(try QWInkling2PrefixCache.readStandaloneFile(
+            from: tmpURL, expectedGeometryDigest: "dig1", expectedKVModeRaw: 0,
+            expectedSlidingWindow: 64, expectedHidden: 8, expectedVocab: 64,
+            slot: slot, lsaOperator: opOff, hasDFlash: false))
     }
 }

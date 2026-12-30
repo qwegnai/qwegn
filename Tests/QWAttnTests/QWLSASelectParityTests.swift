@@ -25,7 +25,7 @@ final class QWLSASelectParityTests: XCTestCase {
         let hal = QWLSATests.hal
         try XCTSkipUnless(hal.caps.isMetal4TensorCapable, "Multi-TG LSA selector requires bare-metal Apple Silicon GPU")
         let geometry = QWLSATests.geometry
-        let cfg = QWLSAConfig(mode: .svd, budget: budget, clusterBlock: 512)
+        let cfg = QWLSAConfig(mode: .svd, budget: budget, clusterBlock: 512, explicitClusterBlock: true)
         let basis = Self.sharedBasis101
         let op = try QWLSAOperator(
             hal: hal, geometry: geometry, config: cfg, indexDim: 64,

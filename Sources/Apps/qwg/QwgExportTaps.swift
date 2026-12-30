@@ -441,7 +441,7 @@ struct ExportTaps: ParsableCommand {
             kvMode: String(describing: effectiveKV),
             osReserveGiB: osReserveGiB ?? tuning.osReserveGiB,
             prefillChunkSize: chunkSize, prefixCacheDirectory: nil, cacheConfig: nil,
-            mtpDrafts: 0, mtpBackend: nil, lsaConfig: QWLSAConfig(mode: .off),
+            mtpDrafts: 0, mtpBackend: nil, lsaConfig: QWLSAConfig(mode: .off, mzfMode: .off),
             maxConcurrentSessions: 1, tuning: tuning)
         let engine = try QWEngine(options: options, descriptor: descriptor)
         let outURL = URL(fileURLWithPath: outPath.expandingTildePath, isDirectory: false).standardizedFileURL

@@ -153,10 +153,14 @@ final class QWGemmW4A8ParityTests: XCTestCase {
     }
 
     private static func makeHalAndSimulatedM3() throws -> (nax: QWHal, m3: QWHal) {
+        let prevSim = getenv("QW_SIMULATE_GPU_FAMILY").map { String(cString: $0) }
         let halNax = try QWHal(geometry: .qwen38_27b, weightBasis: .standard)
         setenv("QW_SIMULATE_GPU_FAMILY", "apple9", 1)
+        defer {
+            if let prevSim { setenv("QW_SIMULATE_GPU_FAMILY", prevSim, 1) }
+            else { unsetenv("QW_SIMULATE_GPU_FAMILY") }
+        }
         let halM3 = try QWHal(geometry: .qwen38_27b, weightBasis: .standard)
-        unsetenv("QW_SIMULATE_GPU_FAMILY")
         return (halNax, halM3)
     }
 
@@ -246,15 +250,16 @@ final class QWGemmW4A8ParityTests: XCTestCase {
                 let wantA8 = (!naxDirectA16 || !m3DirectA16)
                     ? Self.cpuW4A8Reference(q: fix.q, scale: fix.sc, offset: fix.off, x: fix.x, m: m, n: n, k: k, group: grp)
                     : []
+                let isNax = halNax.caps.isMetal4TensorCapable
                 let nTiles = (n + 63) / 64
                 let bm = QWGemm.selectDenseNAXBm(rows: m, nTiles: nTiles, caps: halNax.caps)
-                let useWK2 = !naxDirectA16 && bm == 16 && ((k / grp) % 2 == 0)
+                let useWK2 = isNax && !naxDirectA16 && bm == 16 && ((k / grp) % 2 == 0)
                     && (nTiles < max(1, halNax.caps.gpuCores) * 3 || k >= 16384)
-                let wantWK2Full = (!naxDirectA16 && ((k / grp) % 2 == 0) && (nTiles < max(1, halNax.caps.gpuCores) * 3 || k >= 16384))
+                let wantWK2Full = (isNax && !naxDirectA16 && ((k / grp) % 2 == 0) && (nTiles < max(1, halNax.caps.gpuCores) * 3 || k >= 16384))
                     ? Self.cpuW4A8Reference(q: fix.q, scale: fix.sc, offset: fix.off, x: fix.x, m: m, n: n, k: k, group: grp, splitK2: true)
                     : wantA8
                 let wantWK2 = useWK2 ? wantWK2Full : wantA8
-                let tailWK2 = (m > 64 && QWGemm.selectDenseNAXBm(rows: m - 64, nTiles: nTiles, caps: halNax.caps) == 16)
+                let tailWK2 = isNax && (m > 64 && QWGemm.selectDenseNAXBm(rows: m - 64, nTiles: nTiles, caps: halNax.caps) == 16)
                 let (cb1, enc1) = try XCTUnwrap(halNax.begin())
                 try QWGemmW4A8.encodeProjection(enc1, hal: halNax, weight: wNax, x: xNax, y: yNax16, rows: m)
                 try QWGemmW4A8.encodeProjection(enc1, hal: halNax, weight: wNax, x: xNax, y: yNax32, rows: m)
@@ -459,7 +464,9 @@ final class QWGemmW4A8ParityTests: XCTestCase {
             let w = try XCTUnwrap(QWWeightView(blocks: wT, n: totalN, k: k, containerKind: .w4a8Swiz(group: grp, rotated: false)))
             Self.copyHalfs(fix.x, into: arena.cpuPointer(of: xT))
             let ref = Self.cpuW4A8Reference(q: fix.q, scale: fix.sc, offset: fix.off, x: fix.x, m: maxM, n: totalN, k: k, group: grp)
-            let refDecode1 = Self.cpuW4A16Reference(q: fix.q, scale: fix.sc, offset: fix.off, x: fix.x.map(Float.init), m: 1, n: totalN, k: k, group: grp)
+            let refDecodeAll = Self.cpuW4A16Reference(q: fix.q, scale: fix.sc, offset: fix.off, x: fix.x.map(Float.init), m: maxM, n: totalN, k: k, group: grp)
+            let refDecode1 = refDecodeAll
+            let refDecodeM = (maxM <= QWGemmW4A8.directA16MaxRows(useNAX: hal.caps.isMetal4TensorCapable)) ? refDecodeAll : ref
             let scr = try hal.prepareW4A8Scratch(maxRows: maxM, maxK: k)
             let scrPtr = scr.buffer.contents().advanced(by: scr.xqOffset)
             memset(scrPtr, 0x5A, k)
@@ -507,7 +514,7 @@ final class QWGemmW4A8ParityTests: XCTestCase {
                     XCTAssertEqual(pAb[r * abCols + c], ref[r * totalN + aRow0 + c], accuracy: 1e-5)
                 }
                 for h in 0..<vHeads {
-                    let va = ref[r * totalN + aRow0 + h], vb = ref[r * totalN + aRow0 + vHeads + h]
+                    let va = refDecodeM[r * totalN + aRow0 + h], vb = refDecodeM[r * totalN + aRow0 + vHeads + h]
                     let spIn = va + pDt[h]
                     let sp = spIn > 20.0 ? spIn : log(1.0 + exp(spIn))
                     XCTAssertEqual(pB[r * abCols + h], 1.0 / (1.0 + exp(-vb)), accuracy: 1e-4)
@@ -553,5 +560,74 @@ final class QWGemmW4A8ParityTests: XCTestCase {
             }
         }
         XCTAssertEqual(hal.postFreezeMissCount, 0)
+    }
+
+    func testVerifyBatchSizeInvarianceM2ToM8() throws {
+        let hal = try QWHal(geometry: .qwen38_27b, weightBasis: .standard)
+        try XCTSkipUnless(hal.caps.isMetal4TensorCapable, "Metal 4 NAX required for M=2..8 invariance gate")
+        let arena = try QWArena(hal: hal, weights: 16 << 20, activations: 8 << 20, kv: 256, gdnStates: 256)
+        let maxM = 8
+        let grp = 64
+        for (n, k) in [(256, 320), (1024, 320), (1024, 1024), (2048, 1024)] {
+            let fix = Self.makeFixture(m: maxM, n: n, k: k, group: grp, seed: UInt64(n * 31 + k))
+            let wBytes = (n / 16) * (k / grp) * Self.tileBytes(group: grp)
+            let wT = try arena.weightsRegion().allocate(QWTensorShape([wBytes / 2], .f16))
+            Self.packTile16(q: fix.q, scale: fix.sc, offset: fix.off, n: n, k: k, group: grp, into: arena.cpuPointer(of: wT))
+            let w = try XCTUnwrap(QWWeightView(blocks: wT, n: n, k: k, containerKind: .w4a8Swiz(group: grp, rotated: false)))
+            let xT = try arena.activationsRegion().allocate(QWTensorShape([maxM * k], .f16))
+            Self.copyHalfs(fix.x, into: arena.cpuPointer(of: xT))
+            let yT = try arena.activationsRegion().allocate(QWTensorShape([maxM * n], .f32))
+            let scr = try XCTUnwrap(QWW4A8Scratch(device: hal.device, maxRows: maxM, maxK: k))
+            var refBits: [UInt32] = []
+            for m in [2, 3, 4, 5, 6, 8] {
+                let (cb, enc) = try XCTUnwrap(hal.begin())
+                try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: w, x: xT, y: yT, rows: m, scratch: scr)
+                hal.end(cb, enc); cb.waitUntilCompleted()
+                XCTAssertNil(cb.error)
+                let pY = arena.cpuPointer(of: yT).assumingMemoryBound(to: Float.self)
+                let curBits = (0..<(2 * n)).map { pY[$0].bitPattern }
+                if refBits.isEmpty {
+                    refBits = curBits
+                } else {
+                    XCTAssertEqual(curBits, refBits, "M=\(m) diverged from M=2 at (n=\(n), k=\(k))")
+                }
+            }
+        }
+        // Verify HQ4_G32 f32_v4_am is 0-ULP invariant across M=2..8 on Metal 4 (rowBucket 4 vs 8).
+        do {
+            let n = 128, k = 256, slots = QWGemm.blockArgmaxSlots(n)
+            let wBuf = try arena.weightsRegion().allocate(QWTensorShape([n * (k / 32) * 10], .f16))
+            let wPtr = arena.cpuPointer(of: wBuf).assumingMemoryBound(to: UInt8.self)
+            var seed: UInt32 = 0x1234_5678
+            for b in 0..<(n * (k / 32)) {
+                let off = b * 20
+                let sc = Float16(0.04 * Float(1 + (b % 4))).bitPattern
+                let bi = Float16(-0.30 * Float(1 + (b % 3))).bitPattern
+                wPtr[off] = UInt8(sc & 0xFF); wPtr[off + 1] = UInt8(sc >> 8)
+                wPtr[off + 2] = UInt8(bi & 0xFF); wPtr[off + 3] = UInt8(bi >> 8)
+                for j in 4..<20 { seed = seed &* 1664525 &+ 1013904223; wPtr[off + j] = UInt8((seed >> 16) & 0xFF) }
+            }
+            let hq4 = try XCTUnwrap(QWWeightView(blocks: wBuf, n: n, k: k, containerKind: .incumbentHQ4G32))
+            let x32 = try arena.activationsRegion().allocate(QWTensorShape([maxM * k], .f32))
+            let y32 = try arena.activationsRegion().allocate(QWTensorShape([maxM * n], .f32))
+            let kHi = try arena.activationsRegion().allocate(QWTensorShape([maxM * slots], .i32))
+            let kLo = try arena.activationsRegion().allocate(QWTensorShape([maxM * slots], .i32))
+            let xPtr = arena.cpuPointer(of: x32).assumingMemoryBound(to: Float.self)
+            for i in 0..<(maxM * k) { xPtr[i] = sin(Float(i % k) * 0.07) * 0.4 }
+            var row0Ref: [UInt32] = []
+            for m in [2, 3, 4, 5, 6, 8] {
+                let (cb, enc) = try XCTUnwrap(hal.begin())
+                try QWGemm.encodeHQ4F32V4Argmax(enc, hal: hal, weight: hq4, x: x32, y: y32,
+                                                 keysHi: kHi, keysLo: kLo, rows: m, writeLogits: true)
+                hal.end(cb, enc); cb.waitUntilCompleted()
+                XCTAssertNil(cb.error)
+                let yPtr = arena.cpuPointer(of: y32).assumingMemoryBound(to: Float.self)
+                let r0 = (0..<n).map { yPtr[$0].bitPattern }
+                let rLast = (0..<n).map { yPtr[(m - 1) * n + $0].bitPattern }
+                if row0Ref.isEmpty { row0Ref = r0 }
+                XCTAssertEqual(r0, row0Ref, "HQ4_G32 v4_am row 0 diverged at M=\(m)")
+                XCTAssertEqual(rLast, row0Ref, "HQ4_G32 v4_am last row diverged at M=\(m)")
+            }
+        }
     }
 }

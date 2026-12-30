@@ -322,4 +322,78 @@ final class QWAttnSharedKVBatchParityTests: XCTestCase {
             XCTAssertLessThanOrEqual(sp, QWAttnSinkRel.maxSplits)
         }
     }
+
+    func testSinkRelGlobalBucketSplitSpanAndBoundaryZeroULPParity() throws {
+        // Bucketed global span avoids 1-split under-occupancy when ringCap = 1M.
+        XCTAssertEqual(QWAttnSinkRel.splitSpan(ringCap: 1_048_576, slidingWindow: 0, activeKVLen: 4096), 256)
+        XCTAssertEqual(QWAttnSinkRel.splitSpan(ringCap: 1_048_576, slidingWindow: 0, activeKVLen: 16_384), 256)
+        XCTAssertEqual(QWAttnSinkRel.splitSpan(ringCap: 1_048_576, slidingWindow: 0, activeKVLen: 16_385), 512)
+        XCTAssertEqual(QWAttnSinkRel.splitSpan(ringCap: 1_048_576, slidingWindow: 0, activeKVLen: 32_768), 512)
+        XCTAssertEqual(QWAttnSinkRel.splitSpan(ringCap: 1_048_576, slidingWindow: 0, activeKVLen: 65_536), 1024)
+        XCTAssertEqual(QWAttnSinkRel.splitSpan(ringCap: 1_048_576, slidingWindow: 0, activeKVLen: 131_072), 2048)
+        XCTAssertEqual(QWAttnSinkRel.splitSpan(ringCap: 1_048_576, slidingWindow: 0, activeKVLen: 1_048_576), 16_384)
+        XCTAssertEqual(QWAttnSinkRel.splitSpan(ringCap: 65_536, slidingWindow: 1024, activeKVLen: 4096), 128)
+
+        let nKV = 2, nH = 4, headDim = 128, dRel = 16, relExtent = 64
+        let posOffset = 16_382, batchT = 4, ringCap = 65_536
+        let totalKV = posOffset + batchT
+        let hal = try QWHal(geometry: try Self.makeGeometry(qHeads: nH, kvHeads: nKV, headDim: headDim))
+        let op = try QWAttnSinkRel(hal: hal)
+
+        let qAll = Self.synthBF16(count: batchT * nH * headDim, seed: 901, scale: 1.8)
+        let kAll = Self.synthBF16(count: totalKV * nKV * headDim, seed: 902, scale: 1.5)
+        let vAll = Self.synthBF16(count: totalKV * nKV * headDim, seed: 903, scale: 0.8)
+        let rAll = Self.synthBF16(count: batchT * nH * dRel, seed: 904, scale: 1.0)
+        let relProj = Self.synthBF16(count: dRel * relExtent, seed: 905, scale: 0.25)
+        let sinkAll = Self.synthBF16(count: batchT * nH, seed: 906, scale: 1.0)
+        let gateAll = Self.synthBF16(count: batchT * nH * headDim, seed: 907, scale: 1.1)
+        let rpTV = Self.makeU16Tensor(hal, relProj, dims: [dRel, relExtent], dtype: .bf16)
+        let pSizes = QWAttnSinkRel.partialsBytes(
+            tokens: batchT, qHeads: nH, headDim: headDim, splits: QWAttnSinkRel.maxSplits
+        )
+        let parts = QWSinkRelPartials(
+            partO: QWMRegion(buffer: hal.device.makeBuffer(length: pSizes.partOBytes, options: .storageModeShared)!,
+                             base: 0, length: pSizes.partOBytes),
+            partML: QWMRegion(buffer: hal.device.makeBuffer(length: pSizes.partMLBytes, options: .storageModeShared)!,
+                              base: 0, length: pSizes.partMLBytes)
+        )
+
+        for mode in [QWKVMode.f16, .q8, .q4] {
+            let cfg = QWSinkRelConfig(
+                nH: nH, nKV: nKV, headDim: headDim, dRel: dRel, relExtent: relExtent,
+                slidingWindow: 0, hasSink: true, hasRelBias: true, hasOutGate: true, kvMode: mode
+            )
+            let kv = Self.buildSinkRelKV(
+                hal: hal, mode: mode, kBits: kAll, vBits: vAll,
+                totalTokens: totalKV, ringCap: ringCap, slidingWindow: 0, nKV: nKV, headDim: headDim
+            )
+            func run(_ cnt: Int, _ startRow: Int, _ pos: Int) throws -> [UInt16] {
+                let qo = startRow * nH * headDim, ro = startRow * nH * dRel, so = startRow * nH
+                let oTV = Self.emptyU16Tensor(hal, dims: [cnt, nH, headDim], dtype: .bf16)
+                guard let (cb, enc) = hal.begin() else { XCTFail("begin failed"); return [] }
+                try op.encodeDecode(
+                    enc, config: cfg,
+                    q: Self.makeU16Tensor(hal, Array(qAll[qo..<(qo + cnt * nH * headDim)]), dims: [cnt, nH, headDim], dtype: .bf16),
+                    r: Self.makeU16Tensor(hal, Array(rAll[ro..<(ro + cnt * nH * dRel)]), dims: [cnt, nH, dRel], dtype: .bf16),
+                    relProj: rpTV,
+                    sink: Self.makeU16Tensor(hal, Array(sinkAll[so..<(so + cnt * nH)]), dims: [cnt, nH], dtype: .bf16),
+                    gate: Self.makeU16Tensor(hal, Array(gateAll[qo..<(qo + cnt * nH * headDim)]), dims: [cnt, nH, headDim], dtype: .bf16),
+                    kv: kv, partials: parts, out: oTV, T: cnt, posOffset: pos
+                )
+                enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+                XCTAssertEqual(cb.status, .completed)
+                return Self.readBits(oTV, count: cnt * nH * headDim)
+            }
+
+            let outBatch = try run(batchT, 0, posOffset)
+            for i in 0..<batchT {
+                let outSingle = try run(1, i, posOffset + i)
+                let batchRow = Array(outBatch[(i * nH * headDim)..<((i + 1) * nH * headDim)])
+                XCTAssertEqual(
+                    batchRow, outSingle,
+                    "0-ULP bucket-boundary mismatch mode=\(mode) pos=\(posOffset + i)"
+                )
+            }
+        }
+    }
 }

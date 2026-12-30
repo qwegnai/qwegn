@@ -38,6 +38,7 @@ public struct QWChatTemplate: Sendable {
     public let thinkOpenTag: String?
     public let thinkCloseTag: String?
     public let supportsThinkingTags: Bool
+    public let defaultsToThinking: Bool
     public let prefillsThinkingOpenTag: Bool
     public let supportedReasoningEfforts: Set<String>?
     public let handlesReasoningEffortInTemplate: Bool
@@ -79,6 +80,15 @@ public struct QWChatTemplate: Sendable {
             usesGlobalSettingProtocol: self.usesGlobalSettingProtocol,
             usesHyV4Protocol: self.usesHyV4Protocol
         )
+        self.defaultsToThinking = Self.detectDefaultsToThinking(
+            template: compiledTemplate,
+            tokenizerContext: tokenizerContext,
+            supportsThinkingTags: self.supportsThinkingTags,
+            usesGlobalSettingProtocol: self.usesGlobalSettingProtocol,
+            usesHyV4Protocol: self.usesHyV4Protocol,
+            isInkling2Template: self.isInkling2Template,
+            isChannelProtocol: self.isChannelProtocol
+        )
     }
 
     public static func supportsThinkingTags(inSource source: String) -> Bool {
@@ -98,6 +108,20 @@ public struct QWChatTemplate: Sendable {
 
     /// Probes `chat_template.jinja` or `tokenizer_config.json` in `packPath` without compiling Jinja or loading weights.
     public static func detectSupportsThinkingTags(atPackPath packPath: String) -> Bool? {
+        guard let source = loadTemplateSource(atPackPath: packPath) else { return nil }
+        return supportsThinkingTags(inSource: source)
+    }
+
+    /// Probes whether the pack's chat template enables thinking by default when `enable_thinking` is omitted.
+    public static func detectDefaultEnableThinking(atPackPath packPath: String) -> Bool? {
+        guard let source = loadTemplateSource(atPackPath: packPath),
+              let tpl = try? QWChatTemplate(source: source) else {
+            return nil
+        }
+        return tpl.defaultsToThinking
+    }
+
+    private static func loadTemplateSource(atPackPath packPath: String) -> String? {
         let expanded = packPath.trimmingCharacters(in: .whitespacesAndNewlines).expandingTildePath
         guard !expanded.isEmpty else { return nil }
         let fm = FileManager.default
@@ -106,7 +130,7 @@ public struct QWChatTemplate: Sendable {
         let jinjaURL = assets.appendingPathComponent("chat_template.jinja")
         if fm.fileExists(atPath: jinjaURL.path),
            let source = try? String(contentsOf: jinjaURL, encoding: .utf8) {
-            return supportsThinkingTags(inSource: source)
+            return source
         }
         let tokCfgURL = assets.appendingPathComponent("tokenizer_config.json")
         guard fm.fileExists(atPath: tokCfgURL.path),
@@ -116,13 +140,13 @@ public struct QWChatTemplate: Sendable {
             return nil
         }
         if let str = rawTemplate as? String {
-            return supportsThinkingTags(inSource: str)
+            return str
         }
         if let entries = rawTemplate as? [[String: Any]], !entries.isEmpty {
             let selected = entries.first(where: { ($0["name"] as? String) == "default" })
                 ?? (entries.count == 1 ? entries[0] : nil)
             if let str = selected?["template"] as? String {
-                return supportsThinkingTags(inSource: str)
+                return str
             }
         }
         return nil
@@ -176,6 +200,46 @@ public struct QWChatTemplate: Sendable {
         ctx["add_vision_id"] = .boolean(false)
         guard let rendered = try? template.render(ctx) else { return true }
         return rendered.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(openTag)
+    }
+
+    private static func detectDefaultsToThinking(
+        template: Template,
+        tokenizerContext: [String: QWJson],
+        supportsThinkingTags: Bool,
+        usesGlobalSettingProtocol: Bool,
+        usesHyV4Protocol: Bool,
+        isInkling2Template: Bool,
+        isChannelProtocol: Bool
+    ) -> Bool {
+        if !supportsThinkingTags { return false }
+        if usesGlobalSettingProtocol || usesHyV4Protocol || isInkling2Template || isChannelProtocol {
+            return true
+        }
+        var base = tokenizerContext.mapValues(Self.value(from:))
+        base["__qw_dict"] = .function(Self.pythonCompatibleDict)
+        base["messages"] = .array([.object(["role": .string("user"), "content": .string("hi")])])
+        base["add_generation_prompt"] = .boolean(true)
+        base["tools"] = .undefined
+        base["reasoning_effort"] = .undefined
+        base["preserve_thinking"] = .undefined
+        base["add_vision_id"] = .boolean(false)
+
+        var ctxDef = base
+        ctxDef["enable_thinking"] = .undefined
+        ctxDef["reasoning"] = .undefined
+        var ctxOn = base
+        ctxOn["enable_thinking"] = .boolean(true)
+        ctxOn["reasoning"] = .boolean(true)
+        var ctxOff = base
+        ctxOff["enable_thinking"] = .boolean(false)
+        ctxOff["reasoning"] = .boolean(false)
+
+        guard let rDef = try? template.render(ctxDef),
+              let rOn = try? template.render(ctxOn),
+              let rOff = try? template.render(ctxOff) else {
+            return true
+        }
+        return !(rOn != rOff && rDef == rOff)
     }
 
     private static func detectSupportedReasoningEfforts(in source: String) -> Set<String>? {

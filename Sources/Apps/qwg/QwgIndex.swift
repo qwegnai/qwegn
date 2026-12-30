@@ -51,6 +51,10 @@ struct Index: ParsableCommand {
             help: "LSA mode (auto, sidecar, svd, qsa-cluster, off).")
     var lsaMode: String? = nil
 
+    @Option(name: .customLong("mzf-mode"),
+            help: "MZF-KV mode (auto, polar_nax, full, off).")
+    var mzfMode: String? = nil
+
     @Option(name: .customLong("cluster-block"),
             help: "LSA Ward superblock token alignment (default: 512).")
     var clusterBlock: Int = 512
@@ -242,6 +246,17 @@ struct Index: ParsableCommand {
         let trimmedDraftPack = dflashDraftPack?.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitDraftPack = (trimmedDraftPack?.isEmpty == false) ? trimmedDraftPack : nil
 
+        let explicitMZFMode: String?
+        if let rawMZF = mzfMode?.trimmingCharacters(in: .whitespacesAndNewlines), !rawMZF.isEmpty {
+            guard let parsed = QWMZFMode.parse(rawMZF) else {
+                FileHandle.standardError.write("qwg index: error: invalid --mzf-mode '\(rawMZF)' (must be auto, polar_nax, full, or off)\n".data(using: .utf8)!)
+                throw ExitCode(2)
+            }
+            explicitMZFMode = parsed.rawValue
+        } else {
+            explicitMZFMode = nil
+        }
+
         if !effectiveManifestOnly, let runningPID = QWEngineInstanceLock.runningEnginePID() {
             let delegatedReq = QWMemoryIndexRequest(
                 path: rootURL.path,
@@ -249,6 +264,7 @@ struct Index: ParsableCommand {
                 model: modelOption,
                 kvMode: kvModeName,
                 lsaMode: resolvedLSAMode.rawValue,
+                mzfMode: explicitMZFMode,
                 scope: fullPrefix ? "full_prefix" : "cortex_vault",
                 maxCortexTokens: maxTokens > 0 ? maxTokens : nil,
                 includeTests: includeTests,
@@ -338,6 +354,8 @@ struct Index: ParsableCommand {
 
         let envLoopShare = QWLSAConfig.parseLoopShareEnv(ProcessInfo.processInfo.environment[QWLSAConfig.loopShareEnvKey])
         let crossLoopReuse = envLoopShare?.enabled ?? effectivePair.settings.lsaCrossLoopReuse
+        let envMZF = QWMZFMode.environmentOverride()
+        let resolvedMZFMode = QWMZFMode.parse(explicitMZFMode ?? envMZF ?? effectivePair.settings.mzfMode) ?? .auto
         let lsaConfig = QWLSAConfig(
             mode: resolvedLSAMode,
             budget: effectivePair.settings.lsaBudget,
@@ -345,7 +363,8 @@ struct Index: ParsableCommand {
             sidecarPath: sidecarURL?.path ?? effectivePair.settings.lsaSidecarPath,
             crossLoopReuse: crossLoopReuse,
             loopShareStride: crossLoopReuse ? (envLoopShare?.stride ?? 0) : 0,
-            explicitClusterBlock: true
+            explicitClusterBlock: true,
+            mzfMode: resolvedMZFMode
         )
 
         let modelSlug = QWMemoryPack.safeSlug(resolvedModelName)
@@ -400,12 +419,14 @@ struct Index: ParsableCommand {
         )
         let elapsed = Date().timeIntervalSince(t0)
 
+        let effMZF = engine.report.resolvedMZFMode
         let artifact = QWMemoryManifest.CacheArtifact(
             modelName: resolvedModelName,
             geometryDigest: runtimeAssets.descriptor.geometryDigestV3Hex,
             kvMode: kvModeName,
             lsaMode: resolvedLSAMode.rawValue,
             lsaSidecarDigest: sidecarURL?.lastPathComponent,
+            mzfPolar: effMZF.usesPolarSidecars,
             tokenCount: memoryTokens.count,
             cacheFileName: cacheFileName,
             cacheFileBytes: writtenBytes
@@ -418,9 +439,9 @@ struct Index: ParsableCommand {
 
         let mib = Double(writtenBytes) / 1_048_576.0
         print(String(
-            format: "wrote %@ (%.2f MiB, %d tokens, %d files, kv=%@, lsa=%@ in %.1f s)",
+            format: "wrote %@ (%.2f MiB, %d tokens, %d files, kv=%@, lsa=%@, mzf=%@ in %.1f s)",
             cacheFileURL.path, mib, memoryTokens.count, built.fileEntries.count,
-            kvModeName, resolvedLSAMode.rawValue, elapsed
+            kvModeName, resolvedLSAMode.rawValue, effMZF.rawValue, elapsed
         ))
     }
 

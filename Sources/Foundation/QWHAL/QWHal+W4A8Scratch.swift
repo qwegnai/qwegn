@@ -15,21 +15,73 @@ public struct QWA8QuantTag: Sendable, Equatable {
     public let k: Int
     public let granularity: QWA8Granularity
     public let flags: UInt32
+    public let epoch: UInt64
+}
+
+/// Scoped monotonic-epoch lease witnessing that `QWW4A8Scratch` holds quantized activations for `tag`.
+public struct QWA8QuantLease: Sendable, Equatable {
+    public let tag: QWA8QuantTag
+
+    public init(tag: QWA8QuantTag) {
+        self.tag = tag
+    }
 }
 
 private final class QWA8QuantTagBox: @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock<QWA8QuantTag?>(initialState: nil)
+    private struct State {
+        var currentEpoch: UInt64 = 0
+        var activeTag: QWA8QuantTag? = nil
+    }
 
-    func record(_ tag: QWA8QuantTag) {
-        lock.withLock { $0 = tag }
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    func record(
+        xBuffer: ObjectIdentifier, xOffset: Int, rows: Int, k: Int,
+        granularity: QWA8Granularity, flags: UInt32
+    ) -> QWA8QuantLease {
+        lock.withLock { state in
+            state.currentEpoch &+= 1
+            let tag = QWA8QuantTag(
+                xBuffer: xBuffer, xOffset: xOffset,
+                rows: rows, k: k, granularity: granularity, flags: flags,
+                epoch: state.currentEpoch
+            )
+            state.activeTag = tag
+            return QWA8QuantLease(tag: tag)
+        }
     }
 
     func invalidate() {
-        lock.withLock { $0 = nil }
+        lock.withLock { state in
+            state.currentEpoch &+= 1
+            state.activeTag = nil
+        }
     }
 
-    func matches(_ candidate: QWA8QuantTag) -> Bool {
-        lock.withLock { $0 == candidate }
+    func matches(
+        xBuffer: ObjectIdentifier, xOffset: Int, rows: Int, k: Int,
+        granularity: QWA8Granularity, flags: UInt32
+    ) -> Bool {
+        lock.withLock { state in
+            guard let active = state.activeTag else { return false }
+            return active.xBuffer == xBuffer && active.xOffset == xOffset
+                && active.rows == rows && active.k == k
+                && active.granularity == granularity && active.flags == flags
+        }
+    }
+
+    func matches(
+        lease: QWA8QuantLease?,
+        xBuffer: ObjectIdentifier, xOffset: Int, rows: Int, k: Int,
+        granularity: QWA8Granularity, flags: UInt32
+    ) -> Bool {
+        guard let lease else { return false }
+        return lock.withLock { state in
+            guard let active = state.activeTag, active == lease.tag else { return false }
+            return active.xBuffer == xBuffer && active.xOffset == xOffset
+                && active.rows == rows && active.k == k
+                && active.granularity == granularity && active.flags == flags
+        }
     }
 }
 
@@ -46,24 +98,37 @@ public struct QWW4A8Scratch: @unchecked Sendable {
     public let byteLength: Int
     private let tagBox = QWA8QuantTagBox()
 
+    @discardableResult
     public func recordQuantTag(
         xBuffer: any MTLBuffer, xOffset: Int, rows: Int, k: Int,
         granularity: QWA8Granularity, flags: UInt32 = 0
-    ) {
-        tagBox.record(QWA8QuantTag(
+    ) -> QWA8QuantLease {
+        tagBox.record(
             xBuffer: ObjectIdentifier(xBuffer), xOffset: xOffset,
             rows: rows, k: k, granularity: granularity, flags: flags
-        ))
+        )
     }
 
     public func matchesQuantTag(
         xBuffer: any MTLBuffer, xOffset: Int, rows: Int, k: Int,
         granularity: QWA8Granularity, flags: UInt32 = 0
     ) -> Bool {
-        tagBox.matches(QWA8QuantTag(
+        tagBox.matches(
             xBuffer: ObjectIdentifier(xBuffer), xOffset: xOffset,
             rows: rows, k: k, granularity: granularity, flags: flags
-        ))
+        )
+    }
+
+    public func matchesQuantLease(
+        _ lease: QWA8QuantLease?,
+        xBuffer: any MTLBuffer, xOffset: Int, rows: Int, k: Int,
+        granularity: QWA8Granularity, flags: UInt32 = 0
+    ) -> Bool {
+        tagBox.matches(
+            lease: lease,
+            xBuffer: ObjectIdentifier(xBuffer), xOffset: xOffset,
+            rows: rows, k: k, granularity: granularity, flags: flags
+        )
     }
 
     public func invalidateQuantTag() {

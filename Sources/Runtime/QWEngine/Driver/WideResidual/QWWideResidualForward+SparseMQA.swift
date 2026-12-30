@@ -140,12 +140,32 @@ extension QWWideResidualForward {
         enc.dispatchThreadgroups(MTLSize(width: t, height: 2, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
+        let usePolarIdx = session.mzfMode.usesPolarSidecars && pSMQAMZFIdxKNormPack != nil
+        let smqaCoarseSpec = QWIndexerCoarseSpec(
+            numIndexedLayers: max(1, session.primarySlot.smqaPools.count),
+            indexHeads: idxH,
+            indexDim: idxD,
+            usesPolarSidecars: usePolarIdx,
+            usesNAXFlat: usePolarIdx && pSMQAMZFIdxScoreNAXLM4 != nil,
+            usesZonoCone: false,
+            probeClusters: QWWideResidualSession.smqaEmeansProbeClusters,
+            candCap: QWWideResidualSession.smqaEmeansCandCap,
+            hardware: QWLSARooflineHardware(caps: hal.caps)
+        )
+        let canUseSMQAEmeans = useSparse && pool.emeansCentroids != nil && session.smqaEmeansScratch != nil
+            && idxD == 128 && idxH <= 4
+            && QWIndexerCoarseRoofline.shouldUseCoarseEmeans(
+                activePools: maxEndPos, flatBufferCap: session.smqaScoreStride,
+                spec: smqaCoarseSpec, rows: t
+            )
+        let preRotateQ = usePolarIdx && useSparse && !canUseSMQAEmeans && maxEndPos <= session.smqaScoreStride && idxD == 128 && idxH <= 4
         let wScale = Float(1.0 / Double(idxD * idxH).squareRoot())
         var iknp = SMQAIdxKNormParams(
-            T: UInt32(t), pos0: UInt32(posOffset), idxDim: UInt32(idxD), idxHeads: UInt32(idxH),
+            T: UInt32(t), pos0: UInt32(posOffset), idxDim: UInt32(idxD),
+            idxHeads: UInt32(idxH) | (preRotateQ ? 0x8000_0000 : 0),
             kStride: UInt32(idxD), wStride: useSparse ? UInt32(idxH) : 0, eps: smqa.indexNormEps, weightsScale: wScale
         )
-        enc.setComputePipelineState(pSMQAIdxKNorm)
+        enc.setComputePipelineState(usePolarIdx ? pSMQAMZFIdxKNormPack! : pSMQAIdxKNorm)
         enc.setBuffer(session.smqaIdxKBuf, offset: 0, index: 0)
         enc.setBuffer(session.smqaIdxWRawBuf, offset: 0, index: 1)
         enc.setBuffer(weight.idxKNormW.buffer, offset: weight.idxKNormW.offset, index: 2)
@@ -154,45 +174,101 @@ extension QWWideResidualForward {
         enc.setBuffer(session.primarySlot.pageTableBuf, offset: 0, index: 5)
         enc.setBuffer(session.smqaIdxWBuf, offset: 0, index: 6)
         enc.setBytes(&iknp, length: MemoryLayout<SMQAIdxKNormParams>.stride, index: 7)
+        if usePolarIdx {
+            enc.setBuffer(session.smqaIdxQBuf, offset: 0, index: 8)
+        }
         enc.dispatchThreadgroups(MTLSize(width: t, height: 1, depth: 1),
-                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                                 threadsPerThreadgroup: MTLSize(width: usePolarIdx ? 128 : 256, height: 1, depth: 1))
         enc.memoryBarrier(scope: .buffers)
 
         let listStride = min(session.capacity, max(smqa.indexTopK, 256))
+        pool.clampWatermark(pos0: posOffset)
         if useSparse {
-            let chunkMax = session.idxScoreChunkT
-            let canTiledScore = idxH <= 4 && idxD <= 128 && idxD % 4 == 0
-            let strideScores = max(1, maxEndPos)
-            var t0 = 0
-            while t0 < t {
-                let cT = min(chunkMax, t - t0)
-                let endValid = posOffset + t0 + cT
-                var sp = SMQAIdxScoreParams(
-                    T: UInt32(cT), pos0: UInt32(posOffset + t0), idxDim: UInt32(idxD),
-                    idxHeads: UInt32(idxH), topK: UInt32(smqa.indexTopK),
-                    scoreStride: UInt32(strideScores), listStride: UInt32(listStride)
+            let usedEmeans = canUseSMQAEmeans
+                && encodeSMQAEmeansSelection(
+                    enc, pool: pool, t: t, posOffset: posOffset,
+                    idxH: idxH, idxD: idxD, topK: smqa.indexTopK,
+                    listStride: listStride, usePolarIdx: usePolarIdx
                 )
-                let useTiled = canTiledScore && cT >= 4
-                enc.setComputePipelineState(useTiled ? pSMQAIdxScoreTiled : pSMQAIdxScore)
-                enc.setBuffer(session.smqaIdxQBuf, offset: t0 * idxH * idxD * 2, index: 0)
-                enc.setBuffer(session.smqaIdxWBuf, offset: t0 * idxH * 4, index: 1)
-                enc.setBuffer(pool.idxKPool, offset: 0, index: 2)
-                enc.setBuffer(session.primarySlot.pageTableBuf, offset: 0, index: 3)
-                enc.setBuffer(session.smqaIdxScoreBuf, offset: 0, index: 4)
-                enc.setBytes(&sp, length: MemoryLayout<SMQAIdxScoreParams>.stride, index: 5)
-                enc.dispatchThreadgroups(MTLSize(width: (endValid + 7) / 8, height: useTiled ? (cT + 3) / 4 : cT, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                enc.memoryBarrier(scope: .buffers)
+            if !usedEmeans {
+                let chunkMax = session.idxScoreChunkT
+                let canTiledScore = idxH <= 4 && idxD <= 128 && idxD % 4 == 0
+                let strideScores = min(session.smqaScoreStride, max(1, maxEndPos))
+                var t0 = 0
+                while t0 < t {
+                    let cT = min(chunkMax, t - t0)
+                    let endValid = posOffset + t0 + cT
+                    var sp = SMQAIdxScoreParams(
+                        T: UInt32(cT), pos0: UInt32(posOffset + t0), idxDim: UInt32(idxD),
+                        idxHeads: UInt32(idxH) | (preRotateQ ? 0x8000_0000 : 0), topK: UInt32(smqa.indexTopK),
+                        scoreStride: UInt32(strideScores), listStride: UInt32(listStride)
+                    )
+                    if usePolarIdx, let naxScore = pSMQAMZFIdxScoreNAXLM4 {
+                        enc.setComputePipelineState(naxScore)
+                        enc.setBuffer(session.smqaIdxQBuf, offset: t0 * idxH * idxD * 2, index: 0)
+                        enc.setBuffer(session.smqaIdxWBuf, offset: t0 * idxH * 4, index: 1)
+                        enc.setBuffer(pool.idxKPool, offset: 0, index: 2)
+                        enc.setBuffer(session.primarySlot.pageTableBuf, offset: 0, index: 3)
+                        enc.setBuffer(session.smqaIdxScoreBuf, offset: 0, index: 4)
+                        enc.setBytes(&sp, length: MemoryLayout<SMQAIdxScoreParams>.stride, index: 5)
+                        enc.dispatchThreadgroups(MTLSize(width: (endValid + 63) / 64, height: (cT + 3) / 4, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                    } else if usePolarIdx, let lm4Score = pSMQAMZFIdxScoreLM4 {
+                        enc.setComputePipelineState(lm4Score)
+                        enc.setBuffer(session.smqaIdxQBuf, offset: t0 * idxH * idxD * 2, index: 0)
+                        enc.setBuffer(session.smqaIdxWBuf, offset: t0 * idxH * 4, index: 1)
+                        enc.setBuffer(pool.idxKPool, offset: 0, index: 2)
+                        enc.setBuffer(session.primarySlot.pageTableBuf, offset: 0, index: 3)
+                        enc.setBuffer(session.smqaIdxScoreBuf, offset: 0, index: 4)
+                        enc.setBytes(&sp, length: MemoryLayout<SMQAIdxScoreParams>.stride, index: 5)
+                        enc.dispatchThreadgroups(MTLSize(width: (endValid + 31) / 32, height: (cT + 3) / 4, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                    } else {
+                        let useTiled = canTiledScore && cT >= 4
+                        enc.setComputePipelineState(useTiled ? pSMQAIdxScoreTiled : pSMQAIdxScore)
+                        enc.setBuffer(session.smqaIdxQBuf, offset: t0 * idxH * idxD * 2, index: 0)
+                        enc.setBuffer(session.smqaIdxWBuf, offset: t0 * idxH * 4, index: 1)
+                        enc.setBuffer(pool.idxKPool, offset: 0, index: 2)
+                        enc.setBuffer(session.primarySlot.pageTableBuf, offset: 0, index: 3)
+                        enc.setBuffer(session.smqaIdxScoreBuf, offset: 0, index: 4)
+                        enc.setBytes(&sp, length: MemoryLayout<SMQAIdxScoreParams>.stride, index: 5)
+                        enc.dispatchThreadgroups(MTLSize(width: (endValid + 7) / 8, height: useTiled ? (cT + 3) / 4 : cT, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    }
+                    enc.memoryBarrier(scope: .buffers)
 
-                enc.setComputePipelineState(pSMQAIdxSelect)
-                enc.setBuffer(session.smqaIdxScoreBuf, offset: 0, index: 0)
-                enc.setBuffer(session.smqaIdxTopKBuf, offset: t0 * listStride * 4, index: 1)
-                enc.setBuffer(session.smqaIdxCountsBuf, offset: t0 * 4, index: 2)
-                enc.setBytes(&sp, length: MemoryLayout<SMQAIdxScoreParams>.stride, index: 3)
-                enc.dispatchThreadgroups(MTLSize(width: cT, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-                enc.memoryBarrier(scope: .buffers)
-                t0 += cT
+                    let minValidLen = posOffset + t0 + 1
+                    if cT <= 8 && smqa.indexTopK > 0 && smqa.indexTopK <= 2048
+                        && minValidLen >= max(8_192, 12 * smqa.indexTopK) {
+                        enc.setComputePipelineState(pSMQAMZFTopKPart)
+                        enc.setBuffer(session.smqaIdxScoreBuf, offset: 0, index: 0)
+                        enc.setBuffer(session.smqaTopKPartScoresBuf, offset: 0, index: 1)
+                        enc.setBuffer(session.smqaTopKPartIdxBuf, offset: 0, index: 2)
+                        enc.setBytes(&sp, length: MemoryLayout<SMQAIdxScoreParams>.stride, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: 8, height: cT, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                        enc.memoryBarrier(scope: .buffers)
+
+                        enc.setComputePipelineState(pSMQAMZFTopKMerge)
+                        enc.setBuffer(session.smqaTopKPartScoresBuf, offset: 0, index: 0)
+                        enc.setBuffer(session.smqaTopKPartIdxBuf, offset: 0, index: 1)
+                        enc.setBuffer(session.smqaIdxTopKBuf, offset: t0 * listStride * 4, index: 2)
+                        enc.setBuffer(session.smqaIdxCountsBuf, offset: t0 * 4, index: 3)
+                        enc.setBytes(&sp, length: MemoryLayout<SMQAIdxScoreParams>.stride, index: 4)
+                        enc.dispatchThreadgroups(MTLSize(width: cT, height: 1, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    } else {
+                        enc.setComputePipelineState(pSMQAIdxSelect)
+                        enc.setBuffer(session.smqaIdxScoreBuf, offset: 0, index: 0)
+                        enc.setBuffer(session.smqaIdxTopKBuf, offset: t0 * listStride * 4, index: 1)
+                        enc.setBuffer(session.smqaIdxCountsBuf, offset: t0 * 4, index: 2)
+                        enc.setBytes(&sp, length: MemoryLayout<SMQAIdxScoreParams>.stride, index: 3)
+                        enc.dispatchThreadgroups(MTLSize(width: cT, height: 1, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    }
+                    enc.memoryBarrier(scope: .buffers)
+                    t0 += cT
+                }
             }
         }
 
@@ -253,5 +329,162 @@ extension QWWideResidualForward {
             xRotF16: session.smqaAttnOutBuf, xRawBF16: session.denseInterBuf,
             yBF16: session.updABuf, m: t
         )
+    }
+
+    private func encodeSMQAEmeansSelection(
+        _ enc: any MTLComputeCommandEncoder,
+        pool: WRKVPool,
+        t: Int,
+        posOffset: Int,
+        idxH: Int,
+        idxD: Int,
+        topK: Int,
+        listStride: Int,
+        usePolarIdx: Bool
+    ) -> Bool {
+        guard idxD == 128, idxH > 0, idxH <= 4,
+              let eScratch = session.smqaEmeansScratch,
+              let centBuf = pool.emeansCentroids,
+              let memBuf = pool.emeansMembers,
+              let spanBuf = pool.emeansSpans,
+              let pStage = pSMQAEmeansStageMacros,
+              let pCoarse = pSMQAEmeansScoreCoarse,
+              let pCands = pSMQAEmeansScoreCands,
+              let pFallback = pSMQAEmeansFlatFallback,
+              let pipes = pSMQAEmeansPipes else {
+            return false
+        }
+        let probe = QWWideResidualSession.smqaEmeansProbeClusters
+        let totalBg = QWCoarsePoolIndex.batchGeometry(
+            pos0: posOffset, units: t, budgetBlocks: topK,
+            windowBlocks: 0, hasSink: false, writeCount: true,
+            probeClusters: probe, poolShift: 0)
+        guard totalBg.shouldPrune else { return false }
+
+        let targetMacros = min(pool.maxEmeansMacros, max(0, totalBg.numMacros))
+        let prevMacros = pool.watermarkBox.clusteredMacros
+        if targetMacros > prevMacros {
+            let stageCapMacros = max(1, session.smqaIdxScoreBuf.length / (1024 * 128 * 2))
+            let isPolarU: UInt32 = usePolarIdx ? 1 : 0
+            var m0 = prevMacros
+            while m0 < targetMacros {
+                let chunkM = min(stageCapMacros, targetMacros - m0)
+                var stPrm = SIMD4<UInt32>(UInt32(m0), UInt32(chunkM), isPolarU, 128)
+                enc.setComputePipelineState(pStage)
+                enc.setBuffer(pool.idxKPool, offset: 0, index: 0)
+                enc.setBuffer(session.primarySlot.pageTableBuf, offset: 0, index: 1)
+                enc.setBuffer(session.smqaIdxScoreBuf, offset: 0, index: 2)
+                enc.setBytes(&stPrm, length: 16, index: 3)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: 4, height: chunkM, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.memoryBarrier(scope: .buffers)
+
+                var startZero: UInt32 = 0
+                var countU = UInt32(chunkM)
+                var dimU: UInt32 = 128
+                enc.setComputePipelineState(pipes.cluster1024)
+                enc.setBuffer(session.smqaIdxScoreBuf, offset: 0, index: 0)
+                enc.setBuffer(centBuf, offset: m0 * 64 * 128 * 2, index: 1)
+                enc.setBuffer(memBuf, offset: m0 * 1024 * 2, index: 2)
+                enc.setBuffer(spanBuf, offset: m0 * 64 * 4, index: 3)
+                enc.setBytes(&startZero, length: 4, index: 4)
+                enc.setBytes(&countU, length: 4, index: 5)
+                enc.setBytes(&dimU, length: 4, index: 6)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: chunkM, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.memoryBarrier(scope: .buffers)
+                m0 += chunkM
+            }
+            pool.watermarkBox.clusteredMacros = targetMacros
+        }
+
+        let csr = QWCoarsePoolIndex.LayerCSR(
+            centroids: QWTensorValue(region: QWMRegion(buffer: centBuf, base: 0, length: centBuf.length), offset: 0,
+                                     shape: QWTensorShape([pool.maxEmeansMacros * 64, 128], .f16)),
+            memberPools: QWTensorValue(region: QWMRegion(buffer: memBuf, base: 0, length: memBuf.length), offset: 0,
+                                       shape: QWTensorShape([pool.maxEmeansMacros * 512], .i32)),
+            clusterSpans: QWTensorValue(region: QWMRegion(buffer: spanBuf, base: 0, length: spanBuf.length), offset: 0,
+                                        shape: QWTensorShape([pool.maxEmeansMacros * 64], .i32)),
+            maxMacros: pool.maxEmeansMacros
+        )
+        let plen = MemoryLayout<QWCoarsePoolIndex.SelectParams>.stride
+        let tpg256 = MTLSize(width: 256, height: 1, depth: 1)
+        let polarFlag: UInt32 = usePolarIdx ? 0x80 : 0
+        var r0 = 0
+        while r0 < t {
+            let subT = min(eScratch.maxBatchRows, t - r0)
+            let bg = QWCoarsePoolIndex.batchGeometry(
+                pos0: posOffset + r0, units: subT, budgetBlocks: topK,
+                windowBlocks: 0, hasSink: false, writeCount: true,
+                probeClusters: probe, poolShift: 0)
+            let shouldPrune = bg.shouldPrune
+            var ePrm = QWCoarsePoolIndex.SelectParams(
+                T: subT, pos0: posOffset + r0, indexDim: 128, budgetBlocks: topK,
+                windowBlocks: 0, hasSink: false, writeCount: true, listStride: listStride,
+                rowStep: 1, maxRow: subT, clusterStride: eScratch.clusterStride,
+                probeClusters: shouldPrune ? probe : 0, candCap: eScratch.candCap,
+                qChannels: 0, idxHeads: idxH, poolShift: 0, polarRmsByteOff: 0,
+                flags: polarFlag)
+            if shouldPrune && bg.numClusters > 0 {
+                enc.setComputePipelineState(pCoarse)
+                enc.setBuffer(session.smqaIdxQBuf, offset: r0 * idxH * idxD * 2, index: 0)
+                enc.setBuffer(session.smqaIdxWBuf, offset: r0 * idxH * 4, index: 1)
+                csr.centroids.bind(enc, index: 2)
+                csr.clusterSpans.bind(enc, index: 3)
+                eScratch.cScore.bind(enc, index: 4)
+                eScratch.uHist.bind(enc, index: 5)
+                enc.setBytes(&ePrm, length: plen, index: 6)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: (bg.numClusters + 255) / 256, height: subT, depth: 1),
+                    threadsPerThreadgroup: tpg256)
+                enc.memoryBarrier(scope: .buffers)
+            }
+            let listTV = QWTensorValue(
+                region: QWMRegion(buffer: session.smqaIdxTopKBuf, base: 0, length: session.smqaIdxTopKBuf.length),
+                offset: r0 * listStride * 4,
+                shape: QWTensorShape([subT, listStride], .i32))
+            let cntTV = QWTensorValue(
+                region: QWMRegion(buffer: session.smqaIdxCountsBuf, base: 0, length: session.smqaIdxCountsBuf.length),
+                offset: r0 * 4,
+                shape: QWTensorShape([subT], .i32))
+            QWCoarsePoolIndex.encodeHistCollectScoreFinalize(
+                enc, pipelines: pipes, csr: csr, scratch: eScratch,
+                blockList: listTV, blockCount: cntTV, params: &ePrm,
+                numClusters: shouldPrune ? bg.numClusters : 0, maxMiddlePools: bg.middleEnd,
+                encodeScoreCands: { enc, maxCand, prm in
+                    enc.setComputePipelineState(pCands)
+                    enc.setBuffer(session.smqaIdxQBuf, offset: r0 * idxH * idxD * 2, index: 0)
+                    enc.setBuffer(session.smqaIdxWBuf, offset: r0 * idxH * 4, index: 1)
+                    enc.setBuffer(pool.idxKPool, offset: 0, index: 2)
+                    enc.setBuffer(session.primarySlot.pageTableBuf, offset: 0, index: 3)
+                    eScratch.candState.bind(enc, index: 4)
+                    eScratch.candPools.bind(enc, index: 5)
+                    eScratch.candU.bind(enc, index: 6)
+                    enc.setBytes(&prm, length: plen, index: 7)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: (maxCand + 7) / 8, height: subT, depth: 1),
+                        threadsPerThreadgroup: tpg256)
+                },
+                encodeFlatFallback: { enc, prm in
+                    enc.setComputePipelineState(pFallback)
+                    enc.setBuffer(session.smqaIdxQBuf, offset: r0 * idxH * idxD * 2, index: 0)
+                    enc.setBuffer(session.smqaIdxWBuf, offset: r0 * idxH * 4, index: 1)
+                    enc.setBuffer(pool.idxKPool, offset: 0, index: 2)
+                    enc.setBuffer(session.primarySlot.pageTableBuf, offset: 0, index: 3)
+                    eScratch.candState.bind(enc, index: 4)
+                    listTV.bind(enc, index: 5)
+                    cntTV.bind(enc, index: 6)
+                    enc.setBytes(&prm, length: plen, index: 7)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: subT, height: 1, depth: 1),
+                        threadsPerThreadgroup: tpg256)
+                }
+            )
+            enc.memoryBarrier(scope: .buffers)
+            r0 += subT
+        }
+        return true
     }
 }

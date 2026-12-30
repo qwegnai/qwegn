@@ -1,5 +1,6 @@
 // qwgemm_moe_shvq_f32.metal — Routed MoE f32 gate/up and down+shared-combine
-// kernels for SHVQ{1,15,2,3,4}_G{32,64,128,256}.
+// kernels for SHVQ{1,15,2,3}_G{32,64,128,256}. (SHVQ4 lives in qwgemm_moe_shvq4_f32.metal
+// with QW_SHVQ_ROUTED_DIRECT_LUT for <= 32 KiB AGX constant-cache isolation.)
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "qw_quant_traits_shvq.metalh"
@@ -70,7 +71,3 @@ QW_SHVQ_MOE_F32_KERNELS(3, 32)
 QW_SHVQ_MOE_F32_KERNELS(3, 64)
 QW_SHVQ_MOE_F32_KERNELS(3, 128)
 QW_SHVQ_MOE_F32_KERNELS(3, 256)
-QW_SHVQ_MOE_F32_KERNELS(4, 32)
-QW_SHVQ_MOE_F32_KERNELS(4, 64)
-QW_SHVQ_MOE_F32_KERNELS(4, 128)
-QW_SHVQ_MOE_F32_KERNELS(4, 256)

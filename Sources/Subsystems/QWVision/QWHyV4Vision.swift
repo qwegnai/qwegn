@@ -30,13 +30,20 @@ public struct QWHyV4VisionWeights: Sendable {
     public let projMid: Int
 
     public var residentBytes: Int {
-        var count = patchW.count + patchB.count + (posEmbed?.count ?? 0) + (imageNewline?.count ?? 0)
-            + projNormW.count + projFC1W.count + (projFC1B?.count ?? 0)
-            + projFC2W.count + (projFC2B?.count ?? 0)
+        var count: Int = patchW.count + patchB.count
+        count += posEmbed?.count ?? 0
+        count += imageNewline?.count ?? 0
+        count += projNormW.count + projFC1W.count
+        count += projFC1B?.count ?? 0
+        count += projFC2W.count
+        count += projFC2B?.count ?? 0
         for blk in layers {
-            count += blk.ln1G.count + blk.ln1B.count + blk.qkvW.count + blk.qkvB.count
-                + blk.oW.count + blk.oB.count + blk.ln2G.count + blk.ln2B.count
-                + blk.fc1W.count + blk.fc1B.count + blk.fc2W.count + blk.fc2B.count
+            count += blk.ln1G.count + blk.ln1B.count
+            count += blk.qkvW.count + blk.qkvB.count
+            count += blk.oW.count + blk.oB.count
+            count += blk.ln2G.count + blk.ln2B.count
+            count += blk.fc1W.count + blk.fc1B.count
+            count += blk.fc2W.count + blk.fc2B.count
         }
         return count * MemoryLayout<Float>.stride
     }

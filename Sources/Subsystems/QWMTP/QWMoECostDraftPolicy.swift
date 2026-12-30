@@ -7,6 +7,9 @@ public struct QWMoECostDraftPolicy: Sendable {
     public let numExperts: Int
     public let expertsPerTok: Int
     public let rawExpertsPerTok: Int
+    public let denseBits: Double
+    public let expertBits: Double
+    public let headBits: Double
     public let denseBytesPerStep: Double
     public let trunkBytesPerStep: Double
     public let headBytesPerStep: Double
@@ -21,6 +24,12 @@ public struct QWMoECostDraftPolicy: Sendable {
     public let kvHeads: Int
     public let headDim: Int
     public let qsaPairwiseCapable: Bool
+    public let denseMaxPairRows: Int
+    public let headMaxPairRows: Int
+    public let residentExpertsPerLayer: Int?
+    public let coldStagingSlots: Int?
+    public let coldMissCostMultiplier: Double
+    public private(set) var emaColdMissRate: Double?
     public let confidenceCalibration: Double
     public private(set) var emaAcceptFraction: Double = 0.45
     public private(set) var emaFullWindowRate: Double = 0.0
@@ -47,6 +56,31 @@ public struct QWMoECostDraftPolicy: Sendable {
         return 0.55
     }
 
+    /// Default NVMe-vs-UMA cold expert miss cost multiplier (overridable via `QW_MOE_COLD_MISS_MULTIPLIER`).
+    public static var defaultColdMissCostMultiplier: Double {
+        if let raw = ProcessInfo.processInfo.environment["QW_MOE_COLD_MISS_MULTIPLIER"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           let val = Double(raw),
+           val.isFinite, val >= 1.0 {
+            return min(val, 256.0)
+        }
+        return 18.5
+    }
+
+    /// True when partial expert residency requires cold NVMe/SSD staging during MoE verify passes.
+    public var isColdStreaming: Bool {
+        guard let res = residentExpertsPerLayer, numExperts > 0 else { return false }
+        return res < numExperts
+    }
+
+    /// Active smoothed cold-miss probability in `[0, 1]` (`0` when all experts are resident in UMA).
+    public var activeColdMissRate: Double {
+        guard isColdStreaming, let res = residentExpertsPerLayer, numExperts > 0 else { return 0.0 }
+        let prior = min(1.0, max(0.0, 1.0 - Double(res) / Double(numExperts)))
+        guard let ema = emaColdMissRate, ema.isFinite else { return prior }
+        return min(1.0, max(0.0, ema))
+    }
+
     public var isApplicable: Bool {
         !envDisabled && !fixedWindow && rawExpertsPerTok > 0 && numExperts > expertsPerTok && expertBytesPerUnique > 0
     }
@@ -56,7 +90,13 @@ public struct QWMoECostDraftPolicy: Sendable {
         effectiveLayerVisits: Int? = nil,
         denseBits: Double = 4.5,
         expertBits: Double = 3.5,
+        headBits: Double? = nil,
         draftOverheadBytes: Double = 320_000_000.0,
+        denseMaxPairRows: Int = 16,
+        headMaxPairRows: Int? = nil,
+        residentExpertsPerLayer: Int? = nil,
+        coldStagingSlots: Int? = nil,
+        coldMissCostMultiplier: Double? = nil,
         routingCorrelation: Double? = nil,
         envDisabled: Bool? = nil,
         fixedWindow: Bool = QWAdaptiveDraftPolicy.fixedWindow
@@ -68,6 +108,11 @@ public struct QWMoECostDraftPolicy: Sendable {
         self.expertsPerTok = max(1, rawK)
         let tB = max(1.0, denseBits) / 8.0
         let eB = max(1.0, expertBits) / 8.0
+        let resolvedHeadBits = headBits ?? denseBits
+        let hB = max(1.0, resolvedHeadBits) / 8.0
+        self.denseBits = max(1.0, denseBits)
+        self.expertBits = max(1.0, expertBits)
+        self.headBits = max(1.0, resolvedHeadBits)
         let planCount = max(1, geometry.executionPlan.count)
         let visits = max(1, effectiveLayerVisits ?? planCount)
         let visitScale = Double(visits) / Double(planCount)
@@ -89,7 +134,7 @@ public struct QWMoECostDraftPolicy: Sendable {
             && (geometry.qHeads / kvH) <= 8
             && self.indexerCompress == 4
             && (self.qsaBudgetTokens / self.indexerCompress) == 512
-        let headBytes = Double(max(0, geometry.vocab)) * Double(max(1, geometry.hidden)) * tB
+        let headBytes = Double(max(0, geometry.vocab)) * Double(max(1, geometry.hidden)) * hB
         let trunkBytes = trunkParams * visitScale * tB
         self.trunkBytesPerStep = trunkBytes
         self.headBytesPerStep = headBytes
@@ -101,6 +146,16 @@ public struct QWMoECostDraftPolicy: Sendable {
             self.expertBytesPerUnique = 0.0
         }
         self.draftOverheadBytes = max(0.0, draftOverheadBytes)
+        self.denseMaxPairRows = max(1, denseMaxPairRows)
+        self.headMaxPairRows = max(1, headMaxPairRows ?? min(8, max(1, denseMaxPairRows)))
+        let normRes: Int? = residentExpertsPerLayer.flatMap { r in
+            (r >= 0 && rawE > 0 && r < rawE) ? r : nil
+        }
+        self.residentExpertsPerLayer = normRes
+        self.coldStagingSlots = (normRes != nil) ? coldStagingSlots.flatMap({ $0 > 0 ? $0 : nil }) : nil
+        let rawMult = coldMissCostMultiplier ?? Self.defaultColdMissCostMultiplier
+        self.coldMissCostMultiplier = (rawMult.isFinite && rawMult >= 1.0) ? rawMult : Self.defaultColdMissCostMultiplier
+        self.emaColdMissRate = normRes.map { min(1.0, max(0.0, 1.0 - Double($0) / Double(rawE))) }
         self.confidenceCalibration = 1.0
         self.emaAcceptFraction = 0.45
         self.emaFullWindowRate = 0.0
@@ -151,6 +206,10 @@ public struct QWMoECostDraftPolicy: Sendable {
             } else if geometry.intermediate > 0 {
                 trunkParams += 3.0 * h * Double(geometry.intermediate)
             }
+            if let hc = geometry.descriptor.hcCount, hc > 1 {
+                let hcR = geometry.descriptor.hcLowrank ?? 320
+                trunkParams += 4.0 * Double(hc) * h * Double(hcR)
+            }
         }
         return (trunkParams, moeLayers)
     }
@@ -175,14 +234,28 @@ public struct QWMoECostDraftPolicy: Sendable {
         kvBytesPerElem: Double = 0.5,
         qsaPairwiseShared: Bool = false,
         qsaClusterActive: Bool? = nil,
-        denseMaxPairRows: Int = 16
+        denseMaxPairRows: Int? = nil
     ) -> Double {
         let rows = max(1, m)
         let rowScale = 1.0 + 0.015 * Double(rows - 1)
-        let pairCap = max(1, denseMaxPairRows)
+        let pairCap = max(1, denseMaxPairRows ?? self.denseMaxPairRows)
+        let headCap = max(1, self.headMaxPairRows)
         let densePasses = Double((rows + pairCap - 1) / pairCap)
-        let denseCost = (trunkBytesPerStep * densePasses + headBytesPerStep) * rowScale
-        let base = denseCost + expertBytesPerUnique * expectedUniqueExperts(verifyRows: rows)
+        let headPasses = Double((rows + headCap - 1) / headCap)
+        let denseCost = (trunkBytesPerStep * densePasses + headBytesPerStep * headPasses) * rowScale
+        let uniqueExperts = expectedUniqueExperts(verifyRows: rows)
+        let base: Double
+        if isColdStreaming {
+            let coldPenalty = 1.0 + activeColdMissRate * max(0.0, coldMissCostMultiplier - 1.0)
+            // Crossing stagingSlots disables overlapped ColdEventPipeline and forces synchronous multi-span stalls.
+            let syncCliff: Double = {
+                guard let slots = coldStagingSlots, rows * expertsPerTok > slots else { return 1.0 }
+                return 1.5
+            }()
+            base = denseCost + expertBytesPerUnique * uniqueExperts * coldPenalty * syncCliff
+        } else {
+            base = denseCost + expertBytesPerUnique * uniqueExperts
+        }
         guard hasQSAIndexer, fullAttnLayers > 0, contextPosition > qsaBudgetTokens else {
             return base
         }
@@ -218,7 +291,7 @@ public struct QWMoECostDraftPolicy: Sendable {
         kvBytesPerElem: Double = 0.5,
         qsaPairwiseShared: Bool = false,
         qsaClusterActive: Bool? = nil,
-        denseMaxPairRows: Int = 16
+        denseMaxPairRows: Int? = nil
     ) -> Int {
         let maxD = draftProbs.count
         guard maxD > 0 else { return 0 }
@@ -239,7 +312,8 @@ public struct QWMoECostDraftPolicy: Sendable {
                 expectedTokens += survival
             }
             if k >= kLo {
-                let cost = max(1.0, baseOverhead + verifyCostBytes(
+                let overhead = (k == 0) ? 0.0 : baseOverhead
+                let cost = max(1.0, overhead + verifyCostBytes(
                     verifyRows: 1 + k,
                     contextPosition: contextPosition,
                     kvBytesPerElem: kvBytesPerElem,
@@ -260,14 +334,17 @@ public struct QWMoECostDraftPolicy: Sendable {
     public static func top1ProbabilityFromTopKLogits(
         _ logits: UnsafePointer<Float>,
         count: Int,
-        softcap: Float = 0.0
+        softcap: Float = 0.0,
+        logitScale: Float = 1.0
     ) -> Float {
         guard count > 0 else { return 0.5 }
         var maxV: Float = -Float.greatestFiniteMagnitude
         for i in 0..<count {
             var v = logits[i]
             if !v.isFinite { continue }
+            if logitScale != 1.0 { v *= logitScale }
             if softcap > 0 { v = softcap * tanh(max(-15.0, min(15.0, v / softcap))) }
+            if !v.isFinite { continue }
             if v > maxV { maxV = v }
         }
         guard maxV.isFinite else { return 0.5 }
@@ -275,7 +352,9 @@ public struct QWMoECostDraftPolicy: Sendable {
         for i in 0..<count {
             var v = logits[i]
             if !v.isFinite { continue }
+            if logitScale != 1.0 { v *= logitScale }
             if softcap > 0 { v = softcap * tanh(max(-15.0, min(15.0, v / softcap))) }
+            if !v.isFinite { continue }
             sumExp += exp(v - maxV)
         }
         guard sumExp > 0 else { return 0.5 }
@@ -284,7 +363,17 @@ public struct QWMoECostDraftPolicy: Sendable {
     }
 
     /// Updates online calibration scalar and unbiased right-censored geometric survival rate.
-    public mutating func observe(draftProbs: [Float], verifiedDrafts: Int, accepted: Int) {
+    public mutating func observe(
+        draftProbs: [Float],
+        verifiedDrafts: Int,
+        accepted: Int,
+        contextPosition: Int = 0,
+        kvBytesPerElem: Double = 0.5,
+        qsaPairwiseShared: Bool = false,
+        qsaClusterActive: Bool? = nil,
+        denseMaxPairRows: Int? = nil,
+        observedColdMissRate: Double? = nil
+    ) {
         guard verifiedDrafts > 0 else { return }
         let clampedAcc = min(max(0, accepted), verifiedDrafts)
         let trials = max(1, min(clampedAcc + 1, verifiedDrafts))
@@ -300,16 +389,39 @@ public struct QWMoECostDraftPolicy: Sendable {
             let obsFirst = clampedAcc > 0 ? 1.0 : 0.0
             let targetScale = min(1.15, max(0.35, obsFirst / predFirst))
             nextCalib = 0.90 * confidenceCalibration + 0.10 * targetScale
-            let kExact = optimalDraftCount(draftProbs: draftProbs, minDrafts: 1)
-            let wantedFull = (kExact >= verifiedDrafts && clampedAcc + 1 >= verifiedDrafts) ? 1.0 : 0.0
+            let kExact = optimalDraftCount(
+                draftProbs: draftProbs,
+                minDrafts: 1,
+                contextPosition: contextPosition,
+                kvBytesPerElem: kvBytesPerElem,
+                qsaPairwiseShared: qsaPairwiseShared,
+                qsaClusterActive: qsaClusterActive,
+                denseMaxPairRows: denseMaxPairRows
+            )
+            let acceptedFull = (verifiedDrafts >= 2)
+                ? (clampedAcc + 1 >= verifiedDrafts)
+                : (clampedAcc == verifiedDrafts)
+            let wantedFull = (kExact >= verifiedDrafts && acceptedFull) ? 1.0 : 0.0
             nextFullRate = 0.78 * emaFullWindowRate + 0.22 * wantedFull
         } else {
             let wantedFull = (clampedAcc == verifiedDrafts) ? 1.0 : 0.0
             nextFullRate = 0.78 * emaFullWindowRate + 0.22 * wantedFull
         }
+        let nextColdMissRate: Double? = {
+            guard isColdStreaming else { return nil }
+            let cur = activeColdMissRate
+            guard let obs = observedColdMissRate, obs.isFinite else { return cur }
+            let clamped = min(1.0, max(0.0, obs))
+            return 0.85 * cur + 0.15 * clamped
+        }()
         self = Self(
             copying: self,
             draftOverheadBytes: draftOverheadBytes,
+            denseMaxPairRows: self.denseMaxPairRows,
+            residentExpertsPerLayer: residentExpertsPerLayer,
+            coldStagingSlots: coldStagingSlots,
+            coldMissCostMultiplier: coldMissCostMultiplier,
+            emaColdMissRate: nextColdMissRate,
             confidenceCalibration: nextCalib,
             emaAcceptFraction: nextFrac,
             emaFullWindowRate: nextFullRate,
@@ -320,9 +432,17 @@ public struct QWMoECostDraftPolicy: Sendable {
 
     /// Resets online calibration scalar and survival rate to neutral.
     public mutating func reset() {
+        let priorCold: Double? = residentExpertsPerLayer.flatMap { r in
+            numExperts > 0 ? min(1.0, max(0.0, 1.0 - Double(r) / Double(numExperts))) : nil
+        }
         self = Self(
             copying: self,
             draftOverheadBytes: draftOverheadBytes,
+            denseMaxPairRows: self.denseMaxPairRows,
+            residentExpertsPerLayer: residentExpertsPerLayer,
+            coldStagingSlots: coldStagingSlots,
+            coldMissCostMultiplier: coldMissCostMultiplier,
+            emaColdMissRate: priorCold,
             confidenceCalibration: 1.0,
             emaAcceptFraction: 0.45,
             emaFullWindowRate: 0.0,
@@ -339,11 +459,11 @@ public struct QWMoECostDraftPolicy: Sendable {
         kvBytesPerElem: Double = 0.5,
         qsaPairwiseShared: Bool = false,
         qsaClusterActive: Bool? = nil,
-        denseMaxPairRows: Int = 16
+        denseMaxPairRows: Int? = nil
     ) -> Int {
         guard maxDrafts > 0 else { return 0 }
         guard isApplicable else { return maxDrafts }
-        let safeMin = min(maxDrafts, max(1, minDrafts))
+        let safeMin = min(maxDrafts, max(0, minDrafts))
         let preCalibP = Float(min(0.98, max(0.08, emaStepSurvival / max(0.35, confidenceCalibration))))
         let syntheticProbs = [Float](repeating: preCalibP, count: maxDrafts)
         return optimalDraftCount(
@@ -361,40 +481,85 @@ public struct QWMoECostDraftPolicy: Sendable {
         ProcessInfo.processInfo.environment["QW_MOE_FUSED_1CB"]?
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "high"
 
-    /// True when single-CB fusion should execute without host drain (`high` default: sustained full-window regime; `always`: adaptive `kPred`).
-    public func shouldFuseFullWindow(
+    /// True when zero-drain single-CB fusion with adaptive `predictedOptimalDraftCount` should execute on UMA.
+    public func shouldFuseAdaptiveSingleCB(
         maxDrafts: Int,
         isStochastic: Bool = false,
         contextPosition: Int = 0,
         kvBytesPerElem: Double = 0.5,
         qsaPairwiseShared: Bool = false,
         qsaClusterActive: Bool? = nil,
-        denseMaxPairRows: Int = 16
+        denseMaxPairRows: Int? = nil
     ) -> Bool {
-        guard maxDrafts > 0 else { return false }
-        guard isApplicable else { return true }
         _ = isStochastic
+        guard maxDrafts > 0 else { return false }
+        if isColdStreaming { return false }
+        guard isApplicable else { return true }
         let mode = Self.envMoEFused1CBMode
         if mode == "0" || mode == "false" || mode == "off" { return false }
         if mode == "always" || mode == "1" || mode == "adaptive" { return true }
-        guard emaFullWindowRate >= 0.72 else { return false }
         let kPred = predictedOptimalDraftCount(
-            maxDrafts: maxDrafts,
-            minDrafts: 1,
-            contextPosition: contextPosition,
-            kvBytesPerElem: kvBytesPerElem,
-            qsaPairwiseShared: qsaPairwiseShared,
-            qsaClusterActive: qsaClusterActive,
-            denseMaxPairRows: denseMaxPairRows
+            maxDrafts: maxDrafts, minDrafts: 1, contextPosition: contextPosition,
+            kvBytesPerElem: kvBytesPerElem, qsaPairwiseShared: qsaPairwiseShared,
+            qsaClusterActive: qsaClusterActive, denseMaxPairRows: denseMaxPairRows
         )
-        return kPred >= maxDrafts
+        if kPred <= 5 { return true }
+        return emaFullWindowRate >= 0.72 && kPred >= maxDrafts
     }
 
-    /// Returns a copy with updated `draftOverheadBytes`, preserving geometry costs and online statistics.
-    public func withDraftOverheadBytes(_ bytes: Double) -> QWMoECostDraftPolicy {
-        Self(
+    /// Returns a copy with updated `draftOverheadBytes` (and optional BPWs / `denseMaxPairRows` / residency), preserving online statistics.
+    public func withDraftOverheadBytes(
+        _ bytes: Double,
+        denseBits: Double? = nil,
+        expertBits: Double? = nil,
+        headBits: Double? = nil,
+        denseMaxPairRows: Int? = nil,
+        headMaxPairRows: Int? = nil,
+        residentExpertsPerLayer: Int? = nil,
+        coldStagingSlots: Int? = nil,
+        coldMissCostMultiplier: Double? = nil,
+        clearResidency: Bool = false
+    ) -> QWMoECostDraftPolicy {
+        let nextRes: Int? = {
+            if clearResidency { return nil }
+            if let r = residentExpertsPerLayer {
+                return (r >= 0 && numExperts > 0 && r < numExperts) ? r : nil
+            }
+            return self.residentExpertsPerLayer
+        }()
+        let nextSlots: Int? = (nextRes != nil)
+            ? ((coldStagingSlots ?? self.coldStagingSlots).flatMap { $0 > 0 ? $0 : nil })
+            : nil
+        let nextMult = coldMissCostMultiplier.flatMap { ($0.isFinite && $0 >= 1.0) ? $0 : nil }
+            ?? self.coldMissCostMultiplier
+        let nextMiss: Double? = {
+            guard let r = nextRes, numExperts > 0 else { return nil }
+            if nextRes == self.residentExpertsPerLayer, let existing = self.emaColdMissRate {
+                return existing
+            }
+            return min(1.0, max(0.0, 1.0 - Double(r) / Double(numExperts)))
+        }()
+        let nextDenseBits = max(1.0, denseBits ?? self.denseBits)
+        let nextExpertBits = max(1.0, expertBits ?? self.expertBits)
+        let nextHeadBits = max(1.0, headBits ?? self.headBits)
+        let nextTrunkBytes = trunkBytesPerStep * (nextDenseBits / max(1.0, self.denseBits))
+        let nextHeadBytes = headBytesPerStep * (nextHeadBits / max(1.0, self.headBits))
+        let nextExpertBytes = expertBytesPerUnique * (nextExpertBits / max(1.0, self.expertBits))
+        return Self(
             copying: self,
+            denseBits: nextDenseBits,
+            expertBits: nextExpertBits,
+            headBits: nextHeadBits,
+            trunkBytesPerStep: nextTrunkBytes,
+            headBytesPerStep: nextHeadBytes,
+            expertBytesPerUnique: nextExpertBytes,
             draftOverheadBytes: max(0.0, bytes),
+            denseMaxPairRows: max(1, denseMaxPairRows ?? self.denseMaxPairRows),
+            headMaxPairRows: max(1, headMaxPairRows ?? self.headMaxPairRows),
+            residentExpertsPerLayer: nextRes,
+            coldStagingSlots: nextSlots,
+            coldMissCostMultiplier: nextMult,
+            emaColdMissRate: nextMiss,
             confidenceCalibration: confidenceCalibration,
             emaAcceptFraction: emaAcceptFraction,
             emaFullWindowRate: emaFullWindowRate,
@@ -405,7 +570,19 @@ public struct QWMoECostDraftPolicy: Sendable {
 
     private init(
         copying other: QWMoECostDraftPolicy,
+        denseBits: Double? = nil,
+        expertBits: Double? = nil,
+        headBits: Double? = nil,
+        trunkBytesPerStep: Double? = nil,
+        headBytesPerStep: Double? = nil,
+        expertBytesPerUnique: Double? = nil,
         draftOverheadBytes: Double,
+        denseMaxPairRows: Int,
+        headMaxPairRows: Int? = nil,
+        residentExpertsPerLayer: Int?,
+        coldStagingSlots: Int?,
+        coldMissCostMultiplier: Double,
+        emaColdMissRate: Double?,
         confidenceCalibration: Double,
         emaAcceptFraction: Double,
         emaFullWindowRate: Double,
@@ -415,10 +592,15 @@ public struct QWMoECostDraftPolicy: Sendable {
         self.numExperts = other.numExperts
         self.expertsPerTok = other.expertsPerTok
         self.rawExpertsPerTok = other.rawExpertsPerTok
-        self.denseBytesPerStep = other.denseBytesPerStep
-        self.trunkBytesPerStep = other.trunkBytesPerStep
-        self.headBytesPerStep = other.headBytesPerStep
-        self.expertBytesPerUnique = other.expertBytesPerUnique
+        let tb = trunkBytesPerStep ?? other.trunkBytesPerStep
+        let hb = headBytesPerStep ?? other.headBytesPerStep
+        self.denseBits = denseBits ?? other.denseBits
+        self.expertBits = expertBits ?? other.expertBits
+        self.headBits = headBits ?? other.headBits
+        self.trunkBytesPerStep = tb
+        self.headBytesPerStep = hb
+        self.denseBytesPerStep = tb + hb
+        self.expertBytesPerUnique = expertBytesPerUnique ?? other.expertBytesPerUnique
         self.draftOverheadBytes = draftOverheadBytes
         self.routingCorrelation = other.routingCorrelation
         self.fullAttnLayers = other.fullAttnLayers
@@ -429,6 +611,12 @@ public struct QWMoECostDraftPolicy: Sendable {
         self.kvHeads = other.kvHeads
         self.headDim = other.headDim
         self.qsaPairwiseCapable = other.qsaPairwiseCapable
+        self.denseMaxPairRows = max(1, denseMaxPairRows)
+        self.headMaxPairRows = max(1, headMaxPairRows ?? other.headMaxPairRows)
+        self.residentExpertsPerLayer = residentExpertsPerLayer
+        self.coldStagingSlots = coldStagingSlots
+        self.coldMissCostMultiplier = coldMissCostMultiplier
+        self.emaColdMissRate = emaColdMissRate
         self.confidenceCalibration = confidenceCalibration
         self.emaAcceptFraction = emaAcceptFraction
         self.emaFullWindowRate = emaFullWindowRate

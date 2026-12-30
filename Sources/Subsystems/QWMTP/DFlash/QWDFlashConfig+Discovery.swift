@@ -85,14 +85,11 @@ extension QWDFlashConfig {
     }
 
     internal static func stripQuantSuffixTokens(_ dirName: String) -> String {
-        let quantPrefixes = ["qwp", "fast", "shvq", "hq", "aq", "vq", "q4", "q8", "fp16", "bf16", "mxfp", "mixed", "nvfp"]
-        var parts = dirName.split(separator: "-").map(String.init)
-        while let last = parts.last?.lowercased(),
-              parts.count > 1,
-              quantPrefixes.contains(where: { last.hasPrefix($0) }) {
-            parts.removeLast()
-        }
-        return parts.joined(separator: "-")
+        QWModelRoot.stripQuantSuffixTokens(dirName)
+    }
+
+    internal static func stripTrailingRevisionSuffix(_ stem: String) -> String? {
+        QWModelRoot.stripTrailingRevisionSuffix(stem)
     }
 
     private static func resolveLocalNestedDrafter(
@@ -143,11 +140,14 @@ extension QWDFlashConfig {
         for target: QWModelDescriptor?,
         targetPackPath: String? = nil,
         modelsDirectory: URL = URL(fileURLWithPath: QWPaths.modelsDirectoryPath),
-        preferDSpine: Bool = false
+        preferDSpine: Bool = false,
+        requirePrefixMatch: Bool = false
     ) -> String {
         let local = resolveLocalNestedDrafter(targetPackPath: targetPackPath, target: target, preferDSpine: preferDSpine)
         if let nested = local.nestedMatch { return nested }
-        guard let target else { return preferDSpine ? defaultDSpinePackPath : defaultPackPath }
+        guard let target else {
+            return requirePrefixMatch ? "" : (preferDSpine ? defaultDSpinePackPath : defaultPackPath)
+        }
 
         let fm = FileManager.default
         var searchRoots: [URL] = []
@@ -157,9 +157,11 @@ extension QWDFlashConfig {
             searchRoots.append(modelsDirectory)
         }
 
-        var prefixDFlash: [String] = []
+        var exactPrefixDFlash: [String] = []
+        var revPrefixDFlash: [String] = []
         var dflashMatches: [String] = []
-        var prefixDSpine: [String] = []
+        var exactPrefixDSpine: [String] = []
+        var revPrefixDSpine: [String] = []
         var dspineMatches: [String] = []
         var seenPaths = Set<String>()
         for rootDir in searchRoots {
@@ -174,14 +176,19 @@ extension QWDFlashConfig {
                 let cfg = load(from: url, target: target)
                 guard Self.isCompatibleConfig(cfg, target: target) else { continue }
                 let lowerName = url.lastPathComponent.lowercased()
+                let revPfx = local.targetPrefixLower.flatMap(Self.stripTrailingRevisionSuffix)
                 if cfg.isDSpine {
                     if let pfx = local.targetPrefixLower, lowerName.hasPrefix(pfx + "-dspine") {
-                        prefixDSpine.append(url.path)
+                        exactPrefixDSpine.append(url.path)
+                    } else if let rPfx = revPfx, lowerName.hasPrefix(rPfx + "-dspine") {
+                        revPrefixDSpine.append(url.path)
                     } else {
                         dspineMatches.append(url.path)
                     }
                 } else if let pfx = local.targetPrefixLower, lowerName.hasPrefix(pfx + "-dflash2") {
-                    prefixDFlash.append(url.path)
+                    exactPrefixDFlash.append(url.path)
+                } else if let rPfx = revPfx, lowerName.hasPrefix(rPfx + "-dflash2") {
+                    revPrefixDFlash.append(url.path)
                 } else {
                     dflashMatches.append(url.path)
                 }
@@ -192,9 +199,16 @@ extension QWDFlashConfig {
             let rr = Self.drafterQuantPreferenceRank(rhs)
             return lr != rr ? lr > rr : lhs < rhs
         }
-        let orderedBuckets = preferDSpine
-            ? [prefixDSpine, dspineMatches, prefixDFlash, dflashMatches]
-            : [prefixDFlash, dflashMatches, prefixDSpine, dspineMatches]
+        let orderedBuckets: [[String]]
+        if requirePrefixMatch {
+            orderedBuckets = preferDSpine
+                ? [exactPrefixDSpine, revPrefixDSpine, exactPrefixDFlash, revPrefixDFlash]
+                : [exactPrefixDFlash, revPrefixDFlash, exactPrefixDSpine, revPrefixDSpine]
+        } else {
+            orderedBuckets = preferDSpine
+                ? [exactPrefixDSpine, revPrefixDSpine, dspineMatches, exactPrefixDFlash, revPrefixDFlash, dflashMatches]
+                : [exactPrefixDFlash, revPrefixDFlash, dflashMatches, exactPrefixDSpine, revPrefixDSpine, dspineMatches]
+        }
         for bucket in orderedBuckets {
             if let first = bucket.sorted(by: rankSort).first { return first }
         }

@@ -54,6 +54,17 @@ extension SettingsView {
                       targetModelName: draftSettings.modelName
                   ) {
             draftSettings.dflashDraftPackPath = match.packPath
+            let inferred = QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: match.packPath)
+            if draftSettings.mtpBackend != inferred.backend {
+                draftSettings.mtpBackend = inferred.backend
+            }
+            let profilePinnedDrafts = QWSettingsManager.shared
+                .loadProfile(forModel: draftSettings.modelName)?.values["mtpDrafts"] != nil
+            if !profilePinnedDrafts {
+                draftSettings.mtpDrafts = inferred.maxDrafts
+            } else if draftSettings.mtpDrafts > inferred.maxDrafts {
+                draftSettings.mtpDrafts = inferred.maxDrafts
+            }
         }
     }
 
@@ -91,6 +102,7 @@ extension SettingsView {
                 return
             }
             draftSettings.dflashDraftPackPath = path
+            syncDrafterBackendFromPack(path)
             telemetry.invalidateModelMetadataCache()
             refreshDiscoveredModels()
             validateModelAndDrafterOnSelection()
@@ -125,10 +137,13 @@ extension SettingsView {
                 validationErrorMessage = "Cannot select '\(baseName)': \(entry.reason ?? "not runnable")"
                 return
             }
-            draftSettings.modelPackPath = path
-            if !baseName.isEmpty {
-                draftSettings.modelName = baseName
-            }
+            let targetName = baseName.isEmpty ? draftSettings.modelName : baseName
+            let (effective, _) = QWSettingsManager.shared.effectiveSettings(
+                forModel: targetName,
+                packPath: path,
+                base: draftSettings
+            )
+            draftSettings = effective
             telemetry.invalidateModelMetadataCache()
             refreshDiscoveredModels()
             validateModelAndDrafterOnSelection()
@@ -453,45 +468,39 @@ extension SettingsView {
                 discoveredModels: discoveredModels,
                 discoveredDrafters: discoveredDrafterModels
             )
+            let prevDraftPack = draftSettings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let profilePinnedDrafts = QWSettingsManager.shared
+                .loadProfile(forModel: draftSettings.modelName)?.values["mtpDrafts"] != nil
             if !supportsDFlash && isExternalDrafterSelected {
                 draftSettings.mtpBackend = "variational"
             } else if isExternalDrafterSelected,
                       !Self.supportsExternalDrafter(
-                          backend: draftSettings.mtpBackend,
-                          for: draftSettings,
-                          descriptor: desc,
-                          discoveredModels: discoveredModels,
-                          discoveredDrafters: discoveredDrafterModels
-                      ),
-                      draftSettings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                draftSettings.reconcileStaleDrafterSelection(for: desc, drafters: discoveredDrafterModels)
+                          backend: draftSettings.mtpBackend, for: draftSettings, descriptor: desc,
+                          discoveredModels: discoveredModels, discoveredDrafters: discoveredDrafterModels
+                      ) {
+                draftSettings.reconcileStaleDrafterSelection(
+                    for: desc, drafters: discoveredDrafterModels, preserveExplicitDrafts: profilePinnedDrafts
+                )
             }
             if isExternalDrafterSelected,
                draftSettings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let match = QWServerSettings.resolveDefaultDrafterPack(
-                   for: desc,
-                   preferredBackend: draftSettings.mtpBackend,
-                   drafters: discoveredDrafterModels,
-                   targetModelName: draftSettings.modelName
+                   for: desc, preferredBackend: draftSettings.mtpBackend,
+                   drafters: discoveredDrafterModels, targetModelName: draftSettings.modelName
                ) {
                 draftSettings.dflashDraftPackPath = match.packPath
             }
+            let currDraftPack = draftSettings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
             let effPath = QWServerSettings.effectiveDrafterPackPath(
-                configuredPath: draftSettings.dflashDraftPackPath,
-                for: desc,
+                configuredPath: draftSettings.dflashDraftPackPath, for: desc,
                 preferredBackend: draftSettings.mtpBackend,
-                drafters: discoveredDrafterModels,
-                targetModelName: draftSettings.modelName
+                drafters: discoveredDrafterModels, targetModelName: draftSettings.modelName
             ) ?? draftSettings.dflashDraftPackPath
             let maxD: Int
             if isExternalDrafterSelected {
-                if let cached = telemetry.cachedMaxDrafts(forDrafterPackPath: effPath) {
-                    maxD = cached
-                } else if !effPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    maxD = QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: effPath).maxDrafts
-                } else {
-                    maxD = 7
-                }
+                maxD = telemetry.cachedMaxDrafts(forDrafterPackPath: effPath)
+                    ?? (effPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? 7 : QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: effPath).maxDrafts)
             } else if isDSparkSelected, let dsCfg = desc.dsparkConfig {
                 maxD = min(15, max(1, dsCfg.maxDrafts))
             } else if isDSparkSelected, let dsCfg = desc.inkling2Config?.dspark {
@@ -499,7 +508,10 @@ extension SettingsView {
             } else {
                 maxD = max(1, desc.maxSpeculativeDrafts)
             }
-            if draftSettings.mtpDrafts > maxD {
+            if isExternalDrafterSelected && currDraftPack != prevDraftPack
+                && !currDraftPack.isEmpty && !profilePinnedDrafts {
+                draftSettings.mtpDrafts = maxD
+            } else if draftSettings.mtpDrafts > maxD {
                 draftSettings.mtpDrafts = maxD
             }
             if isExternalDrafterSelected {

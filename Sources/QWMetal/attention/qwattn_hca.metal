@@ -7,6 +7,8 @@
 #include <metal_simdgroup>
 #include <metal_simdgroup_matrix>
 #include "../include/qw_weight_basis.metalh"
+#include "../include/qw_mla_mzf.metalh"
+#include "../include/qw_fastmath_safe.metalh"
 using namespace metal;
 
 struct HCAInPrepParams {
@@ -34,6 +36,7 @@ struct HCACompressParams {
     float rmsEps;
     float mscale;
     uint hasLSA;
+    uint polarRmsByteOff;
 };
 
 struct HCAQPrepParams {
@@ -354,8 +357,25 @@ kernel void qwg_hca_compress_blocks(
                 shLsa[base + 1u] = odd * c + even * s;
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
-            device half* dstIdxK = pooledKeys + (size_t)m * p.indexDim;
-            for (uint i = lane; i < p.indexDim; i += 32u) dstIdxK[i] = half(shLsa[i]);
+            if (p.polarRmsByteOff > 0u && p.indexDim == 128u) {
+                const uint c4 = lane * 4u;
+                float4 v = float4(shLsa[c4], shLsa[c4 + 1u], shLsa[c4 + 2u], shLsa[c4 + 3u]);
+                v = qw_mzf_fwht128_ortho(v, lane);
+                const float sqp = simd_sum(dot(v, v));
+                const float cleanSq = qw_is_finite_bits(sqp) ? max(0.0f, sqp) : 0.0f;
+                const half rmsH = half(max(sqrt(cleanSq * 0.0078125f), 6.103515625e-5f));
+                const float invRmsP = 1.0f / float(rmsH);
+                const uint q0 = qw_mla_mzf_quant_lm4(qw_is_finite_bits(v.x) ? (v.x * invRmsP) : 0.0f);
+                const uint q1 = qw_mla_mzf_quant_lm4(qw_is_finite_bits(v.y) ? (v.y * invRmsP) : 0.0f);
+                const uint q2 = qw_mla_mzf_quant_lm4(qw_is_finite_bits(v.z) ? (v.z * invRmsP) : 0.0f);
+                const uint q3 = qw_mla_mzf_quant_lm4(qw_is_finite_bits(v.w) ? (v.w * invRmsP) : 0.0f);
+                device uchar* nibBase = (device uchar*)pooledKeys;
+                *((device ushort*)(nibBase + (size_t)m * 64ul) + lane) = ushort((q0 | (q1 << 4u)) | ((q2 | (q3 << 4u)) << 8u));
+                if (lane == 0u) *((device half*)(nibBase + (size_t)p.polarRmsByteOff) + m) = rmsH;
+            } else {
+                device half* dstIdxK = pooledKeys + (size_t)m * p.indexDim;
+                for (uint i = lane; i < p.indexDim; i += 32u) dstIdxK[i] = half(shLsa[i]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

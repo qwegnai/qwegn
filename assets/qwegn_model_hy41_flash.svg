@@ -51,8 +51,33 @@
 
   <g transform="translate(736, 20)">
     <rect width="196" height="58" rx="13" fill="#0b1222" stroke="#334155" stroke-width="1.3"/>
-    <rect x="11" y="11" width="36" height="36" rx="9" fill="url(#mark)"/>
-    <text x="29" y="36" text-anchor="middle" class="sans" font-size="21" font-weight="900" fill="#04110c">Q</text>
+    <rect x="11" y="11" width="36" height="36" rx="9" fill="#08090b" stroke="#334155" stroke-width="1"/>
+    <g transform="translate(11, 11) scale(0.06)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <g stroke="#e6edf3" stroke-width="24">
+        <line x1="220" y1="62" x2="220" y2="106"/>
+        <line x1="300" y1="62" x2="300" y2="106"/>
+        <line x1="380" y1="62" x2="380" y2="106"/>
+        <line x1="220" y1="494" x2="220" y2="538"/>
+        <line x1="300" y1="494" x2="300" y2="538"/>
+        <line x1="380" y1="494" x2="380" y2="538"/>
+        <line x1="62" y1="220" x2="106" y2="220"/>
+        <line x1="62" y1="300" x2="106" y2="300"/>
+        <line x1="62" y1="380" x2="106" y2="380"/>
+        <line x1="494" y1="220" x2="538" y2="220"/>
+        <line x1="494" y1="300" x2="538" y2="300"/>
+        <line x1="494" y1="380" x2="538" y2="380"/>
+        <path d="M 272 132 L 178 132 Q 132 132 132 178 L 132 272"/>
+        <path d="M 328 132 L 422 132 Q 468 132 468 178 L 468 272"/>
+        <path d="M 132 328 L 132 422 Q 132 468 178 468 L 272 468"/>
+        <path d="M 468 328 L 468 422 Q 468 468 422 468 L 328 468"/>
+      </g>
+      <path d="M 164 206 L 232 414 L 300 264 L 368 414 L 436 206" stroke="#67c8ff" stroke-opacity="0.72" stroke-width="28"/>
+      <g stroke="#ffffff" stroke-width="30">
+        <rect x="172" y="182" width="106" height="232" rx="38"/>
+        <line x1="238" y1="350" x2="294" y2="426"/>
+        <path d="M 426 226 Q 426 182 382 182 L 366 182 Q 322 182 322 226 L 322 370 Q 322 414 366 414 L 386 414 Q 428 414 428 372 L 428 310 L 372 310"/>
+      </g>
+    </g>
     <text x="56" y="29" class="sans" font-size="21" font-weight="800" fill="#f8fafc">Qwegn</text>
     <text x="56" y="46" class="mono" font-size="11.5" font-weight="700" fill="#94a3b8">SWIFT 6.2 · METAL 4</text>
   </g>

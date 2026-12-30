@@ -42,22 +42,22 @@ extension QWInkling2Forward {
 
         if useLSA, !lw.isSliding, let lsa = lsaOperator, let fullAttnIdx = globalVisitToAttnIndex[visit] {
             let isPrefill = t > QWAttnSinkRel.maxDecodeBatchTokens
-            let kvBits = cfg.kvMode.bitsPerElement
-            let sparseThreshold = isPrefill
-                ? lsa.prefillSparseThreshold(kvBits: kvBits)
-                : lsa.decodeSparseThreshold(kvBits: kvBits)
-            let sparseActive = !forceDenseAttention && (isPrefill
-                ? (kvLen > sparseThreshold)
-                : (posOffset >= sparseThreshold))
             let gqa = max(1, cfg.nH / max(1, cfg.nKV))
             let useNaxSparse = isPrefill && hal.caps.supportsSimdgroupMMA
                 && cfg.headDim == 128 && gqa <= 16
                 && attnSinkRel.supportsPrefillSparse(mode: cfg.kvMode, gqa: gqa)
+            let kvBits = cfg.kvMode.bitsPerElement
+            let effCausalLen = isPrefill ? (posOffset + t / 2) : posOffset
+            let sparseThreshold = isPrefill
+                ? lsa.prefillSparseThreshold(
+                    kvBits: kvBits, rows: t, usesNAX: useNaxSparse, sequenceLength: effCausalLen)
+                : lsa.decodeSparseThreshold(kvBits: kvBits, sequenceLength: posOffset)
+            let sparseActive = !forceDenseAttention && (effCausalLen >= sparseThreshold)
             let reuseBlocks = lsa.isSelectionFollower(fullAttnLayer: fullAttnIdx)
             if !reuseBlocks {
                 let qMode: QWLSAOperator.IndexPrepQMode = !sparseActive
                     ? .none
-                    : (useNaxSparse ? .tiled32 : .allRows)
+                    : (useNaxSparse ? .tiled32 : (isPrefill ? .allRows : .anchor0))
                 let kConvTV = QWTensorValue(
                     region: QWMRegion(buffer: session.kConvBuf, base: 0, length: session.kConvBuf.length),
                     offset: 0,
@@ -69,8 +69,10 @@ extension QWInkling2Forward {
                     qRowStride: cfg.nH * cfg.headDim, qMode: qMode
                 )
                 if sparseActive {
+                    // Decode sparse SinkRel only reads blockList[0]/blockCount[0]; avoid (t-1)x redundant scans.
                     lsa.encodeSelectBlocks(
-                        enc, fullAttnLayer: fullAttnIdx, pos0: posOffset, rows: t,
+                        enc, fullAttnLayer: fullAttnIdx, pos0: posOffset,
+                        rows: isPrefill ? t : 1,
                         tiled32: useNaxSparse, sink: sinkTV
                     )
                 }
@@ -98,7 +100,8 @@ extension QWInkling2Forward {
                         blockList: blockListTV, blockCount: blockCountTV,
                         listStride: lsa.listStride,
                         T: t, posOffset: posOffset, kvLen: kvLen, splits: nil,
-                        treeMeta: treePlan?.attnTreeMeta
+                        treeMeta: treePlan?.attnTreeMeta,
+                        effectiveBudgetTokens: lsa.effectiveBudget(forSequenceLength: posOffset)
                     )
                     return true
                 }

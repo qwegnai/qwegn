@@ -296,7 +296,7 @@ final class QWErnie55AttnTests: XCTestCase {
         let hal = try QWHal(geometry: geo)
         let op = try QWMLAAttnOperator(
             hal: hal, geometry: geo, numAttnLayers: 1, maxContext: 20_480, maxPrefillChunk: 32,
-            lsaConfig: QWLSAConfig(mode: .auto))
+            lsaConfig: QWLSAConfig(mode: .auto), mzfMode: .off)
         XCTAssertTrue(op.isDecoupledDSA)
         XCTAssertEqual(op.poolShift, 0)
         XCTAssertEqual(op.windowTokens, 128)
@@ -411,7 +411,7 @@ final class QWErnie55AttnTests: XCTestCase {
                 if mmaFlag && !hal.caps.isMetal4TensorCapable { continue }
                 let seq = try cache.allocate(promptTokens: 32)
                 let kvViews = try cache.layerViews(seq, layer: 1)
-                let op = try QWMLAAttnOperator(hal: hal, geometry: geo, numAttnLayers: 1, maxContext: 512, maxPrefillChunk: 32)
+                let op = try QWMLAAttnOperator(hal: hal, geometry: geo, numAttnLayers: 1, maxContext: 512, maxPrefillChunk: 32, mzfMode: .off)
                 op.sparseAttnMMAEnabled = mmaFlag
 
                 let latFlat = g.latent.flatMap { $0 }
@@ -545,7 +545,7 @@ final class QWErnie55AttnTests: XCTestCase {
             let seq = try cache.allocate(promptTokens: 32)
             defer { cache.finish(seq) }
             let kvViews = try cache.layerViews(seq, layer: 1)
-            let op = try QWMLAAttnOperator(hal: hal, geometry: geo, numAttnLayers: 1, maxContext: 512, maxPrefillChunk: 32)
+            let op = try QWMLAAttnOperator(hal: hal, geometry: geo, numAttnLayers: 1, maxContext: 512, maxPrefillChunk: 32, mzfMode: .off)
             op.sparseAttnMMAEnabled = useMMA
             let latPtr = op.region.pointer.advanced(by: op.mlaLatentScratch.offset)
                 .bindMemory(to: UInt16.self, capacity: latRows.count)

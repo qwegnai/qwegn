@@ -62,13 +62,6 @@ public struct QWLSASidecarInfo: Sendable, Codable, Equatable, Hashable {
     }
 }
 
-/// Execution phase for capability-derived LSA sparse activation crossover math.
-public enum QWLSAActivationPhase: Sendable, Equatable, Hashable {
-    case prefill
-    case decode
-    case verifyNAX(rows: Int)
-}
-
 /// Complete Latent Sparse Attention runtime configuration.
 public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
     /// Fixed number of sink tokens always attended ($n_{\mathrm{sink}} = 4$, 1 four-token block).
@@ -105,16 +98,17 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
     }
 
     /// Context threshold above which Rank-64 SVD LSA automatically promotes `Ward-512` to `e-means-4096`.
-    public static let autoEmeansContextThresholdTokens: Int = 65_536
+    public static let autoEmeansContextThresholdTokens: Int = 8_192
 
-    /// True when geometry prefers Full-Slice Q4 Multi-Head Direct over Rank-64 Weight-SVD + e-means.
+    /// True when geometry prefers Full-Slice Q4/Polar-LM4 Multi-Head Direct over Rank-64 Weight-SVD + e-means.
     public static func prefersFullSliceQ4Direct(
         qHeads: Int, kvHeads: Int, sliceDim: Int, hasSinkRel: Bool
     ) -> Bool {
         guard supportsFullSliceQ4Direct(qHeads: qHeads, kvHeads: kvHeads, sliceDim: sliceDim) else {
             return false
         }
-        return kvHeads > 4 || hasSinkRel
+        let polarAligned = (sliceDim >= 32 && sliceDim <= 256 && (sliceDim % 32) == 0)
+        return polarAligned || hasSinkRel
     }
 
     public var mode: QWLSAMode
@@ -131,6 +125,8 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
     public var hasExplicitBudgetOverride: Bool
     /// Whether `clusterBlock` was explicitly pinned rather than defaulting to `defaultClusterBlock`.
     public var hasExplicitClusterBlockOverride: Bool
+    /// Multipole-Zonotope-Field KV/attention mode (`auto` selects capability-matched production defaults).
+    public var mzfMode: QWMZFMode
 
     public static let loopShareEnvKey = "QW_LSA_LOOP_SHARE"
 
@@ -144,7 +140,8 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
         crossLoopReuse: Bool? = nil,
         loopShareStride: Int = 0,
         explicitBudget: Bool? = nil,
-        explicitClusterBlock: Bool? = nil
+        explicitClusterBlock: Bool? = nil,
+        mzfMode: QWMZFMode = .auto
     ) {
         self.mode = mode
         self.budget = budget
@@ -155,6 +152,7 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
         self.hasExplicitLoopShareOverride = (crossLoopReuse != nil)
         self.hasExplicitBudgetOverride = explicitBudget ?? (budget != Self.defaultBudget)
         self.hasExplicitClusterBlockOverride = explicitClusterBlock ?? (clusterBlock != Self.defaultClusterBlock)
+        self.mzfMode = mzfMode
     }
 
     public static func == (lhs: QWLSAConfig, rhs: QWLSAConfig) -> Bool {
@@ -164,6 +162,7 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
             && lhs.hasExplicitLoopShareOverride == rhs.hasExplicitLoopShareOverride
             && lhs.hasExplicitBudgetOverride == rhs.hasExplicitBudgetOverride
             && lhs.hasExplicitClusterBlockOverride == rhs.hasExplicitClusterBlockOverride
+            && lhs.mzfMode == rhs.mzfMode
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -176,10 +175,11 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
         hasher.combine(hasExplicitLoopShareOverride)
         hasher.combine(hasExplicitBudgetOverride)
         hasher.combine(hasExplicitClusterBlockOverride)
+        hasher.combine(mzfMode)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case mode, budget, clusterBlock, sidecarPath, crossLoopReuse, loopShareStride
+        case mode, budget, clusterBlock, sidecarPath, crossLoopReuse, loopShareStride, mzfMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -196,6 +196,7 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
         self.hasExplicitLoopShareOverride = (decodedReuse != nil)
         self.hasExplicitBudgetOverride = (decodedBudget != nil && decodedBudget != Self.defaultBudget)
         self.hasExplicitClusterBlockOverride = (decodedClusterBlock != nil && decodedClusterBlock != Self.defaultClusterBlock)
+        self.mzfMode = try c.decodeIfPresent(QWMZFMode.self, forKey: .mzfMode) ?? .auto
     }
 
     /// Resolves effective LSA config and Multi-Head Direct routing strictly from model capabilities.
@@ -219,18 +220,23 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
         if wantsMH {
             return (cfg.resolvingAdaptiveBudget(forMaxContext: maxContext), true)
         }
-        if cfg.mode == .auto && !cfg.hasExplicitClusterBlockOverride && maxContext >= Self.autoEmeansContextThresholdTokens {
+        if (cfg.mode == .auto || cfg.mode == .svd)
+            && !cfg.hasExplicitClusterBlockOverride
+            && maxContext >= Self.autoEmeansContextThresholdTokens {
             cfg.clusterBlock = Self.emeansClusterBlock
         }
         return (cfg, false)
     }
 
-    /// Context-scaled default budget maintaining >= 3.1% floor up to 256K and >= 1.56% at 512K..1M.
+    /// Smooth sublinear budget law B(N) = align_64(clamp(2048 * (max(N, 64K)/64K)^0.75, 2048, 16384))
+    /// eliminating discontinuous staircase cliffs while preserving 16,384 at 1M context.
     public static func adaptiveBudget(forMaxContext maxContext: Int) -> Int {
-        if maxContext >= 786_432 { return 16_384 }
-        if maxContext >= 196_608 { return 8192 }
-        if maxContext >= 98_304 { return 4096 }
-        return defaultBudget
+        let n0 = 65_536.0
+        let n = max(Double(max(0, maxContext)), n0)
+        let raw = Double(defaultBudget) * pow(n / n0, 0.75)
+        let clamped = min(16_384.0, max(Double(defaultBudget), raw))
+        let aligned = Int((clamped / 64.0).rounded()) * 64
+        return min(16_384, max(defaultBudget, aligned))
     }
 
     /// Scales default budget for `maxContext` unless the user pinned an explicit budget.
@@ -294,60 +300,34 @@ public struct QWLSAConfig: Sendable, Codable, Equatable, Hashable {
         1 + budgetBlocks + (Self.windowTokens / Self.poolSize) + 1
     }
 
+    /// Effective token budget $k$ for an active sequence length `sequenceLength`.
+    /// When `hasExplicitBudgetOverride` is false, scales dynamically by `sequenceLength`
+    /// (clamped to `alignedBudget`, which sizes load-time scratch for `maxContext`).
+    public func effectiveBudget(forSequenceLength sequenceLength: Int) -> Int {
+        guard isEnabled, !hasExplicitBudgetOverride else { return alignedBudget }
+        return min(alignedBudget, Self.adaptiveBudget(forMaxContext: max(0, sequenceLength)))
+    }
+
+    /// Effective 4-token block budget ($k / 4$) for an active sequence length `sequenceLength`.
+    public func effectiveBudgetBlocks(forSequenceLength sequenceLength: Int) -> Int {
+        effectiveBudget(forSequenceLength: sequenceLength) / Self.poolSize
+    }
+
     /// Sequence length below which all tokens are covered by sink + budget + window,
     /// so attention bypasses sparse selection and runs bit-exact dense attention.
     public var denseBypassThreshold: Int {
         Self.sinkTokens + alignedBudget + Self.windowTokens
     }
 
-    /// Context threshold above which sparse LSA beats coalesced dense attention in throughput.
-    /// Always `>= denseBypassThreshold`; returns `denseBypassThreshold` for explicit non-`auto` modes or budgets.
-    public func sparseActivationThreshold(
-        phase: QWLSAActivationPhase,
-        isMultiHeadDirect: Bool,
-        kvBitsPerElement: Int,
-        hasSinkRel: Bool
-    ) -> Int {
-        let floor = denseBypassThreshold
-        guard mode == .auto, !hasExplicitBudgetOverride else { return floor }
-        switch phase {
-        case .prefill:
-            if kvBitsPerElement <= 4 { return max(floor, floor * 2) }
-            if kvBitsPerElement <= 8 { return max(floor, (floor * 3) / 2) }
-            return floor
-        case .decode:
-            let mul: Int
-            if hasSinkRel {
-                mul = kvBitsPerElement <= 4 ? 3 : (kvBitsPerElement <= 8 ? 8 : 10)
-            } else if isMultiHeadDirect {
-                mul = kvBitsPerElement <= 4 ? 16 : (kvBitsPerElement <= 8 ? 15 : 12)
-            } else {
-                mul = kvBitsPerElement <= 4 ? 4 : (kvBitsPerElement <= 8 ? 6 : 4)
-            }
-            return max(floor, floor * mul)
-        case .verifyNAX(let rows):
-            let decodeFloor = sparseActivationThreshold(
-                phase: .decode,
-                isMultiHeadDirect: isMultiHeadDirect,
-                kvBitsPerElement: kvBitsPerElement,
-                hasSinkRel: hasSinkRel
-            )
-            let baseMul = hasSinkRel ? 3 : (isMultiHeadDirect ? 8 : 4)
-            let q4VerifyMul = max(baseMul, (max(1, rows) * 7) / 8)
-            let mul: Int
-            if kvBitsPerElement <= 4 {
-                mul = q4VerifyMul
-            } else if kvBitsPerElement <= 8 {
-                mul = max(2, (q4VerifyMul * 2) / 3)
-            } else {
-                mul = max(1, q4VerifyMul / 2)
-            }
-            return max(decodeFloor, floor * mul)
-        }
+    /// Sequence-length-aware dense bypass threshold using `effectiveBudget(forSequenceLength:)`.
+    public func denseBypassThreshold(forSequenceLength sequenceLength: Int) -> Int {
+        Self.sinkTokens + effectiveBudget(forSequenceLength: sequenceLength) + Self.windowTokens
     }
 
-    /// Context threshold above which QSA models automatically engage `e-means-4096` coarse clustering in `auto` mode.
+    /// Context threshold above which QSA engages `e-means-4096` coarse clustering (flat Polar-LM4 NAX stays L2-resident <= 256K).
     public static let qsaAutoClusterThresholdTokens: Int = 262_144
+    /// Context threshold above which QSA allocates `e-means-4096` CSR for `T = 1` decode (aligned with `262K` L2 crossover).
+    public static let qsaAutoDecodeClusterThresholdTokens: Int = 262_144
 
     /// Resolves the `.qlsa` sidecar file URL for a model pack, checking `explicitSidecarPath` first,
     /// then `<modelRoot>/model.qlsa` and `<modelRoot>/assets/model.qlsa`.

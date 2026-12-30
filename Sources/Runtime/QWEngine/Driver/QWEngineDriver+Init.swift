@@ -31,6 +31,7 @@ extension QWEngineDriver {
         let mtpDrafts: Int
         let mtpWeightDrafts: Int
         let prefillChunkSize: Int
+        let effectiveLSAConfig: QWLSAConfig
     }
 
     struct CorePipelines {
@@ -103,7 +104,10 @@ extension QWEngineDriver {
     }
 
     func prefixPolicyKey(mode: GDNPrefillMode) -> String {
-        Self.prefixPolicyKey(backend: mtpBackend, drafts: mtpDrafts, mode: mode, cacheSalt: activeCacheSalt)
+        Self.prefixPolicyKey(
+            backend: mtpBackend, drafts: mtpDrafts, mode: mode,
+            cacheSalt: activeCacheSalt, mzfPolarSidecars: usesMZFPolarSidecars
+        )
     }
 
     func flushPendingColdUnloads() {
@@ -115,12 +119,20 @@ extension QWEngineDriver {
         prefillChunkSize: Int, mtpDrafts requestedMTPDrafts: Int,
         residentExpertsPerLayer: Int?, osReserveGiB explicitOSReserveGiB: Double?,
         cfg: StartupConfig, baseTuning: QWEngineTuning,
-        requestedSessions: Int? = nil
+        requestedSessions: Int? = nil,
+        lsaConfig: QWLSAConfig = QWLSAConfig(),
+        mzfMode: QWMZFMode = .auto,
+        subSampledBudget: Bool = false
     ) throws -> StartupContainers {
         let tuning = baseTuning.overlaid(environment: cfg.environment)
         let osReserveGiB = explicitOSReserveGiB ?? tuning.osReserveGiB
         let explicitResE = residentExpertsPerLayer ?? tuning.residentExpertsPerLayer
-        var rawGeometry = try QWModelGeometry.load(packPath: packPath).withResidentExperts(explicitResE)
+        var rawGeometry = try QWModelGeometry.load(packPath: packPath)
+        if let req = explicitResE {
+            if rawGeometry.numExperts <= 1 { throw QWEngineDriverError.state("explicit --resident-experts-per-layer \(req) is unsupported on dense models") }
+            if req <= 0 { throw QWEngineDriverError.state("explicit --resident-experts-per-layer must be positive (got \(req))") }
+            rawGeometry = rawGeometry.withResidentExperts(req)
+        }
         let root = QWModelRoot(url: URL(fileURLWithPath: packPath))
         let isSafetensors = (root.kind == .safetensorsSingle || root.kind == .safetensorsSharded)
         if isSafetensors && rawGeometry.numExperts > 0 && rawGeometry.effectiveResidentExperts < rawGeometry.numExperts {
@@ -197,18 +209,20 @@ extension QWEngineDriver {
             gdnGateScale: rawGeometry.gdnGatingConfig?.outputGateScale ?? 1.0
         )
         let allowExpertReduction = (!isSafetensors && explicitResE == nil && rawGeometry.numExperts > 0)
-        let (geometry, plannedChunk) = try Self.planResidencyAndChunk(
-            raw: rawGeometry, cfg: resolvedCfg, hal: prelimHal, format: choice.format, tuning: tuning,
-            osReserveGiB: osReserveGiB, prefillChunkSize: prefillChunkSize, maxTokens: maxTokens,
-            ropeRows: ropeRows, mtpDrafts: mtpDrafts, mtpWeightDrafts: mtpWeightDrafts, kvMode: kvMode,
-            allowExpertReduction: allowExpertReduction, requestedSessions: requestedSessions, pack: pack)
+        let (geometry, plannedChunk, effectiveLSA) = try Self.resolveStartupResidencyWithM1M4Promotion(
+            packPath: packPath, rawGeometry: rawGeometry, cfg: resolvedCfg, hal: prelimHal,
+            format: choice.format, tuning: tuning, osReserveGiB: osReserveGiB,
+            prefillChunkSize: prefillChunkSize, maxTokens: maxTokens, ropeRows: ropeRows,
+            mtpDrafts: mtpDrafts, mtpWeightDrafts: mtpWeightDrafts, kvMode: kvMode,
+            allowExpertReduction: allowExpertReduction, requestedSessions: requestedSessions,
+            pack: pack, lsaConfig: lsaConfig, mzfMode: mzfMode, subSampledBudget: subSampledBudget)
         return StartupContainers(
             cfg: resolvedCfg,
             tuning: tuning, osReserveGiB: osReserveGiB, geometry: geometry, hal: prelimHal,
             pack: pack, stContainer: stContainer, weightFormat: choice.format,
             weightFormatDeclineReason: choice.declineReason,
             mtpDrafts: mtpDrafts, mtpWeightDrafts: mtpWeightDrafts,
-            prefillChunkSize: plannedChunk)
+            prefillChunkSize: plannedChunk, effectiveLSAConfig: effectiveLSA)
     }
 
     static func resolveCorePipelines(
@@ -282,7 +296,10 @@ extension QWEngineDriver {
         attnLayerCount: Int, gdnLayerCount: Int, cfg: StartupConfig,
         mtpDrafts: Int, mtpWeightDrafts: Int,
         requestedSessions: Int? = nil,
-        pack: QWQuant.Pack? = nil
+        pack: QWQuant.Pack? = nil,
+        lsaConfig: QWLSAConfig = QWLSAConfig(),
+        mzfMode: QWMZFMode = .auto,
+        subSampledBudget: Bool = false
     ) throws -> ArenaBudgetPlan {
         try QWScratchArenaBuilder.planArenaAndBudget(
             geometry: geometry, hal: hal, weightFormat: weightFormat,
@@ -291,7 +308,8 @@ extension QWEngineDriver {
             maxTokens: maxTokens, ropeRows: ropeRows, kvMode: kvMode,
             attnLayerCount: attnLayerCount, gdnLayerCount: gdnLayerCount,
             cfg: cfg, mtpDrafts: mtpDrafts, mtpWeightDrafts: mtpWeightDrafts,
-            requestedSessions: requestedSessions, pack: pack)
+            requestedSessions: requestedSessions, pack: pack,
+            lsaConfig: lsaConfig, mzfMode: mzfMode, subSampledBudget: subSampledBudget)
     }
 
     static func loadEmbeddingsAndHead(
@@ -462,7 +480,8 @@ extension QWEngineDriver {
         var specs = QWHead.requiredBatchedSpecs(
             kind: .from(headStorage: headStorage, headAQ4: headAQ4),
             geometry: geometry,
-            includeM16: false
+            includeM16: false,
+            useNAX: hal.caps.isMetal4TensorCapable
         )
         guard geometry.hcaConfig == nil && geometry.blockSparseGQAConfig == nil else {
             try hal.prewarm(specs: specs)
@@ -541,6 +560,10 @@ extension QWEngineDriver {
                 if let mla = a.mla {
                     addWeight(mla.qBProj)
                     addWeight(mla.kvBProj)
+                    if let gp = mla.oGateProj {
+                        addWeight(gp)
+                        if !hasMLA { addBatchedProj(gp) }
+                    }
                     if !hasMLA {
                         addBatchedProj(mla.qBProj)
                         addBatchedProj(mla.kvBProj)
@@ -615,13 +638,12 @@ extension QWEngineDriver {
             geometry: geometry, allocator: gsub, layers: gdnLayerCount, rows: mtpDrafts + 1)
         _ = try hal.pipeline("qwg_gdn_replay_state")
         _ = try hal.pipeline("qwg_verify_copy")
-        if mtpDrafts + 1 > 8 {
+        if mtpDrafts + 1 > 8 || (geometry.numExperts <= 1 && hal.caps.isMetal4TensorCapable) {
             let m16Specs = QWHead.requiredBatchedM16Specs(
-                kind: .from(headStorage: headStorage, headAQ4: headAQ4)
+                kind: .from(headStorage: headStorage, headAQ4: headAQ4),
+                hasMultiMax: geometry.multimaxHead
             )
-            for spec in m16Specs {
-                _ = try hal.pipeline(spec.name, isAQ4: spec.isAQ4)
-            }
+            _ = try hal.prewarm(specs: m16Specs)
         }
         let verifyWindow = try QWVerifyWindow(
             geometry: geometry, allocator: asub, rows: mtpDrafts + 1, layerMajor: true,
@@ -686,25 +708,31 @@ extension QWEngineDriver {
         cfg: StartupConfig, resolvedTuning: QWEngineTuning, osReserveGiB: Double?,
         prefillChunkSize: Int, warmLimit: Int, sessions: Int, lsaConfig: QWLSAConfig,
         ropeYarnFactor: Double?, mtpDrafts: Int, mtpBackend: QWMTPBackend?,
-        dflashDraftPackPath: String?, dflashSelectorTopK: Int?,
+        dflashDraftPackPath: String?, dflashSelectorTopK: Int?, residentExpertsPerLayer: Int?,
         prefixCacheDirectory: URL?, prefixCacheSSDByteLimit: Int, mtpRelaxedMinProb: Double
     ) throws -> SpecializedTrunk {
-        if cfg.isHyperStream {
-            if cfg.isWideResidual {
+        let requestedResident = residentExpertsPerLayer ?? resolvedTuning.residentExpertsPerLayer
+        if let req = requestedResident, !cfg.isHyperStream || cfg.isWideResidual {
+            let kind = cfg.isWideResidual ? "WideResidual" : "Inkling-2"
+            throw QWEngineDriverError.state("explicit --resident-experts-per-layer \(req) is unsupported on \(kind) runtimes")
+        }
+        if cfg.isWideResidual {
             let runtime = try autoreleasepool {
                 try QWWideResidualRuntime(
                     packPath: packPath, maxTokens: maxTokens, kvMode: kvMode, rawKVMode: resolvedRawKV,
                     osReserveGiB: osReserveGiB ?? resolvedTuning.osReserveGiB,
                     prewarmDoors: [], prefixCacheWarmByteLimit: warmLimit,
                     maxConcurrentSessions: sessions, mtpDrafts: mtpDrafts,
-                    prefillChunkSize: prefillChunkSize, mtpRelaxedMinProb: mtpRelaxedMinProb
+                    prefillChunkSize: prefillChunkSize, mtpRelaxedMinProb: mtpRelaxedMinProb,
+                    lsaConfig: lsaConfig
                 )
             }
             return (runtime, runtime.geometry, runtime.plan, runtime.weightFormat, runtime.weightFormatDeclineReason,
                     runtime.hal, runtime.hasVisionWeights, runtime.activeMtpDrafts,
                     runtime.capacityPlan, runtime.capacityLogMessage, runtime.session.maxChunk, lsaConfig)
         }
-        let runtime = try autoreleasepool {
+        if cfg.isHyperStream {
+            let runtime = try autoreleasepool {
                 try QWHyperStreamRuntime(
                     packPath: packPath, maxTokens: maxTokens, kvMode: resolvedRawKV,
                     osReserveGiB: osReserveGiB ?? resolvedTuning.osReserveGiB,
@@ -721,7 +749,7 @@ extension QWEngineDriver {
                     dflashSelectorTopK: dflashSelectorTopK ?? cfg.dflashSelectorTopK,
                     mtpDraftStrategy: cfg.mtpDraftStrategy,
                     mtpRelaxedMinProb: mtpRelaxedMinProb,
-                    residentExpertsPerLayer: resolvedTuning.residentExpertsPerLayer,
+                    residentExpertsPerLayer: requestedResident,
                     memoryPolicy: resolvedTuning.memoryPolicy,
                     coldEvents: resolvedTuning.coldEvents,
                     coldEventOverlap: resolvedTuning.coldEventOverlap
@@ -734,20 +762,6 @@ extension QWEngineDriver {
             return (runtime, runtime.geometry, runtime.plan, choice.format, choice.declineReason,
                     runtime.hal, runtime.hasVisionWeights, mtpDrafts,
                     runtime.capacityPlan, runtime.capacityLogMessage, runtime.maxPrefillRows, lsaConfig)
-        }
-        if cfg.isWideResidual {
-            let runtime = try autoreleasepool {
-                try QWWideResidualRuntime(
-                    packPath: packPath, maxTokens: maxTokens, kvMode: kvMode, rawKVMode: resolvedRawKV,
-                    osReserveGiB: osReserveGiB ?? resolvedTuning.osReserveGiB,
-                    prewarmDoors: [], prefixCacheWarmByteLimit: warmLimit,
-                    maxConcurrentSessions: sessions, mtpDrafts: mtpDrafts,
-                    prefillChunkSize: prefillChunkSize, mtpRelaxedMinProb: mtpRelaxedMinProb
-                )
-            }
-            return (runtime, runtime.geometry, runtime.plan, runtime.weightFormat, runtime.weightFormatDeclineReason,
-                    runtime.hal, runtime.hasVisionWeights, runtime.activeMtpDrafts,
-                    runtime.capacityPlan, runtime.capacityLogMessage, runtime.session.maxChunk, lsaConfig)
         }
         let runtime = try autoreleasepool {
             try QWInkling2Runtime(

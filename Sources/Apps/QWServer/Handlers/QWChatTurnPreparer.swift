@@ -16,6 +16,9 @@ public struct QWPreparedChatPrompt: @unchecked Sendable {
     public let wire: String
     public let hasActiveTools: Bool
     public let shouldThink: Bool
+    public let effectiveReasoningEffort: String?
+    public let openingSystemPrompt: String?
+    public let thinkingBudget: Int?
     public let startsInThinking: Bool
     public let isAssistantPrefill: Bool
     public let isConstrainedJson: Bool
@@ -88,7 +91,8 @@ public enum QWChatTurnPreparer {
             modelMaxLength: config.modelMaxLength,
             supportsThinkingTags: chatTemplate.supportsThinkingTags,
             overrideMaxNewTokens: effectiveMaxNewTokens,
-            templateHandlesReasoningEffort: chatTemplate.handlesReasoningEffortInTemplate
+            templateHandlesReasoningEffort: chatTemplate.handlesReasoningEffortInTemplate,
+            defaultReasoningEffort: config.reasoningEffort
         )
         let hasActiveTools = streamPolicy.hasActiveTools
         let shouldThink = streamPolicy.shouldThink
@@ -197,15 +201,28 @@ public enum QWChatTurnPreparer {
         tplOpts.addGenerationPrompt = true
         tplOpts.enableThinking = .bool(shouldThink)
         tplOpts.reasoning = .bool(shouldThink)
+        var resolvedEffort: String? = nil
         if shouldThink {
             let effort = request.effectiveReasoningEffort(
                 defaultValue: config.reasoningEffort,
                 supportedEfforts: chatTemplate.supportedReasoningEfforts
             )
+            resolvedEffort = effort
             tplOpts.reasoningEffort = .string(effort)
         } else if chatTemplate.supportedReasoningEfforts?.contains("none") == true {
+            resolvedEffort = "none"
             tplOpts.reasoningEffort = .string("none")
         }
+        let openingSystemPrompt: String? = {
+            for msg in request.messages {
+                let r = msg.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if r == "system" || r == "developer" {
+                    return msg.extractTextContent()
+                }
+                break
+            }
+            return nil
+        }()
         if hasActiveTools, let tools = request.tools {
             tplOpts.tools = .array(tools)
         }
@@ -351,6 +368,9 @@ public enum QWChatTurnPreparer {
             wire: wire,
             hasActiveTools: hasActiveTools,
             shouldThink: shouldThink,
+            effectiveReasoningEffort: resolvedEffort,
+            openingSystemPrompt: openingSystemPrompt,
+            thinkingBudget: thinkingBudget,
             startsInThinking: startsInThinking,
             isAssistantPrefill: isAssistantPrefill,
             isConstrainedJson: isConstrainedJson,

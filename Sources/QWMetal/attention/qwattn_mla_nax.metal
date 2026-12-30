@@ -19,10 +19,11 @@ kernel void qwg_mla_sparse_attn_nax(
 ) {
     if (tg.x >= p.T) return;
     threadgroup float sPart[4 * 16 * 32];
-    if (p.kvMode == 0u) {
+    const uint effKV = (QW_KV_MODE_SPEC < 3u) ? QW_KV_MODE_SPEC : p.kvMode;
+    if (effKV == 0u) {
         qwg_mla_nax_attend<false, 0u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, nullptr, p,
                                           tg.x, tg.y * MLA_NAX_HG, 0u, 1u, 0u, sg, lane, sPart);
-    } else if (p.kvMode == 1u) {
+    } else if (effKV == 1u) {
         qwg_mla_nax_attend<false, 1u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, nullptr, p,
                                           tg.x, tg.y * MLA_NAX_HG, 0u, 1u, 0u, sg, lane, sPart);
     } else {
@@ -50,10 +51,11 @@ kernel void qwg_mla_sparse_attn_nax_split(
 ) {
     if (tg.x >= p.T) return;
     threadgroup float sPart[4 * 16 * 32];
-    if (p.kvMode == 0u) {
+    const uint effKV = (QW_KV_MODE_SPEC < 3u) ? QW_KV_MODE_SPEC : p.kvMode;
+    if (effKV == 0u) {
         qwg_mla_nax_attend<true, 0u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, partO, partML, p,
                                          tg.x, tg.y * MLA_NAX_HG, tg.z, ntg.z, 0u, sg, lane, sPart);
-    } else if (p.kvMode == 1u) {
+    } else if (effKV == 1u) {
         qwg_mla_nax_attend<true, 1u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, partO, partML, p,
                                          tg.x, tg.y * MLA_NAX_HG, tg.z, ntg.z, 0u, sg, lane, sPart);
     } else {
@@ -120,10 +122,11 @@ kernel void qwg_mla_dsa_sparse_attn_nax(
 ) {
     if (tg.x >= p.T) return;
     threadgroup float sPart[4 * 16 * 32];
-    if (p.kvMode == 0u) {
+    const uint effKV = (QW_KV_MODE_SPEC < 3u) ? QW_KV_MODE_SPEC : p.kvMode;
+    if (effKV == 0u) {
         qw_mla_dsa_nax_attend<false, 0u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, nullptr, p,
                                              mlaQFull, kPeCache, attnSink, tg.x, tg.y * MLA_NAX_HG, 0u, 1u, 0u, sg, lane, sPart);
-    } else if (p.kvMode == 1u) {
+    } else if (effKV == 1u) {
         qw_mla_dsa_nax_attend<false, 1u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, nullptr, p,
                                              mlaQFull, kPeCache, attnSink, tg.x, tg.y * MLA_NAX_HG, 0u, 1u, 0u, sg, lane, sPart);
     } else {
@@ -152,10 +155,11 @@ kernel void qwg_mla_dsa_sparse_attn_nax_split(
 ) {
     if (tg.x >= p.T) return;
     threadgroup float sPart[4 * 16 * 32];
-    if (p.kvMode == 0u) {
+    const uint effKV = (QW_KV_MODE_SPEC < 3u) ? QW_KV_MODE_SPEC : p.kvMode;
+    if (effKV == 0u) {
         qw_mla_dsa_nax_attend<true, 0u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, partO, partML, p,
                                             mlaQFull, kPeCache, attnSink, tg.x, tg.y * MLA_NAX_HG, tg.z, ntg.z, 0u, sg, lane, sPart);
-    } else if (p.kvMode == 1u) {
+    } else if (effKV == 1u) {
         qw_mla_dsa_nax_attend<true, 1u, 1u>(qAbs, kPool, vPool, kTable, vTable, blockList, partO, partML, p,
                                             mlaQFull, kPeCache, attnSink, tg.x, tg.y * MLA_NAX_HG, tg.z, ntg.z, 0u, sg, lane, sPart);
     } else {
@@ -181,7 +185,7 @@ kernel void qwg_mla_dsa_sparse_attn_combine(
     const size_t base = (size_t)t * nSplit * p.qHeads + h;
     float sink2 = -1e30f;
     bool validSink = false;
-    if (p.hasSink != 0u) {
+    if (qw_mla_dsa_has_sink(p)) {
         const float sk = attnSink[h] * 1.4426950408889634f;
         if (sk > -1e29f) { sink2 = sk; validSink = true; }
     }
@@ -201,6 +205,10 @@ kernel void qwg_mla_dsa_sparse_attn_combine(
         acc += w * float4(*(device const half4*)(partO + row * MLA_NAX_RANK + tid * 4u));
     }
     const float inv = (wSum > 0.0f) ? (1.0f / wSum) : 0.0f;
+    const uint nearMLOff = qw_mla_dsa_near_ml_byte_off(p);
+    if (nearMLOff != 0u && tid == 0u) {
+        ((device float2*)((device uchar*)uLatOut + nearMLOff))[(size_t)t * p.qHeads + h] = float2(mMax, wSum);
+    }
     *(device half4*)(uLatOut + ((size_t)t * p.qHeads + h) * MLA_NAX_RANK + tid * 4u) = half4(acc * inv);
 }
 

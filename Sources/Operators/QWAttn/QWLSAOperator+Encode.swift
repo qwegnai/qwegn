@@ -8,11 +8,12 @@ import QWGEMM
 import QWQuant
 
 extension QWLSAOperator {
-    /// Controls which rows project `Q_idx` in `qwg_lsa_index_prep` (`0` = K-only, `1` = all rows, `2` = tiled32 ref rows).
+    /// Controls which rows project `Q_idx` in `qwg_lsa_index_prep` (`0` = K-only, `1` = all rows, `2` = tiled32 ref rows, `3` = anchor row 0).
     public enum IndexPrepQMode: UInt32, Sendable {
         case none = 0
         case allRows = 1
         case tiled32 = 2
+        case anchor0 = 3
     }
 
     public func encodeIndexAndCluster(_ enc: any MTLComputeCommandEncoder,
@@ -23,11 +24,13 @@ extension QWLSAOperator {
                                       rows: Int,
                                       qMode: IndexPrepQMode = .allRows) {
         guard fullAttnLayer >= 0, fullAttnLayer < layers.count, rows > 0,
+              !isLayerSlidingWindow[fullAttnLayer],
               !isSelectionFollower(fullAttnLayer: fullAttnLayer) else { return }
         let unitTok = clusterUnitTokens
         if pos0 < residentPos512 {
             residentPos512 = isMultiHeadDirect ? ((pos0 / 16) * 16) : ((pos0 / unitTok) * unitTok)
         }
+        if usesPolarMHKeys { clampMHCoarseWatermark(fullAttnLayer: fullAttnLayer, pos0: pos0) }
         let ls = layers[fullAttnLayer]
         var tU = UInt32(rows)
         var pos0U = UInt32(pos0)
@@ -38,7 +41,8 @@ extension QWLSAOperator {
         var qStrideU = UInt32(geometry.hasPackedAttnOutputGate ? 2 : 1)
         var sliceStartU = UInt32(sliceStart)
         var sliceDimU = UInt32(sliceDim)
-        var idxDimU = UInt32(indexDim)
+        var mhSliceDimU = UInt32(sliceDim) | (usesPolarMHKeys ? 0x8000_0000 : 0)
+        var idxDimU = UInt32(indexDim) | (usesPolarPooledKeys ? 0x8000_0000 : 0)
         var ringMaskU = UInt32(ringCap - 1)
         var qModeU = qMode.rawValue
 
@@ -57,7 +61,7 @@ extension QWLSAOperator {
             enc.setBytes(&qProjOutU, length: 4, index: 9)
             enc.setBytes(&qStrideU, length: 4, index: 10)
             enc.setBytes(&sliceStartU, length: 4, index: 11)
-            enc.setBytes(&sliceDimU, length: 4, index: 12)
+            enc.setBytes(&mhSliceDimU, length: 4, index: 12)
             enc.setBytes(&ringMaskU, length: 4, index: 13)
             enc.setBytes(&qModeU, length: 4, index: 14)
             enc.setBytes(&kClipF, length: 4, index: 15)
@@ -100,11 +104,13 @@ extension QWLSAOperator {
                                           qRowStride: Int? = nil,
                                           qMode: IndexPrepQMode = .allRows) {
         guard fullAttnLayer >= 0, fullAttnLayer < layers.count, rows > 0,
+              !isLayerSlidingWindow[fullAttnLayer],
               !isSelectionFollower(fullAttnLayer: fullAttnLayer) else { return }
         let unitTok = clusterUnitTokens
         if pos0 < residentPos512 {
             residentPos512 = isMultiHeadDirect ? ((pos0 / 16) * 16) : ((pos0 / unitTok) * unitTok)
         }
+        if usesPolarMHKeys { clampMHCoarseWatermark(fullAttnLayer: fullAttnLayer, pos0: pos0) }
         let ls = layers[fullAttnLayer]
         var tU = UInt32(rows)
         var pos0U = UInt32(pos0)
@@ -115,7 +121,8 @@ extension QWLSAOperator {
         var qStride1U: UInt32 = 1
         var sliceStartU = UInt32(sliceStart)
         var sliceDimU = UInt32(sliceDim)
-        var idxDimU = UInt32(indexDim)
+        var mhSliceDimU = UInt32(sliceDim) | (usesPolarMHKeys ? 0x8000_0000 : 0)
+        var idxDimU = UInt32(indexDim) | (usesPolarPooledKeys ? 0x8000_0000 : 0)
         var ringMaskU = UInt32(ringCap - 1)
         var qModeU = qMode.rawValue
 
@@ -134,7 +141,7 @@ extension QWLSAOperator {
             enc.setBytes(&qRowStrideU, length: 4, index: 9)
             enc.setBytes(&qStride1U, length: 4, index: 10)
             enc.setBytes(&sliceStartU, length: 4, index: 11)
-            enc.setBytes(&sliceDimU, length: 4, index: 12)
+            enc.setBytes(&mhSliceDimU, length: 4, index: 12)
             enc.setBytes(&ringMaskU, length: 4, index: 13)
             enc.setBytes(&qModeU, length: 4, index: 14)
             enc.setBytes(&kClipF, length: 4, index: 15)
@@ -170,9 +177,11 @@ extension QWLSAOperator {
                                       pos0: Int,
                                       rows: Int) {
         let ls = layers[fullAttnLayer]
-        var idxDimU = UInt32(indexDim)
+        let lineOffU = UInt32(pooledPolarRmsByteOff >> 6)
+        precondition(lineOffU < (1 << 23), "pooledPolarRmsByteOff exceeds 512 MiB bitfield")
+        var idxDimU = UInt32(indexDim & 0x1FF) | (lineOffU << 9)
         var kvHeadsU = UInt32(geometry.kvHeads)
-        var sliceDimU = UInt32(sliceDim)
+        var mhSliceDimU = UInt32(sliceDim) | (usesPolarMHKeys ? 0x8000_0000 : 0)
         var pooledMetaU = UInt32(pooledMetaBytes)
         var pooledRowU = UInt32(pooledRowBytes)
         var ringMaskU = UInt32(ringCap - 1)
@@ -192,7 +201,7 @@ extension QWLSAOperator {
                 enc.setBytes(&startBlkU, length: 4, index: 2)
                 enc.setBytes(&numBlkU, length: 4, index: 3)
                 enc.setBytes(&kvHeadsU, length: 4, index: 4)
-                enc.setBytes(&sliceDimU, length: 4, index: 5)
+                enc.setBytes(&mhSliceDimU, length: 4, index: 5)
                 enc.setBytes(&pooledMetaU, length: 4, index: 6)
                 enc.setBytes(&pooledRowU, length: 4, index: 7)
                 enc.setBytes(&ringMaskU, length: 4, index: 8)
@@ -210,24 +219,26 @@ extension QWLSAOperator {
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         }
         if isMultiHeadDirect {
-            let startCoarse = pos0 / 16
-            let endCoarse = min(maxCoarseBlocks, (pos0 + rows) / 16)
-            if endCoarse > startCoarse {
-                QWCoarsePoolIndex.barrierIfConcurrent(enc)
-                var startCU = UInt32(startCoarse)
-                var numCU = UInt32(endCoarse - startCoarse)
-                enc.setComputePipelineState(psoPoolCoarseMH)
-                ls.pooledKeys.bind(enc, index: 0)
-                ls.pooledCoarseKeys.bind(enc, index: 1)
-                enc.setBytes(&startCU, length: 4, index: 2)
-                enc.setBytes(&numCU, length: 4, index: 3)
-                enc.setBytes(&kvHeadsU, length: 4, index: 4)
-                enc.setBytes(&sliceDimU, length: 4, index: 5)
-                enc.setBytes(&pooledMetaU, length: 4, index: 6)
-                enc.setBytes(&pooledRowU, length: 4, index: 7)
-                enc.dispatchThreadgroups(
-                    MTLSize(width: endCoarse - startCoarse, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            if !usesPolarMHKeys {
+                let startCoarse = pos0 / 16
+                let endCoarse = min(maxCoarseBlocks, (pos0 + rows) / 16)
+                if endCoarse > startCoarse {
+                    QWCoarsePoolIndex.barrierIfConcurrent(enc)
+                    var startCU = UInt32(startCoarse)
+                    var numCU = UInt32(endCoarse - startCoarse)
+                    enc.setComputePipelineState(psoPoolCoarseMH)
+                    ls.pooledKeys.bind(enc, index: 0)
+                    ls.pooledCoarseKeys.bind(enc, index: 1)
+                    enc.setBytes(&startCU, length: 4, index: 2)
+                    enc.setBytes(&numCU, length: 4, index: 3)
+                    enc.setBytes(&kvHeadsU, length: 4, index: 4)
+                    enc.setBytes(&mhSliceDimU, length: 4, index: 5)
+                    enc.setBytes(&pooledMetaU, length: 4, index: 6)
+                    enc.setBytes(&pooledRowU, length: 4, index: 7)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: endCoarse - startCoarse, height: 1, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
             }
             return
         }
@@ -239,7 +250,8 @@ extension QWLSAOperator {
                 clusterSpans: ls.bucketSizes, maxMacros: maxSuperblocks)
             coarsePipeline.updateClusters(
                 enc, pooledKeys: ls.pooledKeys, csr: csr,
-                layerIndex: fullAttnLayer, pos0: pos0, rows: rows, indexDim: indexDim)
+                layerIndex: fullAttnLayer, pos0: pos0, rows: rows, indexDim: indexDim,
+                polarRmsByteOff: pooledPolarRmsByteOff)
             return
         }
         let startSB = pos0 / 512
@@ -273,10 +285,11 @@ extension QWLSAOperator {
                                    tiled32: Bool = false,
                                    sink: QWTensorValue? = nil) {
         guard fullAttnLayer >= 0, fullAttnLayer < layers.count, rows > 0,
+              !isLayerSlidingWindow[fullAttnLayer],
               !isSelectionFollower(fullAttnLayer: fullAttnLayer) else { return }
         let ls = layers[fullAttnLayer]
-        var idxDimU = UInt32(indexDim)
-        var budgetBlkU = UInt32(config.budgetBlocks)
+        let selLineOffU = UInt32(pooledPolarRmsByteOff >> 6)
+        var idxDimU = UInt32(indexDim & 0x1FF) | (selLineOffU << 9)
         var windowBlkU = UInt32(QWLSAConfig.windowTokens / QWLSAConfig.poolSize)
         var strideU = UInt32(listStride)
         var scratchStrideU = UInt32(maxBlocks)
@@ -290,9 +303,22 @@ extension QWLSAOperator {
         while u0 < totalUnits {
             if u0 > 0 { QWCoarsePoolIndex.barrierIfConcurrent(enc) }
             let batchCap = isMultiHeadDirect ? Self.maxMHSelectBatchRows : Self.maxSelectBatchRows
-            let batchUnits = min(batchCap, totalUnits - u0)
+            let maxBatchUnits = min(batchCap, totalUnits - u0)
             let r0 = u0 * step
             let remRows = rows - r0
+            let firstUnitEndRow = step > 1 ? min(step - 1, remRows - 1) : 0
+            let effBudgetBlocks = effectiveBudgetBlocks(forSequenceLength: pos0 + r0 + firstUnitEndRow + 1)
+            var batchUnits = 1
+            while batchUnits < maxBatchUnits {
+                let nextUnitEndRow = step > 1
+                    ? min(batchUnits * step + step - 1, remRows - 1)
+                    : batchUnits
+                if effectiveBudgetBlocks(forSequenceLength: pos0 + r0 + nextUnitEndRow + 1) != effBudgetBlocks {
+                    break
+                }
+                batchUnits += 1
+            }
+            var budgetBlkU = UInt32(effBudgetBlocks)
             var subUnitsU = UInt32(batchUnits)
             var subPos0U = UInt32(pos0 + r0)
             var maxRowU = UInt32(remRows)
@@ -315,9 +341,11 @@ extension QWLSAOperator {
                     offset: qIdxScratch.offset + r0 * qIndexStride * 2,
                     shape: QWTensorShape([remRows, qIndexStride], .f16))
                 encodeMultiHeadSelectBatch(
-                    enc, ls: ls, mhQIdxSub: mhQIdxSub, listSub: listSub, countSub: countSub,
+                    enc, ls: ls, fullAttnLayer: fullAttnLayer,
+                    mhQIdxSub: mhQIdxSub, listSub: listSub, countSub: countSub,
                     sink: sink, r0: r0, remRows: remRows, pos0: pos0,
-                    batchUnits: batchUnits, step: step)
+                    batchUnits: batchUnits, step: step,
+                    effBudgetBlocks: effBudgetBlocks)
                 u0 += batchUnits
                 continue
             }
@@ -326,16 +354,17 @@ extension QWLSAOperator {
                 let winBlk = QWLSAConfig.windowTokens / QWLSAConfig.poolSize
                 let bg = QWCoarsePoolIndex.batchGeometry(
                     pos0: pos0 + r0, units: batchUnits, rowStep: step, maxRow: remRows,
-                    budgetBlocks: config.budgetBlocks, windowBlocks: winBlk,
+                    budgetBlocks: effBudgetBlocks, windowBlocks: winBlk,
                     hasSink: true, writeCount: true, probeClusters: Self.emeansProbeClusters)
                 let shouldPrune = (bg.selectionMode == .approximateCoarse) && useParallelSelect
                 let probe = shouldPrune ? Self.emeansProbeClusters : 0
                 var ePrm = QWCoarsePoolIndex.SelectParams(
                     T: batchUnits, pos0: pos0 + r0, indexDim: indexDim,
-                    budgetBlocks: config.budgetBlocks, windowBlocks: winBlk,
+                    budgetBlocks: effBudgetBlocks, windowBlocks: winBlk,
                     hasSink: true, writeCount: true, listStride: listStride,
                     rowStep: step, maxRow: remRows, clusterStride: maxBuckets,
-                    probeClusters: probe, candCap: Self.selectCandidateCap)
+                    probeClusters: probe, candCap: Self.selectCandidateCap,
+                    polarRmsByteOff: pooledPolarRmsByteOff)
                 if bg.isDense {
                     coarsePipeline.encodeDenseFinalize(
                         enc, blockList: listSub, blockCount: countSub,
@@ -356,7 +385,8 @@ extension QWLSAOperator {
             }
 
             if useParallelSelect, let numBuckets = filterBuckets(pos0: pos0 + r0, units: batchUnits,
-                                              rowStep: step, maxRow: remRows) {
+                                              rowStep: step, maxRow: remRows,
+                                              budgetBlocks: effBudgetBlocks) {
                 var prm = SelectParams(
                     T: subUnitsU, pos0: subPos0U, indexDim: idxDimU, budgetBlocks: budgetBlkU,
                     windowBlocks: windowBlkU, listStride: strideU, scoreStride: scratchStrideU,
@@ -365,14 +395,37 @@ extension QWLSAOperator {
                 let plen = MemoryLayout<SelectParams>.stride
                 let grid = MTLSize(width: (numBuckets + 255) / 256, height: batchUnits, depth: 1)
                 let tpg = MTLSize(width: 256, height: 1, depth: 1)
+                let tpg128 = MTLSize(width: 128, height: 1, depth: 1)
 
-                enc.setComputePipelineState(psoSelectScore)
-                qIdxSub.bind(enc, index: 0)
-                ls.centroids.bind(enc, index: 1)
-                selCScore.bind(enc, index: 2)
-                selHist.bind(enc, index: 3)
-                enc.setBytes(&prm, length: plen, index: 4)
-                enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tpg)
+                if batchUnits >= 2, let scoreNAX = psoSelectScoreNAX {
+                    enc.setComputePipelineState(scoreNAX)
+                    qIdxSub.bind(enc, index: 0)
+                    ls.centroids.bind(enc, index: 1)
+                    selCScore.bind(enc, index: 2)
+                    selHist.bind(enc, index: 3)
+                    enc.setBytes(&prm, length: plen, index: 4)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: (numBuckets + 127) / 128, height: (batchUnits + 15) / 16, depth: 1),
+                        threadsPerThreadgroup: tpg128)
+                } else if batchUnits >= 2, let scoreMMA = psoSelectScoreMMA {
+                    enc.setComputePipelineState(scoreMMA)
+                    qIdxSub.bind(enc, index: 0)
+                    ls.centroids.bind(enc, index: 1)
+                    selCScore.bind(enc, index: 2)
+                    selHist.bind(enc, index: 3)
+                    enc.setBytes(&prm, length: plen, index: 4)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: (numBuckets + 31) / 32, height: (batchUnits + 7) / 8, depth: 1),
+                        threadsPerThreadgroup: tpg128)
+                } else {
+                    enc.setComputePipelineState(psoSelectScore)
+                    qIdxSub.bind(enc, index: 0)
+                    ls.centroids.bind(enc, index: 1)
+                    selCScore.bind(enc, index: 2)
+                    selHist.bind(enc, index: 3)
+                    enc.setBytes(&prm, length: plen, index: 4)
+                    enc.dispatchThreadgroups(grid, threadsPerThreadgroup: tpg)
+                }
                 enc.memoryBarrier(scope: .buffers)
 
                 enc.setComputePipelineState(psoSelectHist2)
@@ -443,7 +496,7 @@ extension QWLSAOperator {
         }
     }
 
-    private func encodeMHScoreAndCollect(
+    internal func encodeMHScoreAndCollect(
         _ enc: any MTLComputeCommandEncoder,
         qIdxSub: QWTensorValue,
         keyPool: QWTensorValue,
@@ -456,16 +509,30 @@ extension QWLSAOperator {
     ) {
         let plen = MemoryLayout<MHSelectParams>.stride
         let tpg = MTLSize(width: 256, height: 1, depth: 1)
+        let tpg128 = MTLSize(width: 128, height: 1, depth: 1)
 
-        enc.setComputePipelineState(psoMHScoreHeads)
-        qIdxSub.bind(enc, index: 0)
-        keyPool.bind(enc, index: 1)
-        mhFineCandIdx.bind(enc, index: 2)
-        mhFineCandCount.bind(enc, index: 3)
-        mhHeadScores.bind(enc, index: 4)
-        mhTGStats.bind(enc, index: 5)
-        enc.setBytes(&mhPrm, length: plen, index: 6)
-        enc.dispatchThreadgroups(MTLSize(width: bxScore, height: byScore, depth: 1), threadsPerThreadgroup: tpg)
+        if usesPolarMHKeys && !forceScalarMHScoring,
+           let fastPSO = psoMHScoreHeadsNAXLM4 ?? psoMHScoreHeadsMMALM4 {
+            enc.setComputePipelineState(fastPSO)
+            qIdxSub.bind(enc, index: 0)
+            keyPool.bind(enc, index: 1)
+            mhFineCandIdx.bind(enc, index: 2)
+            mhFineCandCount.bind(enc, index: 3)
+            mhHeadScores.bind(enc, index: 4)
+            mhTGStats.bind(enc, index: 5)
+            enc.setBytes(&mhPrm, length: plen, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: bxScore, height: byScore, depth: 1), threadsPerThreadgroup: tpg128)
+        } else {
+            enc.setComputePipelineState(psoMHScoreHeads)
+            qIdxSub.bind(enc, index: 0)
+            keyPool.bind(enc, index: 1)
+            mhFineCandIdx.bind(enc, index: 2)
+            mhFineCandCount.bind(enc, index: 3)
+            mhHeadScores.bind(enc, index: 4)
+            mhTGStats.bind(enc, index: 5)
+            enc.setBytes(&mhPrm, length: plen, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: bxScore, height: byScore, depth: 1), threadsPerThreadgroup: tpg)
+        }
         QWCoarsePoolIndex.barrierIfConcurrent(enc)
 
         enc.setComputePipelineState(psoMHReduceLSE)
@@ -503,6 +570,7 @@ extension QWLSAOperator {
     private func encodeMultiHeadSelectBatch(
         _ enc: any MTLComputeCommandEncoder,
         ls: LayerState,
+        fullAttnLayer: Int,
         mhQIdxSub: QWTensorValue,
         listSub: QWTensorValue,
         countSub: QWTensorValue,
@@ -511,7 +579,8 @@ extension QWLSAOperator {
         remRows: Int,
         pos0: Int,
         batchUnits: Int,
-        step: Int
+        step: Int,
+        effBudgetBlocks: Int
     ) {
         let winBlk = QWLSAConfig.windowTokens / QWLSAConfig.poolSize
         let firstRow = step > 1 ? min(step - 1, remRows - 1) : 0
@@ -525,8 +594,11 @@ extension QWLSAOperator {
         let maxNumMiddle = max(0, maxMiddleEnd - 1)
         let maxTotalCoarse = maxTotalBlocks >> 2
         let maxNumCoarseMid = (maxMiddleEnd + 3) >> 2
-        let useTwoStage = (maxTotalBlocks > mhHeadScoreCols)
-            || (minNumMiddle > mhOneStageCap && minNumCoarseMid > mhCoarseCap)
+        let effCoarseCap = min(mhCoarseCap, max(2048, effBudgetBlocks * 2))
+        let effFineCandCap = effCoarseCap * 4
+        let useTwoStage = hasCoarseMHPool
+            && ((maxTotalBlocks > mhHeadScoreCols)
+                || (minNumMiddle > mhOneStageCap && minNumCoarseMid > effCoarseCap))
         let bqTile = (batchUnits == 1) ? 1 : min(4, batchUnits)
 
         let sinkSub: QWTensorValue
@@ -542,23 +614,26 @@ extension QWLSAOperator {
             hasSink = 0
         }
 
+        let packedSliceDim = UInt32(sliceDim) | (usesPolarMHKeys ? 0x8000_0000 : 0)
         var mhPrm = MHSelectParams(
-            T: UInt32(batchUnits), pos0: UInt32(pos0 + r0), sliceDim: UInt32(sliceDim),
+            T: UInt32(batchUnits), pos0: UInt32(pos0 + r0), sliceDim: packedSliceDim,
             kvHeads: UInt32(geometry.kvHeads), qHeads: UInt32(geometry.qHeads),
             qIndexStride: UInt32(qIndexStride),
             pooledMetaBytes: UInt32(pooledMetaBytes), pooledRowBytes: UInt32(pooledRowBytes),
-            budgetBlocks: UInt32(config.budgetBlocks), windowBlocks: UInt32(winBlk),
+            budgetBlocks: UInt32(effBudgetBlocks), windowBlocks: UInt32(winBlk),
             listStride: UInt32(listStride), scoreStride: UInt32(mhHeadScoreCols),
             headScoreStride: UInt32(mhHeadScoreCols), rowStep: UInt32(step), maxRow: UInt32(remRows),
             candCap: UInt32(Self.selectCandidateCap),
             bqTile: UInt32(bqTile), scoreTilesX: UInt32(mhScoreTilesX),
-            coarseCap: UInt32(useTwoStage ? mhCoarseCap : 0),
+            coarseCap: UInt32(useTwoStage ? effCoarseCap : 0),
             hasSink: hasSink, sinkRowStride: UInt32(geometry.qHeads), stageMode: useTwoStage ? 1 : 0)
         let plen = MemoryLayout<MHSelectParams>.stride
         let tpg = MTLSize(width: 256, height: 1, depth: 1)
 
-        if maxNumMiddle > config.budgetBlocks {
+        if maxNumMiddle > effBudgetBlocks {
             if useTwoStage {
+                ensureMHCoarseUpToDate(
+                    enc, ls: ls, fullAttnLayer: fullAttnLayer, targetCoarseBlocks: maxTotalCoarse)
                 encodeMHScoreAndCollect(
                     enc, qIdxSub: mhQIdxSub, keyPool: ls.pooledCoarseKeys, sinkSub: sinkSub,
                     batchUnits: batchUnits,
@@ -581,12 +656,12 @@ extension QWLSAOperator {
 
                 mhPrm.stageMode = 2
                 mhPrm.bqTile = 1
-                let maxFineItems = mhFineCandCap + 1 + winBlk
+                let maxFineItems = effFineCandCap + 1 + winBlk
                 encodeMHScoreAndCollect(
                     enc, qIdxSub: mhQIdxSub, keyPool: ls.pooledKeys, sinkSub: sinkSub,
                     batchUnits: batchUnits,
                     bxScore: (maxFineItems + 255) / 256,
-                    bxMid: (mhFineCandCap + 255) / 256,
+                    bxMid: (effFineCandCap + 255) / 256,
                     byScore: batchUnits,
                     mhPrm: &mhPrm)
             } else {
@@ -623,10 +698,15 @@ extension QWLSAOperator {
         safetensors: QWSafeTensorsContainer? = nil,
         attnLayers: [Int],
         maxContext: Int,
-        maxPrefillChunk: Int
+        maxPrefillChunk: Int,
+        layerSlidingWindows: [Int]? = nil
     ) throws -> QWLSAOperator? {
         guard lsaConfig.isEnabled && !geometry.usesAnyMLA && geometry.blockSparseGQAConfig == nil
             && !attnLayers.isEmpty && geometry.lsaInputDim > 0 else { return nil }
+        let swList = (0..<attnLayers.count).map { idx in
+            (layerSlidingWindows != nil && idx < layerSlidingWindows!.count) ? max(0, layerSlidingWindows![idx]) : 0
+        }
+        guard swList.contains(0) else { return nil }
         let strategy = lsaConfig.resolvingRuntimeStrategy(
             qHeads: geometry.qHeads,
             kvHeads: geometry.kvHeads,
@@ -654,8 +734,13 @@ extension QWLSAOperator {
                 }
             } else {
                 let shape = [indexDim, inDim]
-                for vLayer in attnLayers {
+                for (idx, vLayer) in attnLayers.enumerated() {
                     let physLayer = geometry.executionPlan[vLayer]
+                    if swList[idx] > 0 {
+                        layerWeights.append(.init(
+                            physicalLayer: physLayer, wqIdxF16: [], wkIdxF16: [], isHeadFactorized: false))
+                        continue
+                    }
                     let wqLoaded = try? loaded.readF16Tensor("layers.\(physLayer).wq_idx", expectedShape: shape)
                     let wkLoaded = try? loaded.readF16Tensor("layers.\(physLayer).wk_idx", expectedShape: shape)
                     let wq = wqLoaded ?? QWLSASidecar.synthesizeDeterministicOrthogonalBasis(
@@ -683,9 +768,12 @@ extension QWLSAOperator {
             } else {
                 synth = nil
             }
-            for vLayer in attnLayers {
+            for (idx, vLayer) in attnLayers.enumerated() {
                 let physLayer = geometry.executionPlan[vLayer]
-                if let pair = synth?[physLayer] {
+                if swList[idx] > 0 {
+                    layerWeights.append(.init(
+                        physicalLayer: physLayer, wqIdxF16: [], wkIdxF16: [], isHeadFactorized: false))
+                } else if let pair = synth?[physLayer] {
                     layerWeights.append(.init(
                         physicalLayer: physLayer, wqIdxF16: pair.wq, wkIdxF16: pair.wk, isHeadFactorized: false))
                 } else {
@@ -700,6 +788,8 @@ extension QWLSAOperator {
             hal: hal, geometry: geometry, config: resolvedConfig,
             indexDim: indexDim, layerWeights: layerWeights,
             maxContext: maxContext, maxPrefillChunk: maxPrefillChunk,
-            isMultiHeadDirect: useFullMHDirect)
+            isMultiHeadDirect: useFullMHDirect,
+            layerSlidingWindows: swList,
+            mzfMode: lsaConfig.mzfMode)
     }
 }

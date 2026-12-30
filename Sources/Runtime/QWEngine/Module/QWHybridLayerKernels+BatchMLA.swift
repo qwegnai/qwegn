@@ -49,7 +49,8 @@ extension FullAttentionLayerKernel {
                     position: sess.position,
                     state: mlaState.layers[fullAttnIdx],
                     mropePositions: sess.mropeSlice(
-                        pos: sess.position, count: 1, mropeLayout: mla.mropeLayout)
+                        pos: sess.position, count: 1, mropeLayout: mla.mropeLayout),
+                    sessionState: mlaState
                 ))
             }
             try mla.encodeDecodeBatch(
@@ -91,9 +92,13 @@ extension FullAttentionLayerKernel {
         let kOff = ((B * qOut * 2 + 15) & ~15)
         let kTmp = QWTensorValue(region: psc.attnY16.region, offset: psc.attnY16.offset + kOff,
                                  shape: QWTensorShape([B * kvC], .f16))
+        let rowScales = (w.gateRank1 != nil || w.oRank1 != nil) ? sessions.map(\.rank1AdapterScale) : nil
         if usesPerKindZeroTail {
             let ln1Slice = driver.prefixRows(psc.ln1, rows: B, cols: H, dt: .f16)
             try batchMLP.encodeProjection(enc, input: ln1Slice, weight: w.q, output: qTmp, activeRows: B)
+            try driver.encodeAttnGateRank1IfNeeded(
+                enc, attn: w, x: ln1Slice, y: qTmp, rows: B, yRowStride: qOut,
+                perRowScales: rowScales, emitBarrier: true)
             try batchMLP.encodeProjection(enc, input: ln1Slice, weight: w.k, output: kTmp, activeRows: B)
             try batchMLP.encodeProjection(
                 enc, input: ln1Slice, weight: w.v,
@@ -105,12 +110,17 @@ extension FullAttentionLayerKernel {
                 rows: B)
             enc.memoryBarrier(scope: .buffers)
         } else {
+            let ln1Slice = driver.prefixRows(psc.ln1, rows: B, cols: H, dt: .f16)
+            let attnYSlice = driver.prefixRows(psc.attnY16, rows: B, cols: geometry.attnTotalN, dt: .f16)
             try batchMLP.encodeProjection(
                 enc,
-                input: driver.prefixRows(psc.ln1, rows: B, cols: H, dt: .f16),
+                input: ln1Slice,
                 weight: w.qkvProj,
-                output: driver.prefixRows(psc.attnY16, rows: B, cols: geometry.attnTotalN, dt: .f16),
+                output: attnYSlice,
                 activeRows: B)
+            try driver.encodeAttnGateRank1IfNeeded(
+                enc, attn: w, x: ln1Slice, y: attnYSlice, rows: B, yRowStride: geometry.attnTotalN,
+                perRowScales: rowScales, emitBarrier: true)
             enc.memoryBarrier(scope: .buffers)
         }
         let layerSW = geometry.virtualLayerSlidingWindow(l)
@@ -150,6 +160,32 @@ extension FullAttentionLayerKernel {
         if let batchPartials {
             enc.useResource(batchPartials.region.buffer, usage: [.read, .write])
         }
+        let lsa = (layerSW == 0) ? driver.lsaOperator : nil
+        var slotSparseSelections: [(isSparse: Bool, list: QWTensorValue, count: QWTensorValue)?] =
+            Array(repeating: nil, count: B)
+        if let lsa {
+            var anySparse = false
+            for b in 0..<B {
+                let sess = sessions[b]
+                guard let lsaState = sess.lsaBatchState else {
+                    throw QWEngineDriverError.state("missing per-session LSA batch state")
+                }
+                let pos = sess.position
+                let views = sess.attnKVViews[fullAttnIdx]
+                let qRow = driver.stridedRow(psc.attQR16, row: b, cols: qOut, dt: .f16)
+                let kRow = driver.stridedRow(psc.attKR16, row: b, cols: kvC, dt: .f16)
+                let useOnlineKappa = sess.stochastic.map { !$0.config.isGreedy && !$0.config.hasExplicitSeed } ?? false
+                let decThresh = lsa.decodeSparseThreshold(
+                    kvBits: views.k.mode.bitsPerElement, sequenceLength: pos, useOnlineKappa: useOnlineKappa)
+                let isSparse = pos >= decThresh
+                if isSparse { anySparse = true }
+                let sel = lsa.encodeBatchSlotIndexAndSelect(
+                    enc, qgate: qRow, kIn: kRow, sessionState: lsaState,
+                    fullAttnLayer: fullAttnIdx, pos0: pos, slotIndex: b, isSparse: isSparse)
+                slotSparseSelections[b] = (isSparse: isSparse, list: sel.list, count: sel.count)
+            }
+            if anySparse { enc.memoryBarrier(scope: .buffers) }
+        }
         for b in 0..<B {
             let sess = sessions[b]
             let pos = sess.position
@@ -158,15 +194,26 @@ extension FullAttentionLayerKernel {
             let kRow = driver.stridedRow(psc.attKR16, row: b, cols: kvC, dt: .f16)
             let vRow = driver.stridedRow(psc.attV16, row: b, cols: kvC, dt: .f16)
             let oRow = driver.stridedRow(psc.attOut, row: b, cols: qC, dt: .f16)
-            let activeKeys = layerSW > 0 ? min(pos + 1, layerSW) : (pos + 1)
             let slotPartials: QWMRegion = batchPartials.map { bp in
                 QWMRegion(buffer: bp.region.buffer, base: bp.region.base + b * bp.rowBytes, length: bp.rowBytes)
             } ?? driver.sc.partials
-            try attnDecode.encode(
-                enc, qgate: qRow, kv: views, knew: kRow, vnew: vRow,
-                partials: slotPartials, out: oRow,
-                C: pos, splits: QWAttnDecode.splits(forKeys: activeKeys, kvHeads: geometry.kvHeads, gpuCores: driver.hal.caps.gpuCores),
-                slidingWindow: layerSW)
+            if let lsa, let sel = slotSparseSelections[b], sel.isSparse {
+                let activeKeys = min(pos + 1, lsa.effectiveBudget(forSequenceLength: pos + 1) + 640)
+                try attnDecode.encodeSparse(
+                    enc, qgate: qRow, kv: views, knew: kRow, vnew: vRow,
+                    partials: slotPartials, out: oRow,
+                    blockList: sel.list, blockCount: sel.count,
+                    C: pos,
+                    splits: QWAttnDecode.splits(forKeys: activeKeys, kvHeads: geometry.kvHeads, gpuCores: driver.hal.caps.gpuCores),
+                    listStride: lsa.listStride)
+            } else {
+                let activeKeys = layerSW > 0 ? min(pos + 1, layerSW) : (pos + 1)
+                try attnDecode.encode(
+                    enc, qgate: qRow, kv: views, knew: kRow, vnew: vRow,
+                    partials: slotPartials, out: oRow,
+                    C: pos, splits: QWAttnDecode.splits(forKeys: activeKeys, kvHeads: geometry.kvHeads, gpuCores: driver.hal.caps.gpuCores),
+                    slidingWindow: layerSW)
+            }
             if batchPartials == nil && b + 1 < B {
                 enc.memoryBarrier(scope: .buffers)
             }
@@ -180,12 +227,17 @@ extension FullAttentionLayerKernel {
                 seqLen: B, qHeads: geometry.qHeads, headDim: geometry.headDim)
             enc.memoryBarrier(scope: .buffers)
         }
+        let batchAttOut = driver.prefixRows(psc.attOut, rows: B, cols: qC, dt: .f16)
+        let batchO16 = driver.prefixRows(psc.o16, rows: B, cols: H, dt: .f16)
         try batchMLP.encodeProjection(
             enc,
-            input: driver.prefixRows(psc.attOut, rows: B, cols: qC, dt: .f16),
+            input: batchAttOut,
             weight: w.o,
-            output: driver.prefixRows(psc.o16, rows: B, cols: H, dt: .f16),
+            output: batchO16,
             activeRows: B)
+        try driver.encodeAttnORank1IfNeeded(
+            enc, attn: w, x: batchAttOut, y: batchO16, rows: B,
+            perRowScales: rowScales, emitBarrier: true)
         enc.memoryBarrier(scope: .buffers)
         if let oBias = w.oBias {
             try QWNorm.encodeAddBiasF16(

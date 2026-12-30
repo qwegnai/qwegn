@@ -8,7 +8,14 @@ import QWMTP
 final class QWInkling2PrefixCache: @unchecked Sendable {
     struct Key: Hashable, Sendable {
         let salt: String?
+        let lsaMZFPolar: Bool
         let tokens: [Int]
+
+        init(salt: String?, lsaMZFPolar: Bool = false, tokens: [Int]) {
+            self.salt = salt
+            self.lsaMZFPolar = lsaMZFPolar
+            self.tokens = tokens
+        }
     }
 
     struct VisitSlice: Sendable {
@@ -109,27 +116,30 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
     func matchLongestPrefix(
         tokens: [Int], salt: String?, limit: Int, allowExact: Bool = false,
         requireLSA: Bool = false, requireDSpark: Bool = false, requireDFlash: Bool = false,
-        touchOnHit: Bool = true
+        lsaMZFPolar: Bool = false, touchOnHit: Bool = true
     ) -> Entry? {
         guard limit > 0, core.isEnabled else { return nil }
         if allowExact, limit >= tokens.count {
-            let exactKey = Key(salt: salt, tokens: tokens)
-            if let exactStored = core.value(for: exactKey, touchOnHit: false),
-               exactStored.value.finalNormRow != nil,
-               Self.satisfiesRequirements(exactStored.value, requireLSA: requireLSA,
-                                          requireDSpark: requireDSpark, requireDFlash: requireDFlash) {
-                if touchOnHit { _ = core.value(for: exactKey, touchOnHit: true) }
-                return exactStored.value
-            }
-            if salt != nil {
-                let sharedKey = Key(salt: nil, tokens: tokens)
-                if core.isSharedBaseKey(sharedKey),
-                   let sharedStored = core.value(for: sharedKey, touchOnHit: false),
-                   sharedStored.value.finalNormRow != nil,
-                   Self.satisfiesRequirements(sharedStored.value, requireLSA: requireLSA,
+            let polarModes = requireLSA ? [lsaMZFPolar] : [lsaMZFPolar, !lsaMZFPolar]
+            for polar in polarModes {
+                let exactKey = Key(salt: salt, lsaMZFPolar: polar, tokens: tokens)
+                if let exactStored = core.value(for: exactKey, touchOnHit: false),
+                   exactStored.value.finalNormRow != nil,
+                   Self.satisfiesRequirements(exactStored.value, requireLSA: requireLSA,
                                               requireDSpark: requireDSpark, requireDFlash: requireDFlash) {
-                    if touchOnHit { _ = core.value(for: sharedKey, touchOnHit: true) }
-                    return sharedStored.value
+                    if touchOnHit { _ = core.value(for: exactKey, touchOnHit: true) }
+                    return exactStored.value
+                }
+                if salt != nil {
+                    let sharedKey = Key(salt: nil, lsaMZFPolar: polar, tokens: tokens)
+                    if core.isSharedBaseKey(sharedKey),
+                       let sharedStored = core.value(for: sharedKey, touchOnHit: false),
+                       sharedStored.value.finalNormRow != nil,
+                       Self.satisfiesRequirements(sharedStored.value, requireLSA: requireLSA,
+                                                  requireDSpark: requireDSpark, requireDFlash: requireDFlash) {
+                        if touchOnHit { _ = core.value(for: sharedKey, touchOnHit: true) }
+                        return sharedStored.value
+                    }
                 }
             }
         }
@@ -139,7 +149,7 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
         var bestKey: Key? = nil
         var bestEntry: Entry? = nil
         var bestLen = 0
-        for (k, stored) in snapshot.entries where k.tokens.count <= prefixLimit {
+        for (k, stored) in snapshot.entries where k.tokens.count <= prefixLimit && (!requireLSA || k.lsaMZFPolar == lsaMZFPolar) {
             let matchesSalt = k.salt == salt || (salt != nil && k.salt == nil && snapshot.sharedBaseKeys.contains(k))
             guard matchesSalt else { continue }
             guard Self.satisfiesRequirements(stored.value, requireLSA: requireLSA,
@@ -156,6 +166,25 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
             return touchOnHit ? (core.value(for: bestKey, touchOnHit: true)?.value ?? bestEntry) : bestEntry
         }
         return nil
+    }
+
+    static func estimateEntryBytes(
+        slot: Ink2SlotState, kvModeRaw: UInt32, tokenCount: Int, slidingWindow: Int,
+        dflash: QWDFlashDrafter? = nil, lsaOperator: QWLSAOperator? = nil
+    ) -> Int {
+        var bytes = slot.convStatesSlab.length + tokenCount * MemoryLayout<Int>.stride
+        for kv in slot.visitKVs {
+            let count = kv.isSliding ? min(tokenCount, slidingWindow) : tokenCount
+            bytes += count * 2 * kv.rowBytes
+            if kvModeRaw != 0 { bytes += count * 2 * kv.metaRowBytes }
+        }
+        if let dfSlot = dflash?.sessionSlots.first {
+            bytes += dfSlot.kSlab.bytes + dfSlot.vSlab.bytes
+        }
+        if let lsa = lsaOperator {
+            bytes += lsa.fullIndexerStateBytes(position: tokenCount)
+        }
+        return bytes
     }
 
     static func captureFinalNormRow(session: QWInkling2Session, lastChunkRows: Int, hidden: Int) -> Data {
@@ -242,7 +271,8 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
             bytes += capturedLsa.count
         }
         bytes += finalNormRow?.count ?? 0
-        return Entry(key: Key(salt: salt, tokens: tokens), convData: convData,
+        let lsaPolar = (slot.slotIndex == 0 && lsaOperator?.mzfMode.usesPolarSidecars == true)
+        return Entry(key: Key(salt: salt, lsaMZFPolar: lsaPolar, tokens: tokens), convData: convData,
                      visitSlices: slices, dsparkSlices: dsparkSlices, dsparkLastTap: dsparkLastTap,
                      dflashState: dflashState,
                      lsaIndexerData: lsaData, finalNormRow: finalNormRow, byteCount: bytes)
@@ -369,11 +399,13 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
 
     /// Computes the longest common prefix (`>= 128` tokens) shared with any cached entry
     /// of the same salt so branching turns checkpoint the fork boundary.
-    func sharedBranchPrefixLength(for tokens: [Int], salt: String?, minPrefix: Int = 128) -> Int? {
+    func sharedBranchPrefixLength(
+        for tokens: [Int], salt: String?, lsaMZFPolar: Bool = false, minPrefix: Int = 128
+    ) -> Int? {
         guard core.isEnabled, tokens.count > minPrefix else { return nil }
         let snap = core.snapshotOrderedEntries()
         var best = 0
-        for (k, _) in snap.entries where k.salt == salt {
+        for (k, _) in snap.entries where k.salt == salt && k.lsaMZFPolar == lsaMZFPolar {
             let lim = min(tokens.count, k.tokens.count)
             guard lim > max(best, minPrefix) else { continue }
             var common = 0
@@ -410,7 +442,13 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
                 value: entry,
                 charge: entry.byteCount,
                 tokenCount: entry.key.tokens.count,
-                isBranchCheckpoint: isBranchCheckpoint || entry.finalNormRow == nil
+                isBranchCheckpoint: isBranchCheckpoint || entry.finalNormRow == nil,
+                protectingBranch: { cand in
+                    cand.salt == entry.key.salt
+                        && cand.lsaMZFPolar == entry.key.lsaMZFPolar
+                        && cand.tokens.count < entry.key.tokens.count
+                        && entry.key.tokens.starts(with: cand.tokens)
+                }
             )
         } else {
             let hist64 = entry.key.tokens.map(Int64.init)
@@ -428,6 +466,7 @@ final class QWInkling2PrefixCache: @unchecked Sendable {
                 isSharedBase: false
             ) { candKey, candCount in
                 candKey.salt == entry.key.salt
+                    && candKey.lsaMZFPolar == entry.key.lsaMZFPolar
                     && candCount <= entry.key.tokens.count
                     && entry.key.tokens.prefix(candCount).elementsEqual(candKey.tokens.prefix(candCount))
             }

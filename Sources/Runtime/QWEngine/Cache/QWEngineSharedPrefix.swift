@@ -66,8 +66,14 @@ struct QWEnginePrefixState: Sendable {
     }
 
     var memoryBytes: Int {
-        recData.count + ringData.count + (shortConvRingData?.count ?? 0) + (trunkHiddenData?.count ?? 0) + (mlaIndexerData?.count ?? 0) +
-            (dflashKData?.count ?? 0) + (dflashVData?.count ?? 0) + (dsparkRingData?.count ?? 0)
+        var total: Int = recData.count + ringData.count
+        total += shortConvRingData?.count ?? 0
+        total += trunkHiddenData?.count ?? 0
+        total += mlaIndexerData?.count ?? 0
+        total += dflashKData?.count ?? 0
+        total += dflashVData?.count ?? 0
+        total += dsparkRingData?.count ?? 0
+        return total
     }
 
     func validateDestination(_ session: QWEngineSession, requiresRoundMetadata: Bool) throws {
@@ -212,10 +218,14 @@ extension QWEngineSessionState {
                                     mtpCache: QWKVCache?, maxBytes: Int,
                                     mlaIndexerData: Data? = nil) throws -> QWEngineSharedPrefix {
         try validate(session, cache: cache, mtpCache: mtpCache)
-        let stateBytes = session.recSlab.bytes + session.ringSlab.bytes
-            + (session.shortConvRingSlab?.bytes ?? 0) + (session.trunkHidden?.bytes ?? 0) +
-            (mlaIndexerData?.count ?? 0) + (session.dflashSlot.map { $0.kSlab.bytes + $0.vSlab.bytes } ?? 0)
-            + (session.dsparkSlot?.ringBytes ?? 0)
+        var stateBytes: Int = session.recSlab.bytes + session.ringSlab.bytes
+        stateBytes += session.shortConvRingSlab?.bytes ?? 0
+        stateBytes += session.trunkHidden?.bytes ?? 0
+        stateBytes += mlaIndexerData?.count ?? 0
+        if let dSlot = session.dflashSlot {
+            stateBytes += dSlot.kSlab.bytes + dSlot.vSlab.bytes
+        }
+        stateBytes += session.dsparkSlot?.ringBytes ?? 0
         guard maxBytes >= stateBytes, session.position == cache.written(session.kv),
               mtpCache == nil || (session.roundRecord.consumedCount == session.position &&
                   session.roundRecord.absolutePosition == session.position &&

@@ -30,7 +30,19 @@ struct QWInk2DSparkAttnCombineParams {
     uint32_t splits;
 };
 
-/// Split-KV bidirectional GQA for DSpark (`tg.y = bGrp * splits + sp`; `splits == 1` writes directOut).
+METAL_FUNC bfloat4 qw_ink2_dspark_load_bf4(
+    device const bfloat* row, uint dBase, uint headDim, bool aligned4
+) {
+    if (aligned4) return *(device const bfloat4*)(row + dBase);
+    return bfloat4(
+        (dBase + 0u < headDim) ? row[dBase + 0u] : bfloat(0.0f),
+        (dBase + 1u < headDim) ? row[dBase + 1u] : bfloat(0.0f),
+        (dBase + 2u < headDim) ? row[dBase + 2u] : bfloat(0.0f),
+        (dBase + 3u < headDim) ? row[dBase + 3u] : bfloat(0.0f)
+    );
+}
+
+/// Split-KV bidirectional GQA for DSpark (`tg.y = bGrp * splits + sp`; 512 threads = 16 SGs: 8 Q rows x 4 GQA heads/TG).
 kernel void qwg_ink2_dspark_attn_gqa_split(device const bfloat* qProp [[buffer(0)]],
                                            device const bfloat* kProp [[buffer(1)]],
                                            device const bfloat* vProp [[buffer(2)]],
@@ -45,46 +57,47 @@ kernel void qwg_ink2_dspark_attn_gqa_split(device const bfloat* qProp [[buffer(0
                                            uint lane [[thread_index_in_simdgroup]]) {
     const uint kvh = tg.x;
     const uint sp = (p.splits > 0u) ? (tg.y % p.splits) : 0u;
-    const uint bStart = ((p.splits > 0u) ? (tg.y / p.splits) : tg.y) * 4u;
+    const uint bStart = ((p.splits > 0u) ? (tg.y / p.splits) : tg.y) * 8u;
     const uint gqa = (p.nKV > 0u) ? (p.nH / p.nKV) : 0u;
-    const uint gStart = tg.z * 2u;
-    const uint chunks = (p.headDim + 31u) / 32u;
-    if (kvh >= p.nKV || sp >= p.splits || bStart >= p.activeQRows || gStart >= gqa || chunks > 4u) return;
+    const uint gStart = tg.z * 4u;
+    if (kvh >= p.nKV || sp >= p.splits || bStart >= p.activeQRows || gStart >= gqa || p.headDim > 128u) return;
 
-    const uint bCnt = min(4u, p.activeQRows - bStart);
-    const uint gCnt = min(2u, gqa - gStart);
+    const uint bCnt = min(8u, p.activeQRows - bStart);
+    const uint gCnt = min(4u, gqa - gStart);
     const uint hBase = kvh * gqa + gStart;
     const uint qDim = p.nH * p.headDim;
     const uint kvDim = p.nKV * p.headDim;
     const uint qStride = (p.qStride > 0u) ? p.qStride : qDim;
     const uint kvPStride = (p.kvPropStride > 0u) ? p.kvPropStride : kvDim;
-
-    float qVec[4][2][4];
-    #pragma clang loop unroll(full)
-    for (uint bb = 0u; bb < 4u; ++bb) {
-        #pragma clang loop unroll(full)
-        for (uint g = 0u; g < 2u; ++g) {
-            const bool activeQ = (bb < bCnt && g < gCnt);
-            device const bfloat* qRow = activeQ
-                ? (qProp + size_t(p.qRowOffset + bStart + bb) * qStride + size_t(hBase + g) * p.headDim)
-                : qProp;
-            #pragma clang loop unroll(full)
-            for (uint c = 0u; c < 4u; ++c) {
-                const uint d = lane + c * 32u;
-                qVec[bb][g][c] = (activeQ && c < chunks && d < p.headDim) ? float(qRow[d]) : 0.0f;
-            }
-        }
-    }
-
-    threadgroup float vSh[8][132];
-    threadgroup float scoreSh[8][8];
+    const bool aligned4 = ((p.headDim & 3u) == 0u) && ((qStride & 3u) == 0u) && ((kvPStride & 3u) == 0u);
+    const uint dBase = lane * 4u;
+    const bool activeD = (dBase < p.headDim);
 
     const uint qB = simd_id >> 1u;
-    const uint qG = simd_id & 1u;
-    const bool qActive = (qB < bCnt && qG < gCnt);
-    float mReg = -INFINITY;
-    float lReg = 0.0f;
-    float oReg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint gOff = (simd_id & 1u) * 2u;
+    const bool qActive = (qB < bCnt && gOff < gCnt);
+    const uint gLocalCnt = qActive ? min(2u, gCnt - gOff) : 0u;
+
+    float4 q4[2];
+    float mReg[2];
+    float lReg[2];
+    float4 oReg[2];
+    #pragma clang loop unroll(full)
+    for (uint g = 0u; g < 2u; ++g) {
+        if (g < gLocalCnt && activeD) {
+            device const bfloat* qRow =
+                qProp + size_t(p.qRowOffset + bStart + qB) * qStride + size_t(hBase + gOff + g) * p.headDim;
+            q4[g] = float4(qw_ink2_dspark_load_bf4(qRow, dBase, p.headDim, aligned4));
+        } else {
+            q4[g] = float4(0.0f);
+        }
+        mReg[g] = -INFINITY;
+        lReg[g] = 0.0f;
+        oReg[g] = float4(0.0f);
+    }
+
+    threadgroup bfloat4 kSh[8][33];
+    threadgroup bfloat4 vSh[8][33];
 
     const uint ctxCount = (p.ctxEnd > p.ctxStart) ? (p.ctxEnd - p.ctxStart) : 0u;
     const uint chunk = (ctxCount + p.splits - 1u) / p.splits;
@@ -92,98 +105,95 @@ kernel void qwg_ink2_dspark_attn_gqa_split(device const bfloat* qProp [[buffer(0
     const uint cEnd = min(ctxCount, cStart + chunk);
     const uint splitCtxKeys = cEnd - cStart;
     const uint totalKeys = splitCtxKeys + ((sp == 0u) ? p.B : 0u);
+    const uint loadRow = simd_id & 7u;
+    const bool loadV = (simd_id >= 8u);
 
+    #pragma clang loop unroll(disable)
     for (uint tileBase = 0u; tileBase < totalKeys; tileBase += 8u) {
         const uint tileCnt = min(8u, totalKeys - tileBase);
-        if (simd_id < tileCnt) {
-            const uint kPos = tileBase + simd_id;
-            device const bfloat* kRow;
-            device const bfloat* vRow;
+        if (loadRow < tileCnt && activeD) {
+            const uint kPos = tileBase + loadRow;
+            device const bfloat* srcRow;
             if (kPos < splitCtxKeys) {
                 const uint j = p.ctxStart + cStart + kPos;
                 const uint slot = (p.sliding != 0u) ? (j % p.ringCap) : j;
                 const size_t kvOff = size_t(slot) * kvDim + size_t(kvh) * p.headDim;
-                kRow = kCache + kvOff;
-                vRow = vCache + kvOff;
+                srcRow = (loadV ? vCache : kCache) + kvOff;
             } else {
                 const uint bp = kPos - splitCtxKeys;
                 const size_t pOff = size_t(bp) * kvPStride + size_t(kvh) * p.headDim;
-                kRow = kProp + pOff;
-                vRow = vProp + pOff;
+                srcRow = (loadV ? vProp : kProp) + pOff;
             }
-            float kVec[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            #pragma unroll
-            for (uint c = 0u; c < 4u; ++c) {
-                if (c < chunks) {
-                    const uint d = lane + c * 32u;
-                    float kv = 0.0f;
-                    float vv = 0.0f;
-                    if (d < p.headDim) {
-                        kv = float(kRow[d]);
-                        vv = float(vRow[d]);
-                    }
-                    kVec[c] = kv;
-                    vSh[simd_id][lane + c * 32u] = vv;
-                }
-            }
-            #pragma clang loop unroll(full)
-            for (uint qb = 0u; qb < 4u; ++qb) {
-                #pragma clang loop unroll(full)
-                for (uint qg = 0u; qg < 2u; ++qg) {
-                    if (qb < bCnt && qg < gCnt) {
-                        float dotAcc = 0.0f;
-                        #pragma clang loop unroll(full)
-                        for (uint c = 0u; c < 4u; ++c) {
-                            if (c < chunks) dotAcc += qVec[qb][qg][c] * kVec[c];
-                        }
-                        const float s = simd_sum(dotAcc) * p.scale;
-                        if (lane == 0u) scoreSh[simd_id][qb * 2u + qg] = s;
-                    }
-                }
-            }
+            const bfloat4 vec = qw_ink2_dspark_load_bf4(srcRow, dBase, p.headDim, aligned4);
+            if (loadV) vSh[loadRow][lane] = vec;
+            else kSh[loadRow][lane] = vec;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
         if (qActive) {
+            #pragma clang loop unroll(disable)
             for (uint s = 0u; s < tileCnt; ++s) {
-                const float sVal = scoreSh[s][simd_id];
-                const float mNew = max(mReg, sVal);
-                const float expPrev = (lReg > 0.0f) ? metal::exp(mReg - mNew) : 0.0f;
-                const float w = metal::exp(sVal - mNew);
-                lReg = lReg * expPrev + w;
-                #pragma unroll
-                for (uint c = 0u; c < 4u; ++c) {
-                    if (c < chunks) oReg[c] = oReg[c] * expPrev + w * vSh[s][lane + c * 32u];
+                const float4 kf = activeD ? float4(kSh[s][lane]) : float4(0.0f);
+                const float4 vf = activeD ? float4(vSh[s][lane]) : float4(0.0f);
+                #pragma clang loop unroll(full)
+                for (uint g = 0u; g < 2u; ++g) {
+                    if (g < gLocalCnt) {
+                        const float4 qv = q4[g];
+                        const float dot4 = qv.x * kf.x + qv.y * kf.y + qv.z * kf.z + qv.w * kf.w;
+                        const float sVal = simd_sum(dot4) * p.scale;
+                        const float mNew = max(mReg[g], sVal);
+                        const float expPrev = (lReg[g] > 0.0f) ? metal::exp(mReg[g] - mNew) : 0.0f;
+                        const float w = metal::exp(sVal - mNew);
+                        lReg[g] = lReg[g] * expPrev + w;
+                        oReg[g] = oReg[g] * expPrev + w * vf;
+                        mReg[g] = mNew;
+                    }
                 }
-                mReg = mNew;
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tileBase + 8u < totalKeys) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     if (!qActive) return;
     const uint bLocal = bStart + qB;
-    const uint h = hBase + qG;
-    if (p.splits == 1u) {
-        const size_t oTok = size_t(p.qRowOffset + bLocal) * qDim;
-        device bfloat* oRow = directOut + oTok + size_t(h) * p.headDim;
-        const float invL = (lReg > 0.0f) ? (1.0f / lReg) : 0.0f;
-        #pragma unroll
-        for (uint c = 0u; c < 4u; ++c) {
-            if (c < chunks) {
-                const uint d = lane + c * 32u;
-                if (d < p.headDim) oRow[d] = qw_ink2_bf16(oReg[c] * invL);
+    const size_t oTok = size_t(p.qRowOffset + bLocal) * qDim;
+    #pragma clang loop unroll(full)
+    for (uint g = 0u; g < 2u; ++g) {
+        if (g >= gLocalCnt) break;
+        const uint h = hBase + gOff + g;
+        if (p.splits == 1u) {
+            if (activeD) {
+                device bfloat* oRow = directOut + oTok + size_t(h) * p.headDim;
+                const float invL = (lReg[g] > 0.0f) ? (1.0f / lReg[g]) : 0.0f;
+                const float4 res = oReg[g] * invL;
+                if (aligned4) {
+                    *(device bfloat4*)(oRow + dBase) = bfloat4(
+                        qw_ink2_bf16(res.x), qw_ink2_bf16(res.y),
+                        qw_ink2_bf16(res.z), qw_ink2_bf16(res.w)
+                    );
+                } else {
+                    if (dBase + 0u < p.headDim) oRow[dBase + 0u] = qw_ink2_bf16(res.x);
+                    if (dBase + 1u < p.headDim) oRow[dBase + 1u] = qw_ink2_bf16(res.y);
+                    if (dBase + 2u < p.headDim) oRow[dBase + 2u] = qw_ink2_bf16(res.z);
+                    if (dBase + 3u < p.headDim) oRow[dBase + 3u] = qw_ink2_bf16(res.w);
+                }
             }
-        }
-        return;
-    }
-    const size_t slotIdx = (size_t(bLocal) * p.nH + h) * p.splits + sp;
-    if (lane == 0u) partML[slotIdx] = float2(mReg, lReg);
-    device float* pOut = partO + slotIdx * p.headDim;
-    #pragma unroll
-    for (uint c = 0u; c < 4u; ++c) {
-        if (c < chunks) {
-            const uint d = lane + c * 32u;
-            if (d < p.headDim) pOut[d] = oReg[c];
+        } else {
+            const size_t slotIdx = (size_t(bLocal) * p.nH + h) * p.splits + sp;
+            if (lane == 0u) partML[slotIdx] = float2(mReg[g], lReg[g]);
+            if (activeD) {
+                device float* pOut = partO + slotIdx * p.headDim;
+                if (aligned4) {
+                    *(device float4*)(pOut + dBase) = oReg[g];
+                } else {
+                    if (dBase + 0u < p.headDim) pOut[dBase + 0u] = oReg[g].x;
+                    if (dBase + 1u < p.headDim) pOut[dBase + 1u] = oReg[g].y;
+                    if (dBase + 2u < p.headDim) pOut[dBase + 2u] = oReg[g].z;
+                    if (dBase + 3u < p.headDim) pOut[dBase + 3u] = oReg[g].w;
+                }
+            }
         }
     }
 }

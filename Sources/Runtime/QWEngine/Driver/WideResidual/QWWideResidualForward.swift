@@ -121,6 +121,16 @@ final class QWWideResidualForward: @unchecked Sendable {
     let pSMQAIdxKNorm: any MTLComputePipelineState
     let pSMQAIdxScore: any MTLComputePipelineState
     let pSMQAIdxScoreTiled: any MTLComputePipelineState
+    let pSMQAMZFIdxKNormPack: (any MTLComputePipelineState)?
+    let pSMQAMZFIdxScoreLM4: (any MTLComputePipelineState)?
+    let pSMQAMZFIdxScoreNAXLM4: (any MTLComputePipelineState)?
+    let pSMQAMZFTopKPart: any MTLComputePipelineState
+    let pSMQAMZFTopKMerge: any MTLComputePipelineState
+    let pSMQAEmeansStageMacros: (any MTLComputePipelineState)?
+    let pSMQAEmeansScoreCoarse: (any MTLComputePipelineState)?
+    let pSMQAEmeansScoreCands: (any MTLComputePipelineState)?
+    let pSMQAEmeansFlatFallback: (any MTLComputePipelineState)?
+    let pSMQAEmeansPipes: QWCoarsePoolIndex.Pipelines?
     let pSMQAIdxSelect: any MTLComputePipelineState
     let pSMQADenseAttn: any MTLComputePipelineState
     let pSMQASparseAttn: any MTLComputePipelineState
@@ -166,6 +176,31 @@ final class QWWideResidualForward: @unchecked Sendable {
         self.pSMQAIdxKNorm = try hal.pipeline("qwg_smqa_indexer_knorm_cache")
         self.pSMQAIdxScore = try hal.pipeline("qwg_smqa_indexer_score")
         self.pSMQAIdxScoreTiled = try hal.pipeline("qwg_smqa_indexer_score_tiled")
+        if session.mzfMode.usesPolarSidecars {
+            self.pSMQAMZFIdxKNormPack = try hal.pipeline("qwg_smqa_mzf_indexer_knorm_pack")
+            self.pSMQAMZFIdxScoreLM4 = try hal.pipeline("qwg_smqa_mzf_indexer_score_lm4")
+            self.pSMQAMZFIdxScoreNAXLM4 = hal.caps.isMetal4TensorCapable
+                ? try hal.pipeline("qwg_smqa_mzf_indexer_score_nax_lm4") : nil
+        } else {
+            self.pSMQAMZFIdxKNormPack = nil
+            self.pSMQAMZFIdxScoreLM4 = nil
+            self.pSMQAMZFIdxScoreNAXLM4 = nil
+        }
+        self.pSMQAMZFTopKPart = try hal.pipeline("qwg_smqa_mzf_topk_part")
+        self.pSMQAMZFTopKMerge = try hal.pipeline("qwg_smqa_mzf_topk_merge")
+        if session.smqaEmeansScratch != nil {
+            self.pSMQAEmeansStageMacros = try hal.pipeline("qwg_smqa_emeans_stage_macros")
+            self.pSMQAEmeansScoreCoarse = try hal.pipeline("qwg_smqa_emeans_score_coarse")
+            self.pSMQAEmeansScoreCands = try hal.pipeline("qwg_smqa_emeans_score_cands")
+            self.pSMQAEmeansFlatFallback = try hal.pipeline("qwg_smqa_emeans_flat_fallback")
+            self.pSMQAEmeansPipes = try QWCoarsePoolIndex.Pipelines(hal: hal)
+        } else {
+            self.pSMQAEmeansStageMacros = nil
+            self.pSMQAEmeansScoreCoarse = nil
+            self.pSMQAEmeansScoreCands = nil
+            self.pSMQAEmeansFlatFallback = nil
+            self.pSMQAEmeansPipes = nil
+        }
         self.pSMQAIdxSelect = try hal.pipeline("qwg_smqa_indexer_select")
         self.pSMQADenseAttn = try hal.pipeline("qwg_smqa_dense_attn_\(kvSfx)")
         self.pSMQASparseAttn = try hal.pipeline("qwg_smqa_sparse_attn_\(kvSfx)")
@@ -395,7 +430,7 @@ final class QWWideResidualForward: @unchecked Sendable {
         guard let ffnConn = blk.ffnConn, let postNorm = blk.postAttnNormW else {
             throw QWWideResidualError.badState("missing ffnConn/postAttnNorm for layer \(blk.layerIdx)")
         }
-        encodeWriteSingleRead(enc, conn: blk.attnConn, hasB: false, readLogit: ffnConn.readLogit, normW: postNorm, t: t, h: h, streams: streams, maxForget: wr.maxForget, eps: eps)
+        encodeWriteSingleRead(enc, conn: blk.attnConn, hasB: false, readLogit: ffnConn.readLogit, normW: postNorm, outFlags: ffnFlags(for: blk), t: t, h: h, streams: streams, maxForget: wr.maxForget, eps: eps)
         enc.memoryBarrier(scope: .buffers)
 
         let hasB: Bool
@@ -419,13 +454,33 @@ final class QWWideResidualForward: @unchecked Sendable {
         return encodeTailWrite(enc, conn: ffnConn, hasB: hasB, nextBlock: nextBlock, t: t, h: h, streams: streams, maxForget: wr.maxForget, eps: eps)
     }
 
+    private func attnFlags(for blk: QWWideResidualWeights.BlockW) -> UInt32 {
+        switch blk.attn {
+        case .gdp(let g): return (g.wqkvGate.needsF16Input ? 1 : 0) | 2
+        case .sparseMQA(let s): return (s.qkvProj.needsF16Input ? 1 : 0) | 2
+        }
+    }
+
+    private func ffnFlags(for blk: QWWideResidualWeights.BlockW) -> UInt32 {
+        switch blk.ffn {
+        case .dense(let denseW): return denseW.w1.needsF16Input ? 1 : 2
+        case .moe(let moeW): return moeW.sharedW1.needsF16Input ? 1 : 2
+        case .none: return 3
+        }
+    }
+
+    private func shortcutFlags(for moe: QWWideResidualWeights.MoEFFNW) -> UInt32 {
+        (moe.routedDownProj.needsF16Input ? 1 : 0) | 2
+    }
+
     private func encodeInitialBlockRead(
         _ enc: any MTLComputeCommandEncoder,
         blk: QWWideResidualWeights.BlockW,
         t: Int, h: Int, streams: Int, eps: Float
     ) {
+        let aFlags = attnFlags(for: blk)
         if case .moe(let moe) = blk.ffn, let scLogit = moe.shortcutReadLogit {
-            var dp = WRDualReadParams(T: UInt32(t), D: UInt32(h), S: UInt32(streams), flagsA: 3, flagsB: 3, epsA: eps, epsB: eps)
+            var dp = WRDualReadParams(T: UInt32(t), D: UInt32(h), S: UInt32(streams), flagsA: aFlags, flagsB: shortcutFlags(for: moe), epsA: eps, epsB: eps)
             enc.setComputePipelineState(pWRDualReadNorm)
             enc.setBuffer(session.streamsF32Buf, offset: 0, index: 0)
             enc.setBuffer(blk.attnConn.readLogit.buffer, offset: blk.attnConn.readLogit.offset, index: 1)
@@ -438,7 +493,7 @@ final class QWWideResidualForward: @unchecked Sendable {
             enc.setBuffer(session.normRawBBuf, offset: 0, index: 8)
             enc.setBytes(&dp, length: MemoryLayout<WRDualReadParams>.stride, index: 9)
         } else {
-            var rp = WRReadParams(T: UInt32(t), D: UInt32(h), S: UInt32(streams), outFlags: 3, eps: eps)
+            var rp = WRReadParams(T: UInt32(t), D: UInt32(h), S: UInt32(streams), outFlags: aFlags, eps: eps)
             enc.setComputePipelineState(pWRReadNorm)
             enc.setBuffer(session.streamsF32Buf, offset: 0, index: 0)
             enc.setBuffer(blk.attnConn.readLogit.buffer, offset: blk.attnConn.readLogit.offset, index: 1)
@@ -454,11 +509,11 @@ final class QWWideResidualForward: @unchecked Sendable {
     private func encodeWriteSingleRead(
         _ enc: any MTLComputeCommandEncoder,
         conn: QWWideResidualWeights.WideConnW, hasB: Bool,
-        readLogit: WRSlice, normW: WRSlice,
+        readLogit: WRSlice, normW: WRSlice, outFlags: UInt32,
         t: Int, h: Int, streams: Int, maxForget: Float, eps: Float
     ) {
         var wrp = WRWriteReadParams(
-            T: UInt32(t), D: UInt32(h), S: UInt32(streams), hasB: hasB ? 1 : 0, outFlags: 3,
+            T: UInt32(t), D: UInt32(h), S: UInt32(streams), hasB: hasB ? 1 : 0, outFlags: outFlags,
             maxForget: maxForget, eps: eps
         )
         enc.setComputePipelineState(pWRWriteReadNorm)
@@ -487,10 +542,11 @@ final class QWWideResidualForward: @unchecked Sendable {
             enc.memoryBarrier(scope: .buffers)
             return false
         }
+        let nextAFlags = attnFlags(for: next)
         if case .moe(let nextMoE) = next.ffn, let scLogit = nextMoE.shortcutReadLogit {
             var wdp = WRWriteDualReadParams(
                 T: UInt32(t), D: UInt32(h), S: UInt32(streams), hasB: hasB ? 1 : 0,
-                flagsA: 3, flagsB: 3, maxForget: maxForget, epsA: eps, epsB: eps
+                flagsA: nextAFlags, flagsB: shortcutFlags(for: nextMoE), maxForget: maxForget, epsA: eps, epsB: eps
             )
             enc.setComputePipelineState(pWRWriteDualReadNorm)
             enc.setBuffer(session.streamsF32Buf, offset: 0, index: 0)
@@ -512,7 +568,7 @@ final class QWWideResidualForward: @unchecked Sendable {
         } else {
             encodeWriteSingleRead(
                 enc, conn: conn, hasB: hasB, readLogit: next.attnConn.readLogit, normW: next.inputNormW,
-                t: t, h: h, streams: streams, maxForget: maxForget, eps: eps
+                outFlags: nextAFlags, t: t, h: h, streams: streams, maxForget: maxForget, eps: eps
             )
         }
         enc.memoryBarrier(scope: .buffers)
@@ -574,6 +630,13 @@ final class QWWideResidualForward: @unchecked Sendable {
             if m > 16 && hal.caps.supportsSimdgroupMMA && (view.k % 64) == 0 {
                 try QWGemm.encodeNaxF32(enc, hal: hal, weight: view, x16: x16TV, y16: x16TV, y32: yTV, rows: m)
                 return
+            }
+            if view.isIncumbentContainer {
+                if m <= 16 {
+                    try QWGemm.encodeHQ4DecodeBF16(enc, hal: hal, weight: view, x16: x16TV, yBF16: yTV, rows: m)
+                    return
+                }
+                throw QWWideResidualError.badState("WideResidual encodeLinear does not support incumbent HQ4 at m=\(m) without simdgroup MMA")
             }
             if !view.isSHVQ && view.n < (m > 1 ? (1 << 24) : (1 << 29)) {
                 try QWGemmAQ.encode(enc, hal: hal, blocks: view.blocks, x: x16TV, y: yTV,
@@ -644,20 +707,25 @@ final class QWWideResidualForward: @unchecked Sendable {
                                    offset: 0, shape: QWTensorShape([session.headKeysHiBuf.length / 4], .i32))
         let keysLo = QWTensorValue(region: QWMRegion(buffer: session.headKeysLoBuf, base: 0, length: session.headKeysLoBuf.length),
                                    offset: 0, shape: QWTensorShape([session.headKeysLoBuf.length / 4], .i32))
+        let softcap = session.descriptor.finalLogitSoftcapping ?? 0.0
+        let logitScale = session.descriptor.normScaleConfig?.logitOutputMultiplier ?? 1.0
         if headRows == 1, greedyHead, case .q4g(let hw) = weights.lmHeadStorage {
             let tokTV = QWTensorValue(region: QWMRegion(buffer: session.headTokensBuf, base: 0, length: session.headTokensBuf.length),
                                       offset: headTokenOffsetBytes, shape: QWTensorShape([1], .i32))
-            try head.encodeGreedyQ4g(enc, x: x16, w: hw, y: y32, keysHi: keysHi, keysLo: keysLo, token: tokTV, writeLogits: false)
+            try head.encodeGreedyQ4g(enc, x: x16, w: hw, y: y32, keysHi: keysHi, keysLo: keysLo, token: tokTV,
+                                     writeLogits: false, softcap: softcap, logitScale: logitScale)
             return
         }
         if headRows >= 2, greedyHead {
             let tokTV = QWTensorValue(region: QWMRegion(buffer: session.headTokensBuf, base: 0, length: session.headTokensBuf.length),
                                       offset: headTokenOffsetBytes, shape: QWTensorShape([headRows], .i32))
             try head.encodeBatchedGreedyArgmax(enc, storage: weights.lmHeadStorage, x: x16,
-                                               keysHi: keysHi, keysLo: keysLo, tokens: tokTV, M: headRows)
+                                               keysHi: keysHi, keysLo: keysLo, tokens: tokTV, M: headRows,
+                                               softcap: softcap, logitScale: logitScale)
             return
         }
-        try head.encode(enc, storage: weights.lmHeadStorage, x: x16, y: y32, M: headRows)
+        try head.encode(enc, storage: weights.lmHeadStorage, x: x16, y: y32, M: headRows,
+                        softcap: softcap, logitScale: logitScale)
         if greedyHead {
             enc.memoryBarrier(scope: .buffers)
             for r in 0..<headRows {

@@ -124,6 +124,10 @@ public struct QWGKnobOptions: ParsableArguments {
     @Option(name: [.customLong("lsa-mode")], help: "Latent Sparse Attention mode: off, auto, sidecar, svd or qsa-cluster (arXiv:2610.42147).", transform: { $0.lowercased() })
     public var lsaMode: String?
 
+    /// Multipole-Zonotope-Field KV/attention mode: auto, polar_nax, full or off.
+    @Option(name: [.customLong("mzf-mode")], help: "Multipole-Zonotope-Field KV/attention mode: auto, polar_nax, full or off.", transform: { let c = $0.lowercased(); return ["zono": "polar_nax", "zonocone": "polar_nax"][c] ?? c })
+    public var mzfMode: String?
+
     /// LSA active key budget k in tokens (512...16384, default 2048).
     @Option(name: [.customLong("lsa-budget")], help: "LSA active key budget k in tokens (512...16384, default 2048).")
     public var lsaBudget: Int?
@@ -248,6 +252,7 @@ public struct QWGKnobOptions: ParsableArguments {
         QWGKnobBinding(id: "cacheDir", property: "cacheDir", flag: "cache-dir"),
         QWGKnobBinding(id: "evictPrefillScratch", property: "evictPrefillScratch", flag: "evict-prefill-scratch"),
         QWGKnobBinding(id: "lsaMode", property: "lsaMode", flag: "lsa-mode"),
+        QWGKnobBinding(id: "mzfMode", property: "mzfMode", flag: "mzf-mode"),
         QWGKnobBinding(id: "lsaBudget", property: "lsaBudget", flag: "lsa-budget"),
         QWGKnobBinding(id: "lsaClusterBlock", property: "lsaClusterBlock", flag: "lsa-cluster-block"),
         QWGKnobBinding(id: "lsaSidecarPath", property: "lsaSidecarPath", flag: "lsa-sidecar-path"),
@@ -302,6 +307,7 @@ public struct QWGKnobOptions: ParsableArguments {
         if let v = cacheDir { out["cacheDir"] = .string(v) }
         if let v = evictPrefillScratch { out["evictPrefillScratch"] = .string(v) }
         if let v = lsaMode { out["lsaMode"] = .string(v) }
+        if let v = mzfMode { out["mzfMode"] = .string(v) }
         if let v = lsaBudget { out["lsaBudget"] = .int(v) }
         if let v = lsaClusterBlock { out["lsaClusterBlock"] = .int(v) }
         if let v = lsaSidecarPath { out["lsaSidecarPath"] = .string(v) }
@@ -353,10 +359,10 @@ public struct QWGKnobOptions: ParsableArguments {
     /// The knobs each command honours. A knob the user set that the
     /// command cannot honour is refused, not ignored.
     public static let honoured: [String: Set<String>] = [
-        "qwg run": ["contextTokens", "maxTokens", "kvMode", "enableThinking", "reasoningEffort", "systemPrompt", "gdnPrefill", "evictPrefillScratch", "lsaMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse", "mtpDrafts", "mtpBackend", "mtpRelaxedMargin", "mtpRelaxedMinProb", "mtpDraftStrategy", "mtpQuadraticSeeding", "mtpAdaptiveDepth", "mtpEntropyThreshold", "dflashDraftPackPath", "dflashSelectorTopK", "memoryPolicy", "osReserveGiB", "residentExpertsPerLayer", "moeSpecBudget", "prefillChunkRows", "temperature", "topP", "topK", "repetitionPenalty", "seed", "prefixCacheEnabled", "cacheDir", "loadVision", "streamNgrams"],
-        "qwg repl": ["contextTokens", "maxTokens", "kvMode", "enableThinking", "reasoningEffort", "systemPrompt", "warmCacheLimitGiB", "ssdCacheLimitGiB", "cacheDir", "lsaMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse", "mtpDrafts", "mtpBackend", "mtpRelaxedMargin", "mtpRelaxedMinProb", "mtpDraftStrategy", "mtpQuadraticSeeding", "mtpAdaptiveDepth", "mtpEntropyThreshold", "dflashDraftPackPath", "dflashSelectorTopK", "memoryPolicy", "osReserveGiB", "residentExpertsPerLayer", "moeSpecBudget", "prefillChunkRows", "temperature", "topP", "topK", "repetitionPenalty", "seed", "loadVision", "streamNgrams"],
-        "qwg serve": ["contextTokens", "kvMode", "lsaMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse", "mtpDrafts", "mtpBackend", "mtpRelaxedMargin", "mtpRelaxedMinProb", "mtpDraftStrategy", "mtpQuadraticSeeding", "mtpAdaptiveDepth", "mtpEntropyThreshold", "dflashDraftPackPath", "dflashSelectorTopK", "memoryPolicy", "osReserveGiB", "residentExpertsPerLayer", "moeSpecBudget", "gdnPrefill", "evictPrefillScratch", "prefillChunkRows", "maxConcurrentSessions", "warmCacheLimitGiB", "ssdCacheLimitGiB", "cacheDir", "logLevel", "temperature", "topP", "topK", "maxTokens", "repetitionPenalty", "seed", "enableThinking", "reasoningEffort", "systemPrompt", "lazyLoad", "loadVision", "streamNgrams", "decisionModelPackPath", "decisionComputeUnit", "decisionLoadVision", "decisionDefaultScoreReadout", "decisionDefaultTruncation", "decisionAlwaysEmitBox"],
-        "qwg plan": ["contextTokens", "kvMode"],
+        "qwg run": ["contextTokens", "maxTokens", "kvMode", "enableThinking", "reasoningEffort", "systemPrompt", "gdnPrefill", "evictPrefillScratch", "lsaMode", "mzfMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse", "mtpDrafts", "mtpBackend", "mtpRelaxedMargin", "mtpRelaxedMinProb", "mtpDraftStrategy", "mtpQuadraticSeeding", "mtpAdaptiveDepth", "mtpEntropyThreshold", "dflashDraftPackPath", "dflashSelectorTopK", "memoryPolicy", "osReserveGiB", "residentExpertsPerLayer", "moeSpecBudget", "prefillChunkRows", "temperature", "topP", "topK", "repetitionPenalty", "seed", "prefixCacheEnabled", "cacheDir", "loadVision", "streamNgrams"],
+        "qwg repl": ["contextTokens", "maxTokens", "kvMode", "enableThinking", "reasoningEffort", "systemPrompt", "warmCacheLimitGiB", "ssdCacheLimitGiB", "cacheDir", "lsaMode", "mzfMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse", "mtpDrafts", "mtpBackend", "mtpRelaxedMargin", "mtpRelaxedMinProb", "mtpDraftStrategy", "mtpQuadraticSeeding", "mtpAdaptiveDepth", "mtpEntropyThreshold", "dflashDraftPackPath", "dflashSelectorTopK", "memoryPolicy", "osReserveGiB", "residentExpertsPerLayer", "moeSpecBudget", "prefillChunkRows", "temperature", "topP", "topK", "repetitionPenalty", "seed", "loadVision", "streamNgrams"],
+        "qwg serve": ["contextTokens", "kvMode", "lsaMode", "mzfMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse", "mtpDrafts", "mtpBackend", "mtpRelaxedMargin", "mtpRelaxedMinProb", "mtpDraftStrategy", "mtpQuadraticSeeding", "mtpAdaptiveDepth", "mtpEntropyThreshold", "dflashDraftPackPath", "dflashSelectorTopK", "memoryPolicy", "osReserveGiB", "residentExpertsPerLayer", "moeSpecBudget", "gdnPrefill", "evictPrefillScratch", "prefillChunkRows", "maxConcurrentSessions", "warmCacheLimitGiB", "ssdCacheLimitGiB", "cacheDir", "logLevel", "temperature", "topP", "topK", "maxTokens", "repetitionPenalty", "seed", "enableThinking", "reasoningEffort", "systemPrompt", "lazyLoad", "loadVision", "streamNgrams", "decisionModelPackPath", "decisionComputeUnit", "decisionLoadVision", "decisionDefaultScoreReadout", "decisionDefaultTruncation", "decisionAlwaysEmitBox"],
+        "qwg plan": ["contextTokens", "kvMode", "mzfMode"],
     ]
 
     /// The commands that honour a knob.
@@ -395,6 +401,7 @@ public struct QWGKnobOptions: ParsableArguments {
         "mtpQuadraticSeeding": ["qwg run", "qwg repl", "qwg serve"],
         "mtpRelaxedMargin": ["qwg run", "qwg repl", "qwg serve"],
         "mtpRelaxedMinProb": ["qwg run", "qwg repl", "qwg serve"],
+        "mzfMode": ["qwg run", "qwg repl", "qwg serve", "qwg plan"],
         "osReserveGiB": ["qwg run", "qwg repl", "qwg serve"],
         "prefillChunkRows": ["qwg run", "qwg repl", "qwg serve"],
         "prefixCacheEnabled": ["qwg run"],

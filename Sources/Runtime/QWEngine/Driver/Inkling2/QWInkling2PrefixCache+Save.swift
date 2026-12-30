@@ -12,6 +12,7 @@ extension QWInkling2PrefixCache {
     private static let flagDSpark: UInt32 = 1 << 1
     private static let flagDFlash: UInt32 = 1 << 2
     private static let flagLSA: UInt32 = 1 << 3
+    private static let flagLSAMZFPolar: UInt32 = 1 << 4
 
     func storeSharedBase(entry: Entry) {
         core.ensureByteLimit(atLeast: max(core.byteLimit, entry.byteCount + (256 << 20)))
@@ -41,7 +42,10 @@ extension QWInkling2PrefixCache {
         if entry.finalNormRow != nil { flags |= flagFinalNorm }
         if hasDSpark { flags |= flagDSpark }
         if entry.dflashState != nil { flags |= flagDFlash }
-        if entry.lsaIndexerData != nil { flags |= flagLSA }
+        if entry.lsaIndexerData != nil {
+            flags |= flagLSA
+            if entry.key.lsaMZFPolar { flags |= flagLSAMZFPolar }
+        }
 
         var out = Data()
         out.append(contentsOf: standaloneMagic)
@@ -102,7 +106,7 @@ extension QWInkling2PrefixCache {
         let (visitCount, tokenCount) = (Int(try r.readUInt32()), Int(try r.readUInt32()))
         let (flags, digestByteCount) = (try r.readUInt32(), Int(try r.readUInt32()))
 
-        guard (flags & ~0x0F) == 0, kvModeRaw == expectedKVModeRaw,
+        guard (flags & ~0x1F) == 0, kvModeRaw == expectedKVModeRaw,
               slidingWindow == expectedSlidingWindow, hidden == expectedHidden,
               vocab == expectedVocab, visitCount == slot.visitKVs.count,
               tokenCount > 0, tokenCount < slot.capacity else {
@@ -170,16 +174,25 @@ extension QWInkling2PrefixCache {
         let dflashState = (flags & flagDFlash) != 0 ? try r.readBlob64() : nil
         totalBytes += dflashState?.count ?? 0
         _ = hasDFlash
+        let fileLSAPolar = (flags & flagLSAMZFPolar) != 0
+        if fileLSAPolar && (flags & flagLSA) == 0 {
+            throw QWEngineError.state("Inkling-2 .qwcache sets LSA MZF Polar flag without LSA payload")
+        }
         let lsaData = (flags & flagLSA) != 0 ? try r.readBlob64() : nil
         totalBytes += lsaData?.count ?? 0
         if let lsa = lsaOperator {
+            let livePolar = lsa.mzfMode.usesPolarSidecars
+            guard fileLSAPolar == livePolar else {
+                throw QWEngineError.state(
+                    "Inkling-2 .qwcache LSA MZF layout mismatch (cache=\(fileLSAPolar ? "polar" : "fp16"), live=\(livePolar ? "polar" : "fp16"))")
+            }
             guard let lsaData, lsa.isValidIndexerState(lsaData, position: tokenCount) else {
                 throw QWEngineError.state("Inkling-2 .qwcache lacks valid LSA indexer state")
             }
         }
         guard r.isAtEnd else { throw QWEngineError.state("Inkling-2 .qwcache contains trailing bytes") }
         return Entry(
-            key: Key(salt: nil, tokens: tokens), convData: convData, visitSlices: visitSlices,
+            key: Key(salt: nil, lsaMZFPolar: fileLSAPolar, tokens: tokens), convData: convData, visitSlices: visitSlices,
             dsparkSlices: dsparkSlices, dsparkLastTap: dsparkLastTap, dflashState: dflashState,
             lsaIndexerData: lsaData, finalNormRow: finalNormRow, byteCount: totalBytes
         )

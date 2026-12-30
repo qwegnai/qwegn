@@ -137,10 +137,19 @@ extension QWHead {
         N: Int? = nil,
         softcap: Float = 0.0,
         logitScale: Float = 1.0,
-        allowSinglePassM16: Bool = false
+        allowSinglePassM16: Bool = false,
+        multimaxParams: QWTensorValue? = nil
     ) throws {
         let hidden = geometry.hidden
         let vocabN = N ?? geometry.vocab
+        let hasMultiMax = (multimaxParams != nil)
+        if let mm = multimaxParams {
+            guard mm.shape.dtype == .f32, mm.shape.elementCount >= 8,
+                  logitScale == 1.0, supportsStage1MultiMaxArgmax(storage, softcap: softcap) else {
+                throw QWHeadError.badShape("batched greedy argmax unsupported multimaxParams configuration")
+            }
+            try validateTensor(mm, alignment: 4, label: "argmax multimaxParams")
+        }
         guard (1...16).contains(M), vocabN > 0, vocabN <= geometry.vocab, vocabN < (1 << 30),
               keysHi.shape.dtype == .i32, keysLo.shape.dtype == .i32,
               tokens.shape.dtype == .i32, tokens.shape.elementCount >= M else {
@@ -171,11 +180,13 @@ extension QWHead {
             let t1 = QWTensorValue(region: tokens.region, offset: tokens.offset + c0 * 4, shape: QWTensorShape([c1], .i32))
             try encodeBatchedGreedyArgmax(enc, hal: hal, storage: storage, x: x0, keysHi: keysHi, keysLo: keysLo,
                                           tokens: t0, geometry: geometry, M: c0, N: vocabN, softcap: softcap,
-                                          logitScale: logitScale, allowSinglePassM16: allowSinglePassM16)
+                                          logitScale: logitScale, allowSinglePassM16: allowSinglePassM16,
+                                          multimaxParams: multimaxParams)
             enc.memoryBarrier(scope: .buffers)
             try encodeBatchedGreedyArgmax(enc, hal: hal, storage: storage, x: x1, keysHi: keysHi, keysLo: keysLo,
                                           tokens: t1, geometry: geometry, M: c1, N: vocabN, softcap: softcap,
-                                          logitScale: logitScale, allowSinglePassM16: allowSinglePassM16)
+                                          logitScale: logitScale, allowSinglePassM16: allowSinglePassM16,
+                                          multimaxParams: multimaxParams)
             return
         }
 
@@ -197,7 +208,10 @@ extension QWHead {
                   keysLo.shape.elementCount >= M * stage1Slots else {
                 throw QWHeadError.badShape("argmax keysHi/keysLo require >= \(M * stage1Slots) elements")
             }
-            let pso = try hal.pipeline(M > 8 ? "qwg_head_bf16_argmax_m16" : "qwg_head_bf16_argmax_m\(M)")
+            let pso = try hal.pipeline(
+                M > 8 ? "qwg_head_bf16_argmax_m16" : "qwg_head_bf16_argmax_m\(M)",
+                hasSoftcap: hasMultiMax
+            )
             enc.setComputePipelineState(pso)
             w.bind(enc, index: 0)
             x.bind(enc, index: 1)
@@ -210,6 +224,7 @@ extension QWHead {
             enc.setBytes(&nU, length: 4, index: 4)
             enc.setBytes(&kU, length: 4, index: 5)
             enc.setBytes(&cap, length: 4, index: 6)
+            multimaxParams?.bind(enc, index: 8)
             enc.dispatchThreadgroups(MTLSize(width: stage1Slots, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
@@ -227,7 +242,10 @@ extension QWHead {
                   keysLo.shape.elementCount >= M * stage1Slots else {
                 throw QWHeadError.badShape("argmax keysHi/keysLo require >= \(M * stage1Slots) elements")
             }
-            let pso = try hal.pipeline(M > 8 ? "qwg_head_f16_argmax_m16" : "qwg_head_f16_argmax_m\(M)")
+            let pso = try hal.pipeline(
+                M > 8 ? "qwg_head_f16_argmax_m16" : "qwg_head_f16_argmax_m\(M)",
+                hasSoftcap: hasMultiMax
+            )
             enc.setComputePipelineState(pso)
             w.bind(enc, index: 0)
             x.bind(enc, index: 1)
@@ -240,6 +258,7 @@ extension QWHead {
             enc.setBytes(&nU, length: 4, index: 4)
             enc.setBytes(&kU, length: 4, index: 5)
             enc.setBytes(&cap, length: 4, index: 6)
+            multimaxParams?.bind(enc, index: 8)
             enc.dispatchThreadgroups(MTLSize(width: stage1Slots, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
@@ -274,7 +293,11 @@ extension QWHead {
                     throw QWHeadError.badShape("argmax keysHi/keysLo require >= \(M * stage1Slots) elements")
                 }
                 let isAQ4 = !view.isIncumbentContainer
-                let pso = try hal.pipeline(M > 8 ? "qwg_head_q4g_argmax_m16" : "qwg_head_q4g_argmax_m\(M)", isAQ4: isAQ4)
+                let pso = try hal.pipeline(
+                    M > 8 ? "qwg_head_q4g_argmax_m16" : "qwg_head_q4g_argmax_m\(M)",
+                    isAQ4: isAQ4,
+                    hasSoftcap: hasMultiMax
+                )
                 enc.setComputePipelineState(pso)
                 view.blocks.bind(enc, index: 0)
                 x.bind(enc, index: 1)
@@ -287,6 +310,7 @@ extension QWHead {
                 enc.setBytes(&nU, length: 4, index: 4)
                 enc.setBytes(&kU, length: 4, index: 5)
                 enc.setBytes(&cap, length: 4, index: 6)
+                multimaxParams?.bind(enc, index: 8)
                 enc.dispatchThreadgroups(MTLSize(width: stage1Slots, height: 1, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: M > 8 ? 256 : 128, height: 1, depth: 1))
             } else if view.isSHVQ && M >= ((!hal.caps.isMetal4TensorCapable || hal.caps.registerBudgetTier == .gpr96Pro) ? 9 : 5) && vocabN < (1 << 24),
@@ -322,13 +346,17 @@ extension QWHead {
                       keysLo.shape.elementCount >= M * stage1Slots else {
                     throw QWHeadError.badShape("argmax keysHi/keysLo require >= \(M * stage1Slots) elements")
                 }
-                let pso = try hal.pipeline(name, aqSingleRow: view.isSHVQ && M == 1)
+                let pso = try hal.pipeline(name, aqSingleRow: view.isSHVQ && M == 1, hasSoftcap: hasMultiMax)
                 enc.setComputePipelineState(pso)
                 view.blocks.bind(enc, index: 0)
                 tokens.bind(enc, index: 3)
                 var kU = UInt32(hidden)
                 enc.setBytes(&kU, length: 4, index: 5)
-                if view.isSHVQ {
+                if let mm = multimaxParams {
+                    mm.bind(enc, index: 8)
+                    finSoftcap = 0.0
+                    finLogitScale = 1.0
+                } else if view.isSHVQ {
                     var sc = SIMD2<Float>(logitScale, softcap)
                     enc.setBytes(&sc, length: 8, index: 8)
                     finSoftcap = 0.0
@@ -406,14 +434,28 @@ extension QWHead {
         N: Int? = nil,
         softcap: Float = 0.0,
         logitScale: Float = 1.0,
-        allowSinglePassM16: Bool = false
+        allowSinglePassM16: Bool = false,
+        multimaxParams: QWTensorValue? = nil
     ) throws {
         try Self.encodeBatchedGreedyArgmax(
             enc, hal: hal, storage: storage, x: x,
             keysHi: keysHi, keysLo: keysLo, tokens: tokens,
             geometry: geometry, M: M, N: N, softcap: softcap,
-            logitScale: logitScale, allowSinglePassM16: allowSinglePassM16
+            logitScale: logitScale, allowSinglePassM16: allowSinglePassM16,
+            multimaxParams: multimaxParams
         )
+    }
+
+    /// Returns whether `storage` supports inline Stage-1 `MultiMax` calibration inside `encodeBatchedGreedyArgmax`.
+    public static func supportsStage1MultiMaxArgmax(_ storage: QWHeadStorage, softcap: Float = 0.0) -> Bool {
+        switch storage {
+        case .f16, .bf16:
+            return true
+        case .q4g(let weight):
+            if weight.isSHVQ || weight.isInt8NAX || weight.isSWAR { return false }
+            if weight.isIncumbentContainer || (weight.bits == 4 && weight.groupSize == 32) { return true }
+            return softcap == 0.0
+        }
     }
 
     /// Returns whether `storage` applies logit softcapping inside Stage 1 of

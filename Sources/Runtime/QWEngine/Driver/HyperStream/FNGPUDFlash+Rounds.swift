@@ -19,11 +19,12 @@ extension FNGPUDFlash {
         if useMoECost, let policy = session.moeCostPolicy {
             draftCount = policy.predictedOptimalDraftCount(
                 maxDrafts: maxCap,
-                minDrafts: 2,
+                minDrafts: 1,
                 contextPosition: prevCount,
                 kvBytesPerElem: kvBytesPerElement(engine.kvMode),
                 qsaPairwiseShared: engine.ctx.hal.caps.isMetal4TensorCapable,
-                qsaClusterActive: engine.lsaClusterRegion != nil
+                qsaClusterActive: engine.lsaClusterRegion != nil,
+                denseMaxPairRows: Self.denseMaxPairRows(for: engine)
             )
         } else {
             draftCount = session.dflashPolicy.selectDraftCount(maxDrafts: maxCap)
@@ -111,7 +112,8 @@ extension FNGPUDFlash {
                 encodeHeadLogits: { enc, xRot16, xNorm16, xRot32, yLogits32, rows, vocabRows in
                     try encodeHeadLogits(
                         enc, hal: engine.ctx.hal, headWeight: engine.head.weight, xRot16: xRot16,
-                        xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows
+                        xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows,
+                        logitScale: dflash.config.logitOutputMultiplier
                     )
                 },
                 encodeAnchorMaskEmbed: { enc, propX32, anchorToken, maskToken, rows in
@@ -130,7 +132,8 @@ extension FNGPUDFlash {
                 encodeHeadLogits: { enc, xRot16, xNorm16, xRot32, yLogits32, rows, vocabRows in
                     try encodeHeadLogits(
                         enc, hal: engine.ctx.hal, headWeight: engine.head.weight, xRot16: xRot16,
-                        xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows
+                        xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows,
+                        logitScale: dflash.config.logitOutputMultiplier
                     )
                 },
                 encodeAnchorMaskEmbed: { enc, propX32, anchorToken, maskToken, rows in
@@ -167,7 +170,8 @@ extension FNGPUDFlash {
             encodeHeadLogits: { enc, xRot16, xNorm16, xRot32, yLogits32, rows, vocabRows in
                 try encodeHeadLogits(
                     enc, hal: engine.ctx.hal, headWeight: engine.head.weight, xRot16: xRot16,
-                    xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows
+                    xNorm16: xNorm16, xRot32: xRot32, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows,
+                    logitScale: dflash.config.logitOutputMultiplier
                 )
             },
             encodeAnchorMaskEmbed: { enc, propX32, anchorToken, maskToken, rows in
@@ -182,7 +186,7 @@ extension FNGPUDFlash {
         if useMoECost, drafts.count > 1, let policy = session.moeCostPolicy {
             dflash.readDraftTop1Probabilities(count: drafts.count, into: &session.moeDraftProbs)
             let caps = engine.ctx.hal.caps
-            let denseMaxPairRows = caps.isMetal4TensorCapable ? 16 : (caps.registerBudgetTier == .gpr96Pro ? 2 : 4)
+            let denseMaxPairRows = Self.denseMaxPairRows(for: engine)
             let kOpt = policy.optimalDraftCount(
                 draftProbs: session.moeDraftProbs, minDrafts: 1,
                 contextPosition: prevCount,

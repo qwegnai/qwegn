@@ -25,6 +25,8 @@ struct FNDeferredPrefixSave {
     let headerAndBoundaryBlob: Data
     let layerMutableBlobs: [Data]
     let layerLastPoolBlocks: [Data?]
+    let layerPolarRmsTails: [Data?]
+    let layerPolarTrailingIdxK: [Data?]
     let dflashBlob: Data
 }
 
@@ -78,16 +80,17 @@ extension QWHyperStreamRuntime {
         let baseBytes = MemoryLayout<FNPrefixHeader>.size + N * MemoryLayout<Int64>.size
             + (vocab + width + hidden + hc) * MemoryLayout<Float>.size
         var hdrBlob = Data(count: baseBytes)
-        let (layerMutableBlobs, layerLastPoolBlocks) = withExtendedLifetime((arena, prefillArena)) {
-            hdrBlob.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
-                guard let dst = raw.baseAddress else { return }
-                writeHeaderAndBoundary(
-                    to: dst, plan: plan, history: history, lastChunkRows: lastChunkRows,
-                    lastArgmax: lastArgmax, mtpDraft: mtpDraft, isIntermediate: false, skipLogits: false
-                )
+        let (layerMutableBlobs, layerLastPoolBlocks, layerPolarRmsTails, layerPolarTrailingIdxK) =
+            withExtendedLifetime((arena, prefillArena)) {
+                hdrBlob.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                    guard let dst = raw.baseAddress else { return }
+                    writeHeaderAndBoundary(
+                        to: dst, plan: plan, history: history, lastChunkRows: lastChunkRows,
+                        lastArgmax: lastArgmax, mtpDraft: mtpDraft, isIntermediate: false, skipLogits: false
+                    )
+                }
+                return captureMutableLayerSlices(tokenCount: N)
             }
-            return captureMutableLayerSlices(tokenCount: N)
-        }
         var dflashBlob = Data()
         if plan.hasDFlash, let dflash = self.dflash, let marker = dflashPrefixMarker {
             let dBytes = FNGPUDFlash.prefixPayloadBytes(config: dflash.config, tokenCount: N)
@@ -105,15 +108,20 @@ extension QWHyperStreamRuntime {
             layerOffsets: plan.layerOffsets, mtpOffset: plan.mtpOffset, history: history,
             cacheDir: cacheDir, headerAndBoundaryBlob: hdrBlob,
             layerMutableBlobs: layerMutableBlobs, layerLastPoolBlocks: layerLastPoolBlocks,
+            layerPolarRmsTails: layerPolarRmsTails, layerPolarTrailingIdxK: layerPolarTrailingIdxK,
             dflashBlob: dflashBlob
         )
     }
 
-    private func captureMutableLayerSlices(tokenCount N: Int) -> ([Data], [Data?]) {
+    private func captureMutableLayerSlices(tokenCount N: Int) -> ([Data], [Data?], [Data?], [Data?]) {
         var mutableBlobs: [Data] = []
         var tailBlocks: [Data?] = []
+        var rmsTails: [Data?] = []
+        var trailingIdx: [Data?] = []
         mutableBlobs.reserveCapacity(layerRecords.count)
         tailBlocks.reserveCapacity(layerRecords.count)
+        rmsTails.reserveCapacity(layerRecords.count)
+        trailingIdx.reserveCapacity(layerRecords.count)
         for rec in layerRecords {
             var chunks: [(UnsafeRawPointer, Int)] = []
             var total = 0
@@ -139,9 +147,34 @@ extension QWHyperStreamRuntime {
                 }
             }
             mutableBlobs.append(mData)
-            tailBlocks.append(capturePartialLastPoolBlock(rec: rec, tokenCount: N))
+            if let a = rec.attnState, FNAttnKVLayout(a).isMZFPolar {
+                let L = FNAttnKVLayout(a)
+                let nib = L.polarNibbleBytes
+                let fullBlocks = N / 4
+                if N > 0 && N % 4 != 0 && (fullBlocks + 1) * nib <= L.polarRmsByteOff {
+                    let poolBase = UnsafeRawPointer(arena.cpuPointer(of: a.pooled))
+                    var nibData = Data(count: nib)
+                    nibData.withUnsafeMutableBytes { (r: UnsafeMutableRawBufferPointer) in
+                        r.baseAddress?.copyMemory(from: poolBase.advanced(by: fullBlocks * nib), byteCount: nib)
+                    }
+                    var rms = Data(count: 2)
+                    rms.withUnsafeMutableBytes { (r: UnsafeMutableRawBufferPointer) in
+                        r.baseAddress?.copyMemory(from: poolBase.advanced(by: L.polarRmsByteOff + fullBlocks * 2), byteCount: 2)
+                    }
+                    tailBlocks.append(nibData)
+                    rmsTails.append(rms)
+                } else {
+                    tailBlocks.append(nil)
+                    rmsTails.append(nil)
+                }
+                trailingIdx.append(a.captureTrailingIndexKRows(arena: arena, tokenCount: N))
+            } else {
+                tailBlocks.append(capturePartialLastPoolBlock(rec: rec, tokenCount: N))
+                rmsTails.append(nil)
+                trailingIdx.append(nil)
+            }
         }
-        return (mutableBlobs, tailBlocks)
+        return (mutableBlobs, tailBlocks, rmsTails, trailingIdx)
     }
 
     private func capturePartialLastPoolBlock(rec: LayerRecord, tokenCount N: Int) -> Data? {
@@ -162,13 +195,21 @@ extension QWHyperStreamRuntime {
     func assembleDeferredPrefixBlob(snap: FNDeferredPrefixSave) -> Data {
         let N = snap.history.count
         var out = Data(count: snap.totalBytes)
+        let isPolarByLayer: [Bool] = layerRecords.map { rec in
+            rec.attnState.map { FNAttnKVLayout($0).isMZFPolar } ?? false
+        }
+        let polarFullRmsChunks: [(addr: Int, bytes: Int)] = layerRecords.map { rec in
+            guard let a = rec.attnState else { return (0, 0) }
+            let L = FNAttnKVLayout(a)
+            guard L.isMZFPolar else { return (0, 0) }
+            let fullBlocks = min(max(1, L.polarRmsByteOff / max(1, L.polarNibbleBytes)), N / 4)
+            guard fullBlocks > 0 else { return (0, 0) }
+            return (Int(bitPattern: arena.cpuPointer(of: a.pooled).advanced(by: L.polarRmsByteOff)), fullBlocks * 2)
+        }
         let kvLayerChunks: [[(addr: Int, bytes: Int)]] = layerRecords.map { rec in
             guard let a = rec.attnState else { return [] }
             let L = FNAttnKVLayout(a)
-            let kvBytes = L.kvRowStride * N, metaBytes = L.metaRowStride * N, idxBytes = L.idxRowStride * N
-            let fullPoolBytes = Self.splitPooledBytesForDeferredSave(
-                tokenCount: N, poolBlockStride: L.poolBlockStride, pooledBufferBytes: L.pooledBufferBytes
-            ).fullBytes
+            let kvBytes = L.kvRowStride * N, metaBytes = L.metaRowStride * N
             var chunks: [(addr: Int, bytes: Int)] = [
                 (Int(bitPattern: arena.cpuPointer(of: a.k)), kvBytes),
                 (Int(bitPattern: arena.cpuPointer(of: a.v)), kvBytes)
@@ -177,8 +218,20 @@ extension QWHyperStreamRuntime {
                 chunks.append((Int(bitPattern: arena.cpuPointer(of: a.kMeta)), metaBytes))
                 chunks.append((Int(bitPattern: arena.cpuPointer(of: a.vMeta)), metaBytes))
             }
-            if idxBytes > 0 { chunks.append((Int(bitPattern: arena.cpuPointer(of: a.indexK)), idxBytes)) }
-            if fullPoolBytes > 0 { chunks.append((Int(bitPattern: arena.cpuPointer(of: a.pooled)), fullPoolBytes)) }
+            if L.isMZFPolar {
+                let nib = L.polarNibbleBytes
+                let fullBlocks = min(max(1, L.polarRmsByteOff / max(1, nib)), N / 4)
+                if fullBlocks > 0 {
+                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.pooled)), fullBlocks * nib))
+                }
+            } else {
+                let idxBytes = L.idxRowStride * N
+                let fullPoolBytes = Self.splitPooledBytesForDeferredSave(
+                    tokenCount: N, poolBlockStride: L.poolBlockStride, pooledBufferBytes: L.pooledBufferBytes
+                ).fullBytes
+                if idxBytes > 0 { chunks.append((Int(bitPattern: arena.cpuPointer(of: a.indexK)), idxBytes)) }
+                if fullPoolBytes > 0 { chunks.append((Int(bitPattern: arena.cpuPointer(of: a.pooled)), fullPoolBytes)) }
+            }
             return chunks
         }
         withExtendedLifetime(arena) {
@@ -191,6 +244,7 @@ extension QWHyperStreamRuntime {
                 }
                 let dstAddr = Int(bitPattern: dstBase), offsets = snap.layerOffsets
                 let mBlobs = snap.layerMutableBlobs, tailBlocks = snap.layerLastPoolBlocks
+                let rmsTails = snap.layerPolarRmsTails, trailingIdx = snap.layerPolarTrailingIdxK
                 DispatchQueue.concurrentPerform(iterations: kvLayerChunks.count) { idx in
                     var off = offsets[idx]
                     let basePtr = UnsafeMutableRawPointer(bitPattern: dstAddr)!
@@ -208,6 +262,30 @@ extension QWHyperStreamRuntime {
                         tb.withUnsafeBytes { (rawT: UnsafeRawBufferPointer) in
                             if let src = rawT.baseAddress, rawT.count > 0 {
                                 basePtr.advanced(by: off).copyMemory(from: src, byteCount: rawT.count)
+                                off += rawT.count
+                            }
+                        }
+                    }
+                    if isPolarByLayer[idx] {
+                        let fullRms = polarFullRmsChunks[idx]
+                        if fullRms.bytes > 0 {
+                            basePtr.advanced(by: off).copyMemory(
+                                from: UnsafeRawPointer(bitPattern: fullRms.addr)!, byteCount: fullRms.bytes)
+                            off += fullRms.bytes
+                        }
+                        if let rt = rmsTails[idx], !rt.isEmpty {
+                            rt.withUnsafeBytes { (rawR: UnsafeRawBufferPointer) in
+                                if let src = rawR.baseAddress, rawR.count > 0 {
+                                    basePtr.advanced(by: off).copyMemory(from: src, byteCount: rawR.count)
+                                    off += rawR.count
+                                }
+                            }
+                        }
+                        if let ti = trailingIdx[idx], !ti.isEmpty {
+                            ti.withUnsafeBytes { (rawI: UnsafeRawBufferPointer) in
+                                if let src = rawI.baseAddress, rawI.count > 0 {
+                                    basePtr.advanced(by: off).copyMemory(from: src, byteCount: rawI.count)
+                                }
                             }
                         }
                     }

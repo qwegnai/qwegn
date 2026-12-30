@@ -69,6 +69,22 @@ public struct QWDeviceCaps: Sendable {
     }
 
     public var slcBudgetBytes: Int { Self.slcBudgetBytes(forGPUCores: gpuCores) }
+}
+
+extension QWLSARooflineHardware {
+    /// Builds hardware roofline capabilities directly from probed `QWDeviceCaps`.
+    public init(caps: QWDeviceCaps) {
+        let bw = caps.measuredReadBWBps ?? Self.estimatedBandwidthBps(gpuCores: caps.gpuCores)
+        self.init(
+            readBandwidthBps: bw,
+            slcBudgetBytes: caps.slcBudgetBytes,
+            isMetal4NAX: caps.isMetal4TensorCapable,
+            supportsSimdgroupMMA: caps.supportsSimdgroupMMA
+        )
+    }
+}
+
+extension QWDeviceCaps {
 
     public var gpuFamilyLabel: String {
         if familyApple11 { return "Apple11" }
@@ -609,12 +625,15 @@ public final class QWHal: @unchecked Sendable {
         aqRowBucket: UInt8 = 0,
         hasSoftcap: Bool = false,
         tile16DirectBias: Bool? = nil,
-        swigluRotated: Bool? = nil
+        swigluRotated: Bool? = nil,
+        polarKPe: Bool = false,
+        kvModeCode: UInt8? = nil
     ) throws -> any MTLComputePipelineState {
         try lookupOrCompilePipeline(QWHalPipelineSpec(
             name: name, isAQ4: isAQ4, swigluClamp: swigluClamp, aqSingleRow: aqSingleRow,
             aqRowBucket: aqRowBucket, hasSoftcap: hasSoftcap,
-            tile16DirectBias: tile16DirectBias, swigluRotated: swigluRotated
+            tile16DirectBias: tile16DirectBias, swigluRotated: swigluRotated,
+            polarKPe: polarKPe, kvModeCode: kvModeCode
         ))
     }
 

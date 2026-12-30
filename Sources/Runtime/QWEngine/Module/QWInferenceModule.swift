@@ -58,7 +58,8 @@ public protocol QWInferenceModule: AnyObject, Sendable {
     static func estimateContextMemory(
         descriptor: QWModelDescriptor, packPath: String?, contextTokens: Int, kvMode: QWKVMode,
         mtpDrafts: Int, mtpBackend: String, prefillChunkSize: Int, tuning: QWEngineTuning,
-        physicalMemoryBytes: Int?
+        physicalMemoryBytes: Int?, lsaConfig: QWLSAConfig, mzfMode: QWMZFMode,
+        dflashPackPath: String?
     ) -> QWContextMemoryEstimate
     /// The frozen numeric plan of the loaded model.
     var plan: QWEnginePlan { get }
@@ -224,13 +225,15 @@ extension QWInferenceModule {
     public static func estimateContextMemory(
         descriptor: QWModelDescriptor, packPath: String?, contextTokens: Int, kvMode: QWKVMode,
         mtpDrafts: Int, mtpBackend: String, prefillChunkSize: Int, tuning: QWEngineTuning,
-        physicalMemoryBytes: Int?
+        physicalMemoryBytes: Int?, lsaConfig: QWLSAConfig = QWLSAConfig(), mzfMode: QWMZFMode = .auto,
+        dflashPackPath: String? = nil
     ) -> QWContextMemoryEstimate {
         QWEngineDriver.estimateDriverContextMemory(
             descriptor: descriptor, packPath: packPath, contextTokens: contextTokens,
             kvMode: kvMode, mtpDrafts: mtpDrafts, mtpBackend: mtpBackend,
             prefillChunkSize: prefillChunkSize, tuning: tuning,
-            physicalMemoryBytes: physicalMemoryBytes)
+            physicalMemoryBytes: physicalMemoryBytes, lsaConfig: lsaConfig, mzfMode: mzfMode,
+            dflashPackPath: dflashPackPath)
     }
 }
 

@@ -195,7 +195,7 @@ for (mod, test) in components {
     // them as resources would copy (and duplicate) big golden blobs, so
     // exclude them explicitly (silences the unhandled-file warnings).
     let excl: [String] = (mod == "QWQuant" || mod == "QWCli") ? ["fixtures"]
-        : (mod == "QWEngine" || mod == "QWCore" ? ["Fixtures"] : [])
+        : (mod == "QWCore" ? ["Fixtures"] : [])
     targets.append(.testTarget(name: test, dependencies: deps, exclude: excl, swiftSettings: swiftWarningsAsErrors))
 }
 

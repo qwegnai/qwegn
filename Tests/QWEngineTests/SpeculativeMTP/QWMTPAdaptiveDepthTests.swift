@@ -69,6 +69,13 @@ final class QWMTPAdaptiveDepthTests: XCTestCase {
         XCTAssertGreaterThan(highAccept, lowAccept)
         XCTAssertLessThanOrEqual(highAccept, 3)
         XCTAssertLessThanOrEqual(coldStreamingDepth, residentDepth)
+
+        // Heavier LM head (e.g. 16-bit BF16 or 8.5-bit HQ8A8 vs 4.5-bit trunk) increases per-draft head bandwidth cost.
+        let lightHead = QWMTPAdaptiveDepth.optimalDraftCount(
+            geometry: geom, trunkBits: 4, expertBits: 4, headBits: 4.5, acceptRate: 0.65, maxDrafts: 8)
+        let heavyHead = QWMTPAdaptiveDepth.optimalDraftCount(
+            geometry: geom, trunkBits: 4, expertBits: 4, headBits: 16.0, acceptRate: 0.65, maxDrafts: 8)
+        XCTAssertLessThanOrEqual(heavyHead, lightHead)
     }
 
     func testMoESpecDraftExpertBudgetPreservesRootAndBoundsUnion() throws {

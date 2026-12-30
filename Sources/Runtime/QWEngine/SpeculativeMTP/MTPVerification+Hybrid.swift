@@ -72,15 +72,41 @@ extension QWEngineDriver {
         return (pending, session.tokenHistory.last)
     }
 
+    /// Aggregate cold-expert residency, staging slots, and live miss rate across `layersW` (`nil` when all experts fit UMA).
+    func activeColdResidencyStats() -> (residentExperts: Int?, stagingSlots: Int?, missRate: Double?) {
+        var minResident: Int? = nil
+        var minStaging: Int? = nil
+        var totalHits = 0
+        var totalMisses = 0
+        for layer in layersW {
+            guard let st = layer.moe?.coldStreamer, st.residentExperts < st.totalExperts else { continue }
+            minResident = minResident.map { min($0, st.residentExperts) } ?? st.residentExperts
+            minStaging = minStaging.map { min($0, st.stagingSlots) } ?? st.stagingSlots
+            if st.isDynamic {
+                totalHits += st.dynamicHits
+                totalMisses += st.dynamicMisses
+            }
+        }
+        let total = totalHits + totalMisses
+        return (minResident, minStaging, total >= 16 ? Double(totalMisses) / Double(total) : nil)
+    }
+
     private func adaptiveDraftCount(count: Int, defaultTrunkBits: Int) -> Int {
         guard mtpAdaptiveDepth && geometry.numExperts > 0 && mtpDraftProposals >= 8 && count > 1 else {
             return count
         }
         let trunkBits = layersW.first?.gu.view.bits ?? defaultTrunkBits
-        let expertBits = layersW.compactMap({ $0.moe?.gateUp.bits }).first ?? trunkBits
+        var expertBits = layersW.compactMap({ $0.moe?.gateUp.bits }).first ?? trunkBits
+        let cold = activeColdResidencyStats()
+        if let res = cold.residentExperts, geometry.numExperts > 0, res < geometry.numExperts {
+            let missProb = cold.missRate ?? max(0.0, 1.0 - Double(res) / Double(geometry.numExperts))
+            let mult = 1.0 + missProb * max(0.0, QWMoECostDraftPolicy.defaultColdMissCostMultiplier - 1.0)
+            expertBits = max(expertBits, Int((Double(expertBits) * mult).rounded()))
+        }
         let acceptRate = Double(mtpDraftAccepted) / Double(max(1, mtpDraftProposals))
         return QWAdaptiveDraftPolicy.optimalDraftCount(
             geometry: geometry, trunkBits: trunkBits, expertBits: expertBits,
+            headBits: headStorage.bitsPerWeight,
             acceptRate: acceptRate, maxDrafts: count)
     }
 
@@ -111,7 +137,7 @@ extension QWEngineDriver {
         return cand
     }
 
-    private func encodeDFlashHeadLogits(
+    func encodeDFlashHeadLogits(
         _ enc: any MTLComputeCommandEncoder,
         xRot16: QWTensorValue,
         xNorm16: QWTensorValue,
@@ -120,28 +146,27 @@ extension QWEngineDriver {
         vocabRows: Int
     ) throws {
         let logitScale = dflashDrafter?.config.logitOutputMultiplier ?? geometry.logitOutputMultiplier
-        let softcap = dflashDrafter?.config.finalLogitSoftcapping ?? geometry.finalLogitSoftcapping ?? 0.0
         if let draftHead = mtpDraftHead {
             if rows == 1 {
                 try draftHead.encode(enc, hal: hal, x: xRot16, y: yLogits32, vocabRows: vocabRows)
             } else {
                 try draftHead.encodeBatched(enc, hal: hal, x: xRot16, y: yLogits32, m: rows, vocabRows: vocabRows)
             }
-            if softcap > 0 || logitScale != 1.0 {
+            if logitScale != 1.0 {
                 enc.memoryBarrier(scope: .buffers)
                 try head.encodeSoftcapF32(enc, logits: yLogits32, count: rows * vocabRows,
-                                          softcap: softcap, logitScale: logitScale)
+                                          softcap: 0.0, logitScale: logitScale)
             }
             return
         }
         try QWDFlashDrafter.encodeSlicedHeadLogits(
             enc, hal: hal, headStorage: headStorage, geometry: geometry,
             xRot16: xRot16, xNorm16: xNorm16, yLogits32: yLogits32, rows: rows, vocabRows: vocabRows,
-            softcap: softcap, logitScale: logitScale, w4a8Scratch: dflashDrafter?.w4a8Scratch
+            softcap: 0.0, logitScale: logitScale, w4a8Scratch: dflashDrafter?.w4a8Scratch
         )
     }
 
-    private func dflashAnchorEmbed(
+    func dflashAnchorEmbed(
         _ dflashDrafter: QWDFlashDrafter, table: QWMTPEmbeddingTable
     ) -> (any MTLComputeCommandEncoder, QWTensorValue, Int, Int, Int) throws -> Void {
         { enc, propX32, anchorToken, maskToken, rows in
@@ -241,8 +266,47 @@ extension QWEngineDriver {
         )
         let dflashCap = min(count, max(7, dflashDrafter.config.blockSize - 1))
         let isGreedyRound = (owner == nil || owner?.config.isGreedy == true)
+        let coldStats = activeColdResidencyStats()
+        var denseBytes = 0.0, denseElems = 0.0, expertBytes = 0.0, expertElems = 0.0
+        @inline(__always) func acc(_ w: QWWeightView, bytes: inout Double, elems: inout Double) {
+            guard w.n > 0, w.k > 0 else { return }
+            bytes += Double(w.n) * Double(w.containerKind.rowBytes(k: w.k))
+            elems += Double(w.n) * Double(w.k)
+        }
+        for layer in layersW {
+            if let a = layer.attn { acc(a.qkvProj, bytes: &denseBytes, elems: &denseElems); acc(a.o, bytes: &denseBytes, elems: &denseElems) }
+            if let g = layer.gdn { acc(g.inProj, bytes: &denseBytes, elems: &denseElems); acc(g.out, bytes: &denseBytes, elems: &denseElems) }
+            if let h = layer.hca {
+                if let f = h.wFusedIn { acc(f, bytes: &denseBytes, elems: &denseElems) }
+                else if let q = h.wQUpGate { acc(q, bytes: &denseBytes, elems: &denseElems) }
+                if let wa = h.woA { acc(wa, bytes: &denseBytes, elems: &denseElems) }
+                if let wb = h.woB { acc(wb, bytes: &denseBytes, elems: &denseElems) }
+            }
+            if let sc = layer.shortConv { acc(sc.inProj, bytes: &denseBytes, elems: &denseElems); acc(sc.outProj, bytes: &denseBytes, elems: &denseElems) }
+            if let m = layer.moe {
+                if let sgu = m.sharedGateUp { acc(sgu, bytes: &denseBytes, elems: &denseElems) }
+                if let sdn = m.sharedDown { acc(sdn, bytes: &denseBytes, elems: &denseElems) }
+                acc(m.gateUp, bytes: &expertBytes, elems: &expertElems)
+                acc(m.down, bytes: &expertBytes, elems: &expertElems)
+            } else {
+                acc(layer.gu.view, bytes: &denseBytes, elems: &denseElems)
+                acc(layer.down, bytes: &denseBytes, elems: &denseElems)
+            }
+        }
+        let denseBPW = denseElems > 0 ? 8.0 * denseBytes / denseElems : 4.5
+        let expertBPW = expertElems > 0 ? 8.0 * expertBytes / expertElems : 3.5
+        let headBPW = headStorage.bitsPerWeight
         let useMoECost = isGreedyRound && canAdapt
-            && session.ensureMoECostPolicy(geometry: geometry, drafterWeightBytes: proposalBytes)
+            && session.ensureMoECostPolicy(
+                geometry: geometry,
+                denseBits: denseBPW,
+                expertBits: expertBPW,
+                headBits: headBPW,
+                drafterWeightBytes: proposalBytes,
+                denseMaxPairRows: denseVerifyMaxPairRows,
+                residentExpertsPerLayer: coldStats.residentExperts,
+                coldStagingSlots: coldStats.stagingSlots
+            )
         let activeCount = useMoECost
             ? dflashCap
             : (canAdapt ? session.dflashPolicy.selectDraftCount(maxDrafts: dflashCap) : dflashCap)
@@ -313,10 +377,8 @@ extension QWEngineDriver {
             : []
         if useMoECost, drafts.count > 1, let policy = session.moeCostPolicy {
             dflashDrafter.readDraftTop1Probabilities(count: drafts.count, into: &session.moeDraftProbs)
-            let caps = hal.caps
-            let denseMaxPairRows = caps.isMetal4TensorCapable ? 16 : (caps.registerBudgetTier == .gpr96Pro ? 2 : 4)
             let kOpt = policy.optimalDraftCount(
-                draftProbs: session.moeDraftProbs, minDrafts: 1, denseMaxPairRows: denseMaxPairRows)
+                draftProbs: session.moeDraftProbs, minDrafts: 1, denseMaxPairRows: denseVerifyMaxPairRows)
             if kOpt < drafts.count {
                 drafts.removeLast(drafts.count - kOpt)
                 if draftProposals.count > kOpt {
@@ -328,42 +390,6 @@ extension QWEngineDriver {
         return MTPRoundProposal(
             drafts: drafts, proposals: [], draftProposals: draftProposals, draftedPairs: drafts.count
         )
-    }
-
-    var isWeightFreeSpeculation: Bool {
-        verifyWindow != nil && mtpDraftEncoder == nil && echoDrafter == nil && dflashDrafter == nil && dsparkDrafter == nil && dflyDrafter == nil
-    }
-
-    func proposeWeightFreeDrafts(session: QWEngineSession, pending: Int, count: Int) -> [Int]? {
-        guard count > 0 else { return nil }
-        let (extraPending, previousToken) = pendingHistoryContext(session: session, pending: pending)
-        if let pd = QWContextCopyDrafter.periodicDrafts(
-            history: session.tokenHistory, extraToken: extraPending,
-            maxCount: count, minRepeats: 3),
-           !pd.isEmpty {
-            return Array(pd.prefix(count))
-        }
-        if let match = QWContextCopyDrafter.drafts(
-            history: session.tokenHistory, extraToken: extraPending,
-            maxCount: count, minMatchLen: 3),
-           !match.tokens.isEmpty {
-            let take = match.matchLen >= 5 ? count : min(3, match.tokens.count)
-            var out = Array(match.tokens.prefix(max(1, take)))
-            if out.count < count {
-                session.tokenRecycler.appendDrafts(
-                    into: &out, maxCount: count,
-                    previousToken: previousToken, pendingToken: pending,
-                    maxUnigramFallbacks: 0)
-            }
-            return out
-        }
-        var recycled: [Int] = []
-        recycled.reserveCapacity(count)
-        session.tokenRecycler.appendDrafts(
-            into: &recycled, maxCount: count,
-            previousToken: previousToken, pendingToken: pending,
-            maxUnigramFallbacks: 0)
-        return recycled.isEmpty ? nil : Array(recycled.prefix(count))
     }
 
     func proposeEchoOrPLDRound(
@@ -534,11 +560,11 @@ extension QWEngineDriver {
                 let extra = cont.matchLen >= 6 ? (count - drafts.count) : 1
                 drafts.append(contentsOf: cont.tokens.prefix(max(1, extra)))
             }
-            if !isMoE || resolvedStrategy == .ngram, drafts.count < count {
+            if !isMoE, drafts.count < count {
                 session.tokenRecycler.appendDrafts(
                     into: &drafts, maxCount: count,
                     previousToken: previousToken, pendingToken: pending,
-                    maxUnigramFallbacks: isMoE ? 0 : 2)
+                    maxUnigramFallbacks: 2)
             }
         }
         if let tDraft0 {
@@ -552,14 +578,19 @@ extension QWEngineDriver {
     }
 
     private func stageCommitDeviceEmbeddings(
-        _ enc: any MTLComputeCommandEncoder, tokens: ArraySlice<Int>, destination: QWTensorValue
+        _ enc: any MTLComputeCommandEncoder, tokens: ArraySlice<Int>, destination: QWTensorValue,
+        tokenSlotOffset: Int = 0
     ) throws {
-        guard let table = mtpDeviceEmbedding, tokens.count <= 32 else { return }
+        guard let table = mtpDeviceEmbedding,
+              tokenSlotOffset >= 0, tokenSlotOffset + tokens.count <= 32 else { return }
         let ids = table.tokens.contents().assumingMemoryBound(to: Int32.self)
-        for (i, tok) in tokens.enumerated() { ids[32 + i] = Int32(tok) }
+        let baseSlot = 32 + tokenSlotOffset
+        withExtendedLifetime(table.tokens) {
+            for (i, tok) in tokens.enumerated() { ids[baseSlot + i] = Int32(tok) }
+        }
         enc.useResource(table.buffer, usage: .read)
         enc.useResource(table.tokens, usage: .read)
-        try table.encodeRows(enc, tokensBuffer: table.tokens, tokensByteOffset: 128,
+        try table.encodeRows(enc, tokensBuffer: table.tokens, tokensByteOffset: baseSlot * 4,
                              rows: tokens.count, destination: destination)
         if geometry.useUnitEmbedNorm, tokens.count > 0 {
             enc.memoryBarrier(scope: .buffers)
@@ -627,7 +658,7 @@ extension QWEngineDriver {
     func encodeNextNCommitResolution(
         _ cb: any MTLCommandBuffer, session: QWEngineSession, draft: QWMTPDraftEncoder,
         window: QWVerifyWindow, trunkHidden: QWTensorValue, basePairs: Int,
-        retained: Int, usedPLD: Bool
+        retained: Int, usedPLD: Bool, rowOffset: Int = 0, explicitTokens: [Int]? = nil
     ) throws {
         guard let views = session.mtpKVViews.first else {
             throw QWEngineDriverError.state("NextN commit resolution requires MTP KV views")
@@ -636,19 +667,21 @@ extension QWEngineDriver {
         let seedable = min(retained, max(0, draft.positionCapacity - session.position))
         let rows = usedPLD ? seedable : (seedable - 1)
         guard seedable >= (usedPLD ? 1 : 2) else { return }
-        let tokens = usedPLD ? verifiedInputs[0..<seedable] : verifiedInputs[1..<seedable]
+        let srcTokens = explicitTokens ?? verifiedInputs
+        let tokens = usedPLD ? srcTokens[0..<seedable] : srcTokens[1..<seedable]
+        let baseRow = rowOffset + (usedPLD ? 0 : 1)
         let embSlice = QWTensorValue(region: window.embeddings.region,
-                                     offset: usedPLD ? window.embeddings.offset : (window.embeddings.offset + h * 2),
+                                     offset: window.embeddings.offset + baseRow * h * 2,
                                      shape: QWTensorShape([rows * h], .f16))
         let trunkSlice = QWTensorValue(region: window.hidden.region,
-                                       offset: usedPLD ? window.hidden.offset : (window.hidden.offset + h * 2),
+                                       offset: window.hidden.offset + baseRow * h * 2,
                                        shape: QWTensorShape([rows * h], .f16))
-        let prevHidden = usedPLD ? trunkHidden : (try window.hiddenRow(0))
+        let prevHidden = usedPLD ? trunkHidden : (try window.hiddenRow(rowOffset))
         let startPos = usedPLD ? session.position : (session.position + 1)
         let startCacheRow = usedPLD ? basePairs : (basePairs + 1)
         if mtpDeviceEmbedding == nil {
             for r in (usedPLD ? 0 : 1)..<seedable {
-                try copyEmbedRow(verifiedInputs[r], to: try window.embeddingRow(r))
+                try copyEmbedRow(srcTokens[r], to: try window.embeddingRow(rowOffset + r))
             }
         }
         guard let enc = cb.makeComputeCommandEncoder() else {
@@ -656,7 +689,11 @@ extension QWEngineDriver {
         }
         do {
             hal.touchKeepAlive(enc)
-            if mtpDeviceEmbedding != nil { try stageCommitDeviceEmbeddings(enc, tokens: tokens, destination: embSlice) }
+            if mtpDeviceEmbedding != nil {
+                try stageCommitDeviceEmbeddings(
+                    enc, tokens: tokens, destination: embSlice, tokenSlotOffset: baseRow
+                )
+            }
             if let mw = mtpWeights, rows >= 2, rows <= psc.maxChunk, h % 256 == 0 {
                 let seedMRoPE = mlaOperator.flatMap {
                     session.mropeSlice(pos: startPos, count: rows, mropeLayout: $0.mropeLayout)

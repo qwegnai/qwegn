@@ -72,7 +72,7 @@ extension QWWideResidualRuntime: QWTrunkExecutor {
     }
 
     func buildReport() -> QWEngineReport {
-        let draftLabel = mtpRunner != nil ? ", mtp=\(activeMtpDrafts)" : ""
+        let draftLabel = mtpRunner != nil ? ", mtp=\(activeMtpDrafts) (greedy-only)" : ""
         let lines = String(format: "runtime:                 wide-residual (layers=%d, kv=%@, capacity=%d%@)\n",
                            descriptor.numLayers, rawKVMode, capacity, draftLabel)
         return QWEngineReport(
@@ -80,15 +80,24 @@ extension QWWideResidualRuntime: QWTrunkExecutor {
             weightUsedBytes: weightUsedBytes, weightReservedBytes: weightReservedBytes,
             steadyAllocations: steadyStateAllocations, pipelineSeconds: QWHalPSOStats.seconds,
             loadTiming: loadTiming, detailLines: lines, contextCapacity: capacity,
-            weightFormat: weightFormat.name, freeKVPages: activeCapacity,
+            weightFormat: weightFormat.name, headFormat: weights.lmHeadStorage.formatName,
+            weightFormatDeclineReason: weightFormatDeclineReason,
+            freeKVPages: activeCapacity,
             activePrimarySteps: gpuTurnArbitrator?.activePrimarySteps,
-            gpuWaiterCount: gpuTurnArbitrator.map { $0.waiterCounts.sidecars + $0.waiterCounts.primaries }
+            gpuWaiterCount: gpuTurnArbitrator.map { $0.waiterCounts.sidecars + $0.waiterCounts.primaries },
+            resolvedMZFMode: session.mzfMode,
+            activeSpeculativeDrafts: mtpRunner != nil ? activeMtpDrafts : 0,
+            activeSpeculativeBackend: mtpRunner != nil ? "mtp" : nil
         )
     }
 
     func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool {
         guard !tokens.isEmpty, prefixCache.isEnabled else { return false }
-        return prefixCache.matchLongestPrefix(tokens: tokens, salt: cacheSalt, limit: tokens.count, allowExact: true, touchOnHit: false)?.key.tokens.count == tokens.count
+        return prefixCache.matchLongestPrefix(
+            tokens: tokens, salt: cacheSalt, kvModeRaw: session.kvModeRaw,
+            mzfPolar: session.mzfMode.usesPolarSidecars, limit: tokens.count,
+            allowExact: true, touchOnHit: false
+        )?.key.tokens.count == tokens.count
     }
 
     func configurePrefixCache(_ config: QWCacheConfig) throws {
@@ -105,36 +114,99 @@ extension QWWideResidualRuntime: QWTrunkExecutor {
         }
     }
 
+    func evictIdleWarmPrefixes(olderThan cutoff: Date) -> Int {
+        prefixCache.core.evictIdleEntries(olderThan: cutoff)
+    }
+
     func buildStandalonePrefixCache(
         tokens: [Int], outputURL: URL, pinAsSharedBase: Bool,
         onPrefillProgress: (@Sendable (Int, Int) -> Void)?
     ) throws -> Int {
-        let _ = outputURL
-        return try execLock.withLock {
+        try execLock.withLock {
             guard !tokens.isEmpty, tokens.count < capacity else {
                 throw QWEngineError.state("invalid standalone prefix cache token count \(tokens.count)")
             }
+            for tok in tokens where tok < 0 || tok >= descriptor.vocab {
+                throw QWModuleError.invalidToken(tok)
+            }
             session.primarySlot.resetRecurrentStates()
+            let h = descriptor.hidden
+            let hasMTP = mtpRunner != nil
+            var prevChunkEndHidden: Data? = nil
             var pos = 0, lastRows = 0
             while pos < tokens.count {
                 let chunkSize = min(session.maxChunk, tokens.count - pos)
-                let chunk = Array(tokens[pos..<(pos + chunkSize)])
+                let nextEnd = pos + chunkSize
+                let chunk = Array(tokens[pos..<nextEnd])
+                let capBuf = hasMTP ? mtpRunner?.promptHiddenBuf : nil
+                let capRows = capBuf != nil ? chunk.count : 0
                 try withGPUTurn {
-                    try forwardPass.forward(tokens: chunk, posOffset: pos, runHeadRows: 0, greedyHead: false, updateState: true, captureLastHiddenBF16: nil)
+                    try forwardPass.forward(
+                        tokens: chunk, posOffset: pos, runHeadRows: 0, greedyHead: false,
+                        updateState: true, captureLastHiddenBF16: capBuf, captureLastHiddenRows: capRows
+                    )
+                    if let mtp = mtpRunner {
+                        if let prevH = prevChunkEndHidden, pos > 0 {
+                            let dst = mtp.verifyHiddenBuf.contents()
+                            withExtendedLifetime(mtp.verifyHiddenBuf) {
+                                prevH.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                                    if let b = raw.baseAddress { dst.copyMemory(from: b, byteCount: h * 2) }
+                                }
+                            }
+                            try mtp.forwardMTPStep(
+                                nextTokens: [tokens[pos]], hiddenSrcBuf: mtp.verifyHiddenBuf,
+                                hiddenSrcOffsetRows: 0, mtpPosOffset: pos - 1, runHeadLastRow: false
+                            )
+                        }
+                        if chunk.count > 1 {
+                            let feedNext = Array(tokens[(pos + 1)..<nextEnd])
+                            try mtp.forwardMTPStep(
+                                nextTokens: feedNext, hiddenSrcBuf: mtp.promptHiddenBuf,
+                                hiddenSrcOffsetRows: 0, mtpPosOffset: pos, runHeadLastRow: false
+                            )
+                        }
+                        let tailOff = (chunk.count - 1) * h * 2
+                        let tailPtr = mtp.promptHiddenBuf.contents().advanced(by: tailOff)
+                        prevChunkEndHidden = withExtendedLifetime(mtp.promptHiddenBuf) {
+                            Data(bytes: tailPtr, count: h * 2)
+                        }
+                    }
                 }
-                pos += chunkSize
+                pos = nextEnd
                 lastRows = chunkSize
                 onPrefillProgress?(pos, tokens.count)
             }
-            let norms = QWWideResidualPrefixCache.captureLastFinalNormRows(session: session, lastChunkRows: lastRows, hidden: descriptor.hidden)
-            let snap = QWWideResidualPrefixCache.capture(slot: session.primarySlot, tokens: tokens, salt: nil, finalNormBF16: norms.bf16, finalNormRotF16: norms.f16)
+            let norms = QWWideResidualPrefixCache.captureLastFinalNormRows(
+                session: session, lastChunkRows: lastRows, hidden: h
+            )
+            let snap = QWWideResidualPrefixCache.capture(
+                slot: session.primarySlot, tokens: tokens, salt: nil,
+                kvModeRaw: session.kvModeRaw, mzfPolar: session.mzfMode.usesPolarSidecars,
+                finalNormBF16: norms.bf16, finalNormRotF16: norms.f16, includeMTP: hasMTP
+            )
+            let writtenBytes = try QWWideResidualPrefixCache.writeStandaloneFile(
+                entry: snap, to: outputURL, geometryDigest: descriptor.geometryDigestV3Hex,
+                hidden: h, vocab: descriptor.vocab
+            )
             if pinAsSharedBase { prefixCache.storeSharedBase(entry: snap) }
-            return snap.byteCount
+            return writtenBytes
         }
     }
 
     func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int) {
-        throw QWEngineError.state("standalone file mount unsupported on WideResidual: \(fileURL.lastPathComponent)")
+        try execLock.withLock {
+            let entry = try QWWideResidualPrefixCache.readStandaloneFile(
+                from: fileURL,
+                expectedGeometryDigest: descriptor.geometryDigestV3Hex,
+                expectedKVModeRaw: session.kvModeRaw,
+                expectedMZFPolar: session.mzfMode.usesPolarSidecars,
+                expectedHidden: descriptor.hidden,
+                expectedVocab: descriptor.vocab,
+                slot: session.primarySlot
+            )
+            prefixCache.storeSharedBase(entry: entry)
+            return (tokens: entry.key.tokens, byteCount: entry.byteCount)
+        }
     }
 
     func unmountSharedBasePrefixes() { execLock.withLock { prefixCache.removeSharedBaseEntries() } }
@@ -249,7 +321,11 @@ extension QWWideResidualRuntime: QWTrunkExecutor {
         var hit = false, matched = 0, pos = 0
         var normBF16: Data? = nil, normRotF16: Data? = nil, hasMTP = false
         if canUseCache, !request.prompt.isEmpty,
-           let entry = prefixCache.matchLongestPrefix(tokens: request.prompt, salt: request.cacheSalt, limit: request.prompt.count, allowExact: true),
+           let entry = prefixCache.matchLongestPrefix(
+               tokens: request.prompt, salt: request.cacheSalt,
+               kvModeRaw: session.kvModeRaw, mzfPolar: session.mzfMode.usesPolarSidecars,
+               limit: request.prompt.count, allowExact: true
+           ),
            QWWideResidualPrefixCache.restore(entry: entry, into: session.primarySlot) {
             pos = entry.key.tokens.count
             matched = pos
@@ -266,16 +342,22 @@ extension QWWideResidualRuntime: QWTrunkExecutor {
         if canUseCache && pos < request.prompt.count {
             let firstVis = request.visualSpans.map(\.tokenOffset).min() ?? request.prompt.count
             let sharedBranch = prefixCache.sharedBranchPrefixLength(for: request.prompt, salt: request.cacheSalt)
-            let intermediates = QWTwoTierPrefixCache.computeRetainPoints(
+            let estFullBytes = QWWideResidualPrefixCache.estimateEntryBytes(
+                slot: session.primarySlot, tokenCount: request.prompt.count, includeMTP: mtpRunner != nil
+            )
+            let includeNearTail = prefixCache.isEnabled && prefixCache.core.byteLimit >= 2 * estFullBytes
+            let effectiveTrailing = !(includeNearTail && firstVis >= 1024 && firstVis == request.prompt.count)
+            let plan = QWTwoTierPrefixCache.planRetainPoints(
                 explicitRetainLength: request.retainPrefixLength,
                 matchedTokens: pos,
                 firstVisualTokenOffset: firstVis,
                 promptCount: request.prompt.count,
                 sharedBranchPrefixLength: sharedBranch,
                 periodicCheckpointInterval: 0,
-                includeTrailingAutoRetain: true
+                includeTrailingAutoRetain: effectiveTrailing,
+                includeNearTailCheckpoint: includeNearTail
             )
-            for pt in intermediates where pt > pos && pt < request.prompt.count {
+            for pt in plan.points where pt > pos && pt < request.prompt.count {
                 retains.append(pt)
             }
             retains.append(request.prompt.count)
@@ -289,8 +371,11 @@ extension QWWideResidualRuntime: QWTrunkExecutor {
 
     func runHeadFromCachedNormRow(normRotF16: Data, greedyHead: Bool) throws {
         let dst = session.headInRotBuf.contents()
+        let copyLen = min(normRotF16.count, session.headInRotBuf.length)
         withExtendedLifetime(session.headInRotBuf) {
-            normRotF16.withUnsafeBytes { if let b = $0.baseAddress { dst.copyMemory(from: b, byteCount: min(normRotF16.count, session.headInRotBuf.length)) } }
+            normRotF16.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                if let b = raw.baseAddress { dst.copyMemory(from: b, byteCount: copyLen) }
+            }
         }
         guard let cb = hal.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else {
             throw QWWideResidualError.badState("failed cached-norm head command encoder")
@@ -319,7 +404,9 @@ extension QWWideResidualRuntime: QWTrunkExecutor {
         let clock = ContinuousClock()
         let hvPtr = mtp.verifyHiddenBuf.contents()
         withExtendedLifetime(mtp.verifyHiddenBuf) {
-            initialHidden.withUnsafeBytes { if let b = $0.baseAddress { hvPtr.copyMemory(from: b, byteCount: h * 2) } }
+            initialHidden.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                if let b = raw.baseAddress { hvPtr.copyMemory(from: b, byteCount: min(initialHidden.count, h * 2)) }
+            }
         }
         let initRem = min(activeMtpDrafts, effectiveMaxNew - generated.count - 1, capacity - pos - 2)
         guard initRem > 0 else { return }

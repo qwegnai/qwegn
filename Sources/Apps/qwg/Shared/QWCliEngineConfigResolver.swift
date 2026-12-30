@@ -168,6 +168,8 @@ struct QWResolvedCliEngineConfig {
     let effectiveMtpDrafts: Int
     let effectiveMtpBackend: String?
     let resolvedBackend: QWMTPBackend?
+    let resolvedSpeculation: QWSpeculativeParameters
+    let autoDFlashDraftPackPath: String?
     let resolvedKVMode: QWKVMode
     let tokenizer: QWTokenizer
     let specialTokens: QWModelSpecialTokens
@@ -184,11 +186,18 @@ struct QWResolvedCliEngineConfig {
         settings: QWServerSettings
     ) throws -> (resolvedPack: String, effectiveMtpDrafts: Int, effectiveMtpBackend: String?, resolvedBackend: QWMTPBackend?) {
         let rawModel = modelOption ?? pack ?? settings.modelPackPath
-        let resolvedPack = settings.resolveModelReference(rawModel).packPath
-        guard !resolvedPack.isEmpty else {
+        let initialPack = settings.resolveModelReference(rawModel).packPath
+        guard !initialPack.isEmpty else {
             FileHandle.standardError.write("\(verb): error: missing model (specify <pack> or --model <name|alias|path>)\n".data(using: .utf8)!)
             throw ExitCode(2)
         }
+        let resolvedPack = try QWCli.resolveOrAutoPullModelRef(
+            rawRef: rawModel,
+            resolvedPath: initialPack,
+            modelsDirectory: settings.resolvedModelsDirectoryURL,
+            verb: verb,
+            autoPullCompanion: knobs.mtpDrafts != 0
+        )
         var effectiveMtpDrafts = knobs.mtpDrafts ?? 1
         var effectiveMtpBackend = knobs.mtpBackend
         if let bs = dflashWindow {
@@ -277,69 +286,11 @@ struct QWResolvedCliEngineConfig {
         )
         let minMemoryContext = memoryPack.map { max(4096, (($0.artifact.tokenCount + 16384 + 255) / 256) * 256) } ?? 0
         let defaultContext = max(runtimeAssets.descriptor.maxPositionEmbeddings, minMemoryContext)
-        let wDir = location.weights.hasDirectoryPath
-            ? location.weights
-            : location.weights.deletingLastPathComponent()
-        let hasDSparkFile = [
-            wDir.appendingPathComponent("dspark.qwp"),
-            location.assets.appendingPathComponent("dspark.qwp"),
-            wDir.appendingPathComponent("mtp.safetensors"),
-            location.assets.appendingPathComponent("mtp.safetensors")
-        ].contains { FileManager.default.fileExists(atPath: $0.path) }
-        let defaultStrategy = knobs.mtpDraftStrategy ?? effectivePair.settings.mtpDraftStrategy
-        let isWeightFreeLoopNgram = !runtimeAssets.descriptor.capabilities.contains(.mtp)
-            && effectivePair.settings.speculativeDecodingEnabled
-            && effectivePair.settings.mtpDrafts > 0
-            && defaultStrategy.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "ngram"
-        var effectiveMtpDrafts = initialMtpDrafts
-        if resolvedBackend == .dflash2, knobs.mtpDrafts == nil, dflashWindow == nil {
-            let autoPack = QWDFlashFootprint.resolveDrafterPackPath(
-                targetDescriptor: runtimeAssets.descriptor,
-                explicitPath: knobs.dflashDraftPack,
-                targetPackPath: resolvedPack,
-                preferDSpine: QWDFlashFootprint.isDSpineName(effectiveMtpBackend)
-            )
-            effectiveMtpDrafts = QWDFlashConfig.inferBackendAndMaxDrafts(packPath: autoPack).maxDrafts
-        } else if knobs.mtpDrafts == nil && dflashWindow == nil && resolvedBackend != .dflash2 {
-            if let dsCfg = runtimeAssets.descriptor.inkling2Config?.dspark, hasDSparkFile {
-                if effectivePair.settings.speculativeDecodingEnabled {
-                    let profDrafts = effectivePair.profile?.values["mtpDrafts"]?.intValue ?? 3
-                    effectiveMtpDrafts = min(max(1, dsCfg.blockSize - 1), profDrafts)
-                } else {
-                    effectiveMtpDrafts = 0
-                }
-            } else if let dsCfg = runtimeAssets.descriptor.dsparkConfig,
-                      QWModelDescriptor.DSparkConfig.resolvePackURL(near: resolvedPack) != nil {
-                effectiveMtpDrafts = (resolvedBackend == .dspark) ? min(15, dsCfg.maxDrafts) : 0
-            } else if let dfCfg = runtimeAssets.descriptor.dflyConfig,
-                      QWDFlyConfig.resolvePackURL(near: resolvedPack) != nil {
-                let defaultDFlyDrafts = (runtimeAssets.descriptor.numExperts ?? 0) >= 256 ? 3 : 7
-                effectiveMtpDrafts = (resolvedBackend == .dfly2) ? min(defaultDFlyDrafts, dfCfg.maxDrafts) : 0
-            } else if !runtimeAssets.descriptor.capabilities.contains(.mtp) {
-                effectiveMtpDrafts = isWeightFreeLoopNgram ? effectivePair.settings.mtpDrafts : 0
-            }
-        }
-        let dsparkPackPresent = runtimeAssets.descriptor.dsparkConfig != nil
-            && QWModelDescriptor.DSparkConfig.resolvePackURL(near: resolvedPack) != nil
-        let dflyPackPresent = runtimeAssets.descriptor.dflyConfig != nil
-            && QWDFlyConfig.resolvePackURL(near: resolvedPack) != nil
-        let autoSelectDSpark = resolvedBackend == nil && effectiveMtpDrafts > 0 && dsparkPackPresent
-        let autoSelectDFly = resolvedBackend == nil && effectiveMtpDrafts > 0 && !autoSelectDSpark && dflyPackPresent
-        let resolvedBackendForConfig = resolvedBackend
-            ?? (autoSelectDSpark ? .dspark
-                : (autoSelectDFly ? .dfly2
-                    : (knobs.mtpDrafts == nil && isWeightFreeLoopNgram
-                        ? (try? QWMTPBackend.resolve(name: effectivePair.settings.mtpBackend)) : nil)))
-        let resolvedBackendNameForConfig = effectiveMtpBackend
-            ?? (autoSelectDSpark ? "dspark"
-                : (autoSelectDFly ? "dfly2"
-                    : (knobs.mtpDrafts == nil && isWeightFreeLoopNgram ? effectivePair.settings.mtpBackend : nil)))
         let profileKV = effectivePair.profile?.values["kvMode"]?.stringValue
             ?? effectivePair.profile?.values["kv_mode"]?.stringValue
         let effectiveKVString = memoryPack?.artifact.kvMode ?? knobs.kvMode ?? profileKV ?? "q4"
         let resolvedKVMode: QWKVMode
         do {
-            _ = try QWMTPBackend.resolveSelection(resolvedBackend, drafts: effectiveMtpDrafts)
             resolvedKVMode = try QWCli.resolveKVMode(effectiveKVString)
             if validateDefaultContextImmediately {
                 try QWCli.validateContextBudget(tokens: knobs.contextTokens ?? defaultContext)
@@ -356,6 +307,20 @@ struct QWResolvedCliEngineConfig {
         guard let resolvedLSAMode = QWLSAMode.resolve(rawLSAMode) else {
             FileHandle.standardError.write("\(verb): error: invalid --lsa-mode '\(rawLSAMode)' (must be off, auto, sidecar, svd, or qsa-cluster)\n".data(using: .utf8)!)
             throw ExitCode(2)
+        }
+        let envMZF = QWMZFMode.environmentOverride()
+        let rawMZFMode = knobs.mzfMode ?? envMZF ?? effectivePair.settings.mzfMode
+        guard var resolvedMZFMode = QWMZFMode.parse(rawMZFMode) else {
+            FileHandle.standardError.write("\(verb): error: invalid --mzf-mode '\(rawMZFMode)' (must be auto, polar_nax, full, or off)\n".data(using: .utf8)!)
+            throw ExitCode(2)
+        }
+        if knobs.mzfMode == nil, let artifactPolar = memoryPack?.artifact.mzfPolar {
+            if !artifactPolar {
+                resolvedMZFMode = .off
+            } else if resolvedMZFMode == .off
+                || (resolvedMZFMode == .auto && !QWEngine.currentHostMZFHardwareCaps.isMetal4TensorCapable) {
+                resolvedMZFMode = .polarNAX
+            }
         }
         let envLoopShare = QWLSAConfig.parseLoopShareEnv(ProcessInfo.processInfo.environment[QWLSAConfig.loopShareEnvKey])
         let resolvedCrossLoopReuse = knobs.lsaCrossLoopReuse
@@ -374,7 +339,24 @@ struct QWResolvedCliEngineConfig {
             crossLoopReuse: resolvedCrossLoopReuse,
             loopShareStride: resolvedLoopShareStride,
             explicitBudget: explicitBudget,
-            explicitClusterBlock: explicitClusterBlock
+            explicitClusterBlock: explicitClusterBlock,
+            mzfMode: resolvedMZFMode
+        )
+        let cliSpec = try Self.resolveCliSpeculation(
+            verb: verb,
+            descriptor: runtimeAssets.descriptor,
+            resolvedPack: resolvedPack,
+            canonicalModelName: canonicalModelName,
+            knobs: knobs,
+            dflashWindow: dflashWindow,
+            initialMtpDrafts: initialMtpDrafts,
+            effectiveMtpBackend: effectiveMtpBackend,
+            resolvedBackend: resolvedBackend,
+            effectiveSettings: effectivePair.settings,
+            profile: effectivePair.profile,
+            contextTokens: knobs.contextTokens ?? defaultContext,
+            kvMode: resolvedKVMode,
+            lsaConfig: lsaConfig
         )
         let tok = try runtimeAssets.makeTokenizer()
         let specialTokens = tok.resolveSpecialTokens(fallback: runtimeAssets.descriptor.specialTokens)
@@ -387,9 +369,11 @@ struct QWResolvedCliEngineConfig {
             effectiveSettings: effectivePair.settings,
             profileApplied: effectivePair.profile != nil,
             defaultContext: defaultContext,
-            effectiveMtpDrafts: effectiveMtpDrafts,
-            effectiveMtpBackend: resolvedBackendNameForConfig,
-            resolvedBackend: resolvedBackendForConfig,
+            effectiveMtpDrafts: cliSpec.drafts,
+            effectiveMtpBackend: cliSpec.backendName,
+            resolvedBackend: cliSpec.backend,
+            resolvedSpeculation: cliSpec.speculation,
+            autoDFlashDraftPackPath: cliSpec.dflashPackPath,
             resolvedKVMode: resolvedKVMode,
             tokenizer: tok,
             specialTokens: specialTokens,
@@ -397,6 +381,154 @@ struct QWResolvedCliEngineConfig {
             resolvedCacheDirURL: resolvedCacheDirURL,
             memoryPack: memoryPack
         )
+    }
+
+    @inline(never)
+    private static func resolveCliSpeculation(
+        verb: String,
+        descriptor: QWModelDescriptor,
+        resolvedPack: String,
+        canonicalModelName: String,
+        knobs: QWGKnobOptions,
+        dflashWindow: Int?,
+        initialMtpDrafts: Int,
+        effectiveMtpBackend: String?,
+        resolvedBackend: QWMTPBackend?,
+        effectiveSettings: QWServerSettings,
+        profile: QWKnobProfile?,
+        contextTokens: Int,
+        kvMode: QWKVMode,
+        lsaConfig: QWLSAConfig
+    ) throws -> (drafts: Int, backendName: String?, backend: QWMTPBackend?, speculation: QWSpeculativeParameters, dflashPackPath: String?) {
+        let preferExact = (knobs.temperature ?? 0.0) <= 0.0 || knobs.topK == 1
+        let explicitSpecFlag = knobs.mtpDrafts != nil || knobs.mtpBackend != nil
+            || dflashWindow != nil || knobs.dflashDraftPack != nil
+        let profilePinnedSpec = profile?.values["mtpDrafts"] != nil
+            || profile?.values["mtpBackend"] != nil
+            || profile?.values["speculativeEnabled"] != nil
+            || profile?.values["dflashDraftPackPath"] != nil
+
+        var spec: QWSpeculativeParameters
+        var autoDraftPath: String?
+        if explicitSpecFlag {
+            var drafts = initialMtpDrafts
+            var backendName = effectiveMtpBackend
+            var backend = resolvedBackend
+            var inheritedRec: (speculation: QWSpeculativeParameters, dflashPackPath: String?)? = nil
+            if knobs.mtpDrafts != 0,
+               knobs.mtpBackend == nil, knobs.dflashDraftPack == nil, dflashWindow == nil {
+                let rec = QWServerSettings.resolveRecommendedSpeculation(
+                    for: descriptor,
+                    packPath: resolvedPack,
+                    targetModelName: QWModelRoot.canonicalModelName(for: URL(fileURLWithPath: resolvedPack)),
+                    preferExactBackend: preferExact
+                )
+                inheritedRec = rec
+                if backendName == nil, let recBackend = rec.speculation.mtpBackend {
+                    backendName = recBackend
+                    backend = try QWMTPBackend.resolve(name: recBackend)
+                }
+            }
+            if let explicitPack = knobs.dflashDraftPack, knobs.mtpBackend == nil, knobs.mtpDrafts != 0 {
+                let inferred = QWDFlashConfig.inferBackendAndMaxDrafts(packPath: explicitPack)
+                backendName = inferred.backend
+                backend = .dflash2
+                if knobs.mtpDrafts == nil && dflashWindow == nil { drafts = inferred.maxDrafts }
+            } else if backend == .dflash2, knobs.mtpDrafts == nil, dflashWindow == nil {
+                let autoPack = QWDFlashFootprint.resolveDrafterPackPath(
+                    targetDescriptor: descriptor, explicitPath: knobs.dflashDraftPack,
+                    targetPackPath: resolvedPack, preferDSpine: QWDFlashFootprint.isDSpineName(backendName)
+                )
+                drafts = QWDFlashConfig.inferBackendAndMaxDrafts(packPath: autoPack).maxDrafts
+            } else if knobs.mtpDrafts == nil && dflashWindow == nil && backend == .dspark,
+                      let dsCfg = descriptor.dsparkConfig {
+                drafts = min(7, dsCfg.maxDrafts)
+            } else if knobs.mtpDrafts == nil && dflashWindow == nil && backend == .dfly2,
+                      let dfCfg = descriptor.dflyConfig {
+                let cap = (descriptor.numExperts ?? 0) >= 256 ? 3 : 7
+                drafts = min(cap, dfCfg.maxDrafts)
+            }
+            if knobs.mtpDrafts == 0 {
+                drafts = 0
+                backend = nil
+                backendName = nil
+            }
+            autoDraftPath = knobs.dflashDraftPack ?? inheritedRec?.dflashPackPath ?? (backend == .dflash2
+                ? QWDFlashFootprint.resolveDrafterPackPath(
+                    targetDescriptor: descriptor, explicitPath: nil,
+                    targetPackPath: resolvedPack, preferDSpine: QWDFlashFootprint.isDSpineName(backendName)
+                ) : nil)
+            let recSpec = inheritedRec?.speculation
+            spec = QWSpeculativeParameters(
+                enabled: drafts > 0,
+                mtpDrafts: drafts,
+                mtpBackend: backendName,
+                mtpRelaxedMargin: knobs.mtpRelaxedMargin ?? (preferExact ? 0.0 : (recSpec?.mtpRelaxedMargin ?? effectiveSettings.mtpRelaxedMargin)),
+                mtpRelaxedMinProb: knobs.mtpRelaxedMinProb ?? QWSpeculativeParameters.defaultRelaxedMinProb,
+                mtpDraftStrategy: knobs.mtpDraftStrategy ?? recSpec?.mtpDraftStrategy ?? effectiveSettings.mtpDraftStrategy,
+                mtpQuadraticSeeding: knobs.mtpQuadraticSeeding ?? recSpec?.mtpQuadraticSeeding ?? effectiveSettings.mtpQuadraticSeeding,
+                adaptiveDepth: knobs.mtpAdaptiveDepth ?? effectiveSettings.mtpAdaptiveDepth,
+                entropyThreshold: knobs.mtpEntropyThreshold ?? effectiveSettings.mtpEntropyThreshold,
+                dflashDraftPackPath: autoDraftPath,
+                dflashSelectorTopK: knobs.dflashTopK ?? effectiveSettings.dflashSelectorTopK,
+                dsparkConfidenceSchedule: recSpec?.dsparkConfidenceSchedule ?? (effectiveSettings.dsparkConfidenceSchedule ? true : nil)
+            )
+        } else if profilePinnedSpec {
+            spec = effectiveSettings.speculativeParameters
+            autoDraftPath = effectiveSettings.dflashDraftPackPath.isEmpty ? nil : effectiveSettings.dflashDraftPackPath
+        } else {
+            let rec = QWServerSettings.resolveRecommendedSpeculation(
+                for: descriptor,
+                packPath: resolvedPack,
+                drafters: nil,
+                targetModelName: canonicalModelName,
+                preferExactBackend: preferExact
+            )
+            let chunk = QWPrefillLimits.clampedRows(
+                knobs.prefillChunkSize ?? QWServerSettings.recommendedPrefillChunkSize(for: descriptor)
+            )
+            let stepped = QWServerSettings.stepDownAutoDrafterIfUMAConstrained(
+                speculation: rec.speculation,
+                dflashPackPath: rec.dflashPackPath,
+                descriptor: descriptor,
+                packPath: resolvedPack,
+                contextTokens: contextTokens,
+                kvMode: kvMode,
+                prefillChunkSize: chunk,
+                osReserveGiB: knobs.osReserve ?? effectiveSettings.resolvedEngineTuning.osReserveGiB,
+                baseTuning: effectiveSettings.resolvedEngineTuning,
+                lsaConfig: lsaConfig,
+                mzfMode: lsaConfig.mzfMode,
+                preferExactBackend: preferExact
+            )
+            spec = stepped.speculation
+            autoDraftPath = stepped.dflashPackPath
+        }
+        if let margin = knobs.mtpRelaxedMargin { spec.mtpRelaxedMargin = margin }
+        if let minProb = knobs.mtpRelaxedMinProb { spec.mtpRelaxedMinProb = minProb }
+        if let strat = knobs.mtpDraftStrategy { spec.mtpDraftStrategy = strat }
+        if let quad = knobs.mtpQuadraticSeeding { spec.mtpQuadraticSeeding = quad }
+        if let adapt = knobs.mtpAdaptiveDepth { spec.adaptiveDepth = adapt }
+        if let ent = knobs.mtpEntropyThreshold { spec.entropyThreshold = ent }
+        if let topK = knobs.dflashTopK { spec.dflashSelectorTopK = topK }
+        if preferExact && knobs.mtpRelaxedMargin == nil {
+            spec.mtpRelaxedMargin = 0.0
+            let bLower = spec.mtpBackend?.lowercased()
+            if bLower == "variational" || bLower == "relaxed" || bLower == "plm" {
+                spec.mtpBackend = "standard"
+            }
+        }
+        let finalDrafts = spec.enabled ? spec.mtpDrafts : 0
+        let finalBackendName: String? = finalDrafts > 0 ? spec.mtpBackend : nil
+        let finalBackend: QWMTPBackend?
+        do {
+            finalBackend = try finalBackendName.map { try QWMTPBackend.resolve(name: $0) }
+            _ = try QWMTPBackend.resolveSelection(finalBackend, drafts: finalDrafts)
+        } catch {
+            FileHandle.standardError.write("\(verb): error: \(error)\n".data(using: .utf8)!)
+            throw ExitCode(2)
+        }
+        return (finalDrafts, finalBackendName, finalBackend, spec, finalDrafts > 0 ? autoDraftPath : nil)
     }
 
     func defaultPrefillChunkSize(explicitChunkSize: Int?) -> Int {
@@ -448,13 +580,14 @@ struct QWResolvedCliEngineConfig {
             mtpDrafts: effectiveMtpDrafts,
             mtpBackend: resolvedBackend,
             prefillScratchEviction: prefillScratchEviction,
-            mtpAdaptiveDepth: knobs.mtpAdaptiveDepth,
-            mtpAdaptiveEntropyThreshold: knobs.mtpEntropyThreshold,
-            mtpRelaxedMargin: knobs.mtpRelaxedMargin ?? effectiveSettings.mtpRelaxedMargin,
-            mtpRelaxedMinProb: knobs.mtpRelaxedMinProb ?? QWSpeculativeParameters.defaultRelaxedMinProb,
-            mtpDraftStrategy: knobs.mtpDraftStrategy ?? effectiveSettings.mtpDraftStrategy,
-            mtpQuadraticSeeding: knobs.mtpQuadraticSeeding ?? true,
+            mtpAdaptiveDepth: knobs.mtpAdaptiveDepth ?? resolvedSpeculation.adaptiveDepth,
+            mtpAdaptiveEntropyThreshold: knobs.mtpEntropyThreshold ?? resolvedSpeculation.entropyThreshold,
+            mtpRelaxedMargin: knobs.mtpRelaxedMargin ?? resolvedSpeculation.mtpRelaxedMargin,
+            mtpRelaxedMinProb: knobs.mtpRelaxedMinProb ?? resolvedSpeculation.mtpRelaxedMinProb,
+            mtpDraftStrategy: knobs.mtpDraftStrategy ?? resolvedSpeculation.mtpDraftStrategy,
+            mtpQuadraticSeeding: knobs.mtpQuadraticSeeding ?? resolvedSpeculation.mtpQuadraticSeeding,
             dflashDraftPackPath: knobs.dflashDraftPack
+                ?? autoDFlashDraftPackPath
                 ?? (resolvedBackend == .dflash2
                     ? QWDFlashFootprint.resolveDrafterPackPath(
                         targetDescriptor: runtimeAssets.descriptor,
@@ -462,8 +595,8 @@ struct QWResolvedCliEngineConfig {
                         targetPackPath: resolvedPack,
                         preferDSpine: QWDFlashFootprint.isDSpineName(effectiveMtpBackend))
                     : nil),
-            dflashSelectorTopK: knobs.dflashTopK,
-            dsparkConfidenceSchedule: dsparkConfidenceSchedule,
+            dflashSelectorTopK: knobs.dflashTopK ?? resolvedSpeculation.dflashSelectorTopK,
+            dsparkConfidenceSchedule: dsparkConfidenceSchedule ?? resolvedSpeculation.dsparkConfidenceSchedule,
             gdnPrefill: gdnPrefill,
             lsaConfig: lsaConfig,
             residentExpertsPerLayer: resolvedResidentExperts,
@@ -487,17 +620,19 @@ struct QWResolvedCliEngineConfig {
         knobs: QWGKnobOptions,
         dsparkConfidenceSchedule: Bool? = nil
     ) -> QWSpeculativeParameters {
-        QWSpeculativeParameters(
-            enabled: effectiveMtpDrafts > 0,
-            mtpDrafts: effectiveMtpDrafts,
-            mtpBackend: effectiveMtpBackend,
-            mtpRelaxedMargin: knobs.mtpRelaxedMargin ?? effectiveSettings.mtpRelaxedMargin,
-            mtpRelaxedMinProb: knobs.mtpRelaxedMinProb ?? QWSpeculativeParameters.defaultRelaxedMinProb,
-            mtpDraftStrategy: knobs.mtpDraftStrategy ?? effectiveSettings.mtpDraftStrategy,
-            mtpQuadraticSeeding: knobs.mtpQuadraticSeeding ?? true,
-            adaptiveDepth: knobs.mtpAdaptiveDepth ?? false,
-            entropyThreshold: knobs.mtpEntropyThreshold ?? 0.5,
-            dsparkConfidenceSchedule: dsparkConfidenceSchedule
-        )
+        var out = resolvedSpeculation
+        out.enabled = effectiveMtpDrafts > 0
+        out.mtpDrafts = effectiveMtpDrafts
+        out.mtpBackend = effectiveMtpBackend
+        if let m = knobs.mtpRelaxedMargin { out.mtpRelaxedMargin = m }
+        if let p = knobs.mtpRelaxedMinProb { out.mtpRelaxedMinProb = p }
+        if let s = knobs.mtpDraftStrategy { out.mtpDraftStrategy = s }
+        if let q = knobs.mtpQuadraticSeeding { out.mtpQuadraticSeeding = q }
+        if let a = knobs.mtpAdaptiveDepth { out.adaptiveDepth = a }
+        if let e = knobs.mtpEntropyThreshold { out.entropyThreshold = e }
+        if let k = knobs.dflashTopK { out.dflashSelectorTopK = k }
+        if let ds = dsparkConfidenceSchedule { out.dsparkConfidenceSchedule = ds }
+        out.dflashDraftPackPath = knobs.dflashDraftPack ?? autoDFlashDraftPackPath ?? out.dflashDraftPackPath
+        return out
     }
 }

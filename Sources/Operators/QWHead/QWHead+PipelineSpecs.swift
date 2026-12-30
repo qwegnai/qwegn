@@ -31,17 +31,21 @@ public enum QWHeadPipelineKind: Sendable, Equatable {
 }
 
 extension QWHead {
-    public static func requiredBatchedM16Specs(kind: QWHeadPipelineKind) -> [QWHalPipelineSpec] {
+    public static func requiredBatchedM16Specs(kind: QWHeadPipelineKind, hasMultiMax: Bool = false) -> [QWHalPipelineSpec] {
         switch kind {
         case .f16:
-            return [QWHalPipelineSpec(name: "qwg_head_f16_argmax_m16")]
+            var specs = [QWHalPipelineSpec(name: "qwg_head_f16_argmax_m16")]
+            if hasMultiMax { specs.append(QWHalPipelineSpec(name: "qwg_head_f16_argmax_m16", hasSoftcap: true)) }
+            return specs
         case .bf16(let includeF16Fallback):
             var specs = [
                 QWHalPipelineSpec(name: "qwg_head_bf16_m16"),
                 QWHalPipelineSpec(name: "qwg_head_bf16_argmax_m16"),
             ]
+            if hasMultiMax { specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_argmax_m16", hasSoftcap: true)) }
             if includeF16Fallback {
                 specs.append(QWHalPipelineSpec(name: "qwg_head_f16_argmax_m16"))
+                if hasMultiMax { specs.append(QWHalPipelineSpec(name: "qwg_head_f16_argmax_m16", hasSoftcap: true)) }
             }
             return specs
         case .q4g(_, let isAQ4, let bits, let group, let isSHVQ, let isW4A8, let isW8A8, let isSWAR):
@@ -56,7 +60,11 @@ extension QWHead {
                 return [QWHalPipelineSpec(name: "qwg_head_\(pfx)_g\(group)_argmax")]
             }
             if !isSHVQ && bits == 4 && group == 32 {
-                return [QWHalPipelineSpec(name: "qwg_head_q4g_argmax_m16", isAQ4: isAQ4)]
+                var specs = [QWHalPipelineSpec(name: "qwg_head_q4g_argmax_m16", isAQ4: isAQ4)]
+                if hasMultiMax {
+                    specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_argmax_m16", isAQ4: isAQ4, hasSoftcap: true))
+                }
+                return specs
             }
             if let m16Name = QWGemmAQ.headArgmaxM16KernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
                 return [QWHalPipelineSpec(name: m16Name)]
@@ -68,22 +76,30 @@ extension QWHead {
     public static func requiredBatchedSpecs(
         kind: QWHeadPipelineKind,
         geometry: QWModelGeometry,
-        includeM16: Bool
+        includeM16: Bool,
+        useNAX: Bool = false
     ) -> [QWHalPipelineSpec] {
         var specs: [QWHalPipelineSpec] = [QWHalPipelineSpec(name: "qwg_head_argmax_batched_fin")]
         if (geometry.finalLogitSoftcapping ?? 0) > 0 || geometry.logitOutputMultiplier != 1.0 {
             specs.append(QWHalPipelineSpec(name: "qwg_head_argmax_batched_fin_softcap"))
         }
+        let hasMM = geometry.multimaxHead
         func appendF16() {
             for m in 2...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_f16_m\(m)")) }
-            for m in 1...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_f16_argmax_m\(m)")) }
+            for m in 1...8 {
+                specs.append(QWHalPipelineSpec(name: "qwg_head_f16_argmax_m\(m)"))
+                if hasMM { specs.append(QWHalPipelineSpec(name: "qwg_head_f16_argmax_m\(m)", hasSoftcap: true)) }
+            }
         }
         switch kind {
         case .f16:
             appendF16()
         case .bf16(let includeF16Fallback):
             for m in 2...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_m\(m)")) }
-            for m in 1...8 { specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_argmax_m\(m)")) }
+            for m in 1...8 {
+                specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_argmax_m\(m)"))
+                if hasMM { specs.append(QWHalPipelineSpec(name: "qwg_head_bf16_argmax_m\(m)", hasSoftcap: true)) }
+            }
             if includeF16Fallback { appendF16() }
         case .q4g(_, let isAQ4, let bits, let group, let isSHVQ, let isW4A8, let isW8A8, let isSWAR):
             if isSWAR {
@@ -92,7 +108,7 @@ extension QWHead {
                 specs.append(QWHalPipelineSpec(name: "qwg_head_swar3_a16_argmax"))
                 specs.append(QWHalPipelineSpec(name: "qwg_gemv_swar3_a16_m4"))
                 specs.append(QWHalPipelineSpec(name: "qwg_head_swar3_a16_m4_argmax"))
-                specs.append(QWHalPipelineSpec(name: "qwg_head_swar3_sg_m8_argmax"))
+                specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_head_swar3_nax_argmax" : "qwg_head_swar3_sg_m8_argmax"))
             } else if isW4A8 || isW8A8 {
                 let pfx = isW8A8 ? "w8a8" : "w4a8"
                 let a16 = isW8A8 ? "w8a16" : "w4a16"
@@ -100,7 +116,12 @@ extension QWHead {
                 specs.append(QWHalPipelineSpec(name: "qwg_gemv_\(pfx)_g\(group)"))
                 specs.append(QWHalPipelineSpec(name: "qwg_head_\(pfx)_g\(group)_argmax"))
                 specs.append(QWHalPipelineSpec(name: "qwg_gemv_\(a16)_g\(group)"))
+                specs.append(QWHalPipelineSpec(name: "qwg_gemv_\(a16)_g\(group)_m4"))
                 specs.append(QWHalPipelineSpec(name: "qwg_head_\(a16)_g\(group)_argmax"))
+                specs.append(QWHalPipelineSpec(name: "qwg_head_\(a16)_g\(group)_m4_argmax"))
+                specs.append(QWHalPipelineSpec(
+                    name: useNAX ? "qwg_head_\(pfx)_g\(group)_nax_argmax" : "qwg_head_\(pfx)_g\(group)_sg_m8_argmax"
+                ))
             } else if !isSHVQ && bits == 4 && group == 32 {
                 for m in 2...8 {
                     if m < 4 {
@@ -111,11 +132,18 @@ extension QWHead {
                 }
                 for m in 1...8 {
                     specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_argmax_m\(m)", isAQ4: isAQ4))
+                    if hasMM {
+                        specs.append(QWHalPipelineSpec(name: "qwg_head_q4g_argmax_m\(m)", isAQ4: isAQ4, hasSoftcap: true))
+                    }
                 }
             } else {
                 if let name = QWGemmAQ.headArgmaxKernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
                     specs.append(QWHalPipelineSpec(name: name))
-                    if isSHVQ { specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true)) }
+                    if isSHVQ {
+                        specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+                    } else if hasMM {
+                        specs.append(QWHalPipelineSpec(name: name, hasSoftcap: true))
+                    }
                 }
                 if let m4Name = QWGemmAQ.headArgmaxM4KernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
                     specs.append(QWHalPipelineSpec(name: m4Name))
@@ -127,7 +155,7 @@ extension QWHead {
             }
         }
         if includeM16 {
-            specs.append(contentsOf: requiredBatchedM16Specs(kind: kind))
+            specs.append(contentsOf: requiredBatchedM16Specs(kind: kind, hasMultiMax: hasMM))
         }
         return specs
     }
@@ -136,7 +164,8 @@ extension QWHead {
         kind: QWHeadPipelineKind,
         geometry: QWModelGeometry,
         includeM16: Bool,
-        includeVariational: Bool
+        includeVariational: Bool,
+        useNAX: Bool = false
     ) -> [QWHalPipelineSpec] {
         var specs: [QWHalPipelineSpec] = [
             "qwg_head_argmax", "qwg_head_argmax_softcap", "qwg_head_argmax_fin",
@@ -164,8 +193,14 @@ extension QWHead {
                 break
             }
             specs.append(QWHalPipelineSpec(name: "qwg_head_gemv_q4g_argmax"))
+            if geometry.multimaxHead {
+                specs.append(QWHalPipelineSpec(name: "qwg_head_gemv_q4g_argmax", hasSoftcap: true))
+            }
             if isAQ4 {
                 specs.append(QWHalPipelineSpec(name: "qwg_head_gemv_q4g_argmax", isAQ4: true))
+                if geometry.multimaxHead {
+                    specs.append(QWHalPipelineSpec(name: "qwg_head_gemv_q4g_argmax", isAQ4: true, hasSoftcap: true))
+                }
             }
             if isW4A8 || isW8A8 {
                 let pfx = isW8A8 ? "w8a8" : "w4a8"
@@ -182,7 +217,11 @@ extension QWHead {
                 }
                 if let name = QWGemmAQ.headArgmaxKernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
                     specs.append(QWHalPipelineSpec(name: name))
-                    if isSHVQ { specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true)) }
+                    if isSHVQ {
+                        specs.append(QWHalPipelineSpec(name: name, aqSingleRow: true))
+                    } else if geometry.multimaxHead {
+                        specs.append(QWHalPipelineSpec(name: name, hasSoftcap: true))
+                    }
                 }
                 if let name = QWGemmAQ.headArgmaxM4KernelName(bits: bits, group: group, isSHVQ: isSHVQ) {
                     specs.append(QWHalPipelineSpec(name: name))
@@ -202,7 +241,8 @@ extension QWHead {
         specs.append(contentsOf: requiredBatchedSpecs(
             kind: kind,
             geometry: geometry,
-            includeM16: includeM16
+            includeM16: includeM16,
+            useNAX: useNAX
         ))
         return specs
     }

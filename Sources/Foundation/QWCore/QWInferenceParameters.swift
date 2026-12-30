@@ -212,27 +212,50 @@ public struct QWSpeculativeParameters: Codable, Sendable, Equatable {
                 entropyThreshold: 0.7
             )
         }
-        let hasMTP = descriptor.supportsNativeMTP
-        if !hasMTP && descriptor.loopSettings != nil && (descriptor.numExperts ?? 0) == 0 {
+        if descriptor.role != .causalLM && descriptor.role != .multimodalConditionalLM {
             return QWSpeculativeParameters(
-                enabled: true,
-                mtpDrafts: 5,
+                enabled: false,
+                mtpDrafts: 0,
                 mtpBackend: "standard",
                 mtpRelaxedMargin: 0.0,
-                mtpDraftStrategy: "ngram",
+                mtpDraftStrategy: "hybrid",
                 mtpQuadraticSeeding: false,
                 adaptiveDepth: false,
                 entropyThreshold: 0.7
             )
         }
-        let drafts = hasMTP ? min(3, descriptor.maxSpeculativeDrafts) : 0
+        if descriptor.supportsNativeMTP {
+            return QWSpeculativeParameters(
+                enabled: true,
+                mtpDrafts: min(3, descriptor.maxSpeculativeDrafts),
+                mtpBackend: "variational",
+                mtpRelaxedMargin: 1.5,
+                mtpDraftStrategy: "hybrid",
+                mtpQuadraticSeeding: true,
+                adaptiveDepth: false,
+                entropyThreshold: 0.7
+            )
+        }
+        if descriptor.wideResidualConfig != nil {
+            return QWSpeculativeParameters(
+                enabled: false,
+                mtpDrafts: 0,
+                mtpBackend: "standard",
+                mtpRelaxedMargin: 0.0,
+                mtpDraftStrategy: "hybrid",
+                mtpQuadraticSeeding: false,
+                adaptiveDepth: false,
+                entropyThreshold: 0.7
+            )
+        }
+        let isMoE = (descriptor.numExperts ?? 0) > 0
         return QWSpeculativeParameters(
-            enabled: hasMTP,
-            mtpDrafts: drafts,
-            mtpBackend: "variational",
-            mtpRelaxedMargin: 1.5,
-            mtpDraftStrategy: "hybrid",
-            mtpQuadraticSeeding: true,
+            enabled: true,
+            mtpDrafts: isMoE ? 3 : 5,
+            mtpBackend: "standard",
+            mtpRelaxedMargin: 0.0,
+            mtpDraftStrategy: "ngram",
+            mtpQuadraticSeeding: false,
             adaptiveDepth: false,
             entropyThreshold: 0.7
         )

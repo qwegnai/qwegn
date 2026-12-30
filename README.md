@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/Swift-6.2-orange.svg" alt="Swift 6.2">
   <img src="https://img.shields.io/badge/platform-macOS%2026.2%2B%20(Apple%20Silicon)-lightgrey.svg" alt="macOS 26.2+, Apple Silicon">
   <a href="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml"><img src="https://github.com/qwegnai/qwegn/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.57.1-green.svg" alt="Release v0.57.1"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Release-v0.58.0-green.svg" alt="Release v0.58.0"></a>
   <a href="https://huggingface.co/qwegnai"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-qwegnai-yellow.svg" alt="Hugging Face Models"></a>
 </p>
 
@@ -35,7 +35,7 @@ Runs on Apple Silicon Macs (`M1`–`M5+`; macOS 26.2+ and M5 recommended for Met
 - [CLI & Documentation](#cli--documentation)
 - [Contributing, License & Citation](#contributing-license--citation)
 
-> **Latest Release — v0.57.1:** Adds native **`Hy4.1-flash-QWP_4`** support (`42L` Latent-MoE, `DFly2.1` drafter at **`48.18 tok/s`** code / **`71.72 tok/s`** factual **`2.24×`**, **`38.9 tok/s`** `@65.6K` **`+64%`**, `282/282` `off` & `215/215` `xhigh` conformance, `83/100` Code-100), GPU pure-temperature `B=8` Gumbel-max sampling (**`+4.44%`**, **`118.18 tok/s`**), **`GigaChat4` `B=2` `DFlash-2`** (**`+27.7%`**, **`131.3 tok/s`**), cross-dialect think/tool constraint hardening, and per-file `.air` Metal build caching. See [CHANGELOG.md](CHANGELOG.md).
+> **Latest Release — v0.58.0:** Ships engine-wide **`MZF-KV` `Polar-LM4`** across all `25/25` causal families (`GigaChat4` **`3.15×`** `64K` prefill, `Hy4.1` **`+53.2%`** `DFly2.1` / **`-84.5%`** KV RAM, M1–M4 MMA parity), **`B=2..8` packed speculative batches** (**`+224%`** `Qwen3.8-27B` `x2`, **`+48.1%`** `Muse-Glimmer`), unified physics-grounded sparse rooflines (`+93.1%` `1M`-cap `Muse-Glimmer`, **`197.3 tok/s`** `Qwen3.8-27B` `DSpine-b16`), near-tail prefix caches (**`14×–21×`** warm TTFT, `99.7%` hit), **`Inkling-2-Mini`** vectorized `DSpark` (`+38.4%`), zero-idle on-demand server vision, and one-command `qwg run` Hugging Face auto-pull. See [CHANGELOG.md](CHANGELOG.md).
 
 <p align="center">
   <img src="assets/qwegn_agent_v055_overview.svg" alt="Qwegn v0.55.2 Qwegn Agent Sidecar, Bicameral Engine Architecture, and Verified Performance Gains" width="100%">
@@ -317,7 +317,7 @@ Thanks to everyone who has helped improve Qwegn — see [CONTRIBUTORS.md](CONTRI
 @software{qwegn,
   title   = {Qwegn: a from-scratch LLM/VLM inference engine for Apple Silicon},
   author  = {{QwegnAI}},
-  version = {0.57.1},
+  version = {0.58.0},
   year    = {2026},
   url     = {https://github.com/qwegnai/qwegn}
 }

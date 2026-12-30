@@ -113,6 +113,7 @@ extension QWNorm {
             MTLSize(width: rows, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
         )
+        hal.w4a8Scratch?.invalidateQuantTag()
     }
 
     /// Encodes fused plain sandwich post-RMSNorm residual add + optional next pre-RMSNorm (+ FWHT-32).
@@ -169,6 +170,96 @@ extension QWNorm {
         enc.dispatchThreadgroups(
             MTLSize(width: rows, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+        hal.w4a8Scratch?.invalidateQuantTag()
+    }
+
+    /// Encodes fused plain sandwich post-RMSNorm residual add + next pre-RMSNorm (+ FWHT-32)
+    /// and emits per-group INT8 A8 scratch (`Xq`/`Xsc`/`Xsum`) returning a monotonic `QWA8QuantLease`.
+    @discardableResult
+    public static func encodePostRMSNormSandwichResidualA8(
+        _ enc: any MTLComputeCommandEncoder,
+        hal: QWHal,
+        residual: QWTensorValue,
+        branch: QWTensorValue,
+        postGamma: QWTensorValue,
+        nextPreGamma: QWTensorValue,
+        nextOut: QWTensorValue,
+        scratch: QWW4A8Scratch,
+        groupSize: Int,
+        rows: Int,
+        hidden: Int,
+        postEps: Float,
+        preEps: Float,
+        postUnitOffset: Bool = true,
+        preUnitOffset: Bool = true,
+        applyFwht32: Bool = false
+    ) throws -> QWA8QuantLease {
+        let groupMode: UInt32
+        switch groupSize {
+        case 64: groupMode = 0
+        case 128: groupMode = 1
+        case 256: groupMode = 2
+        default:
+            throw QWNormError.badShape("postRMSNormSandwichResidualA8 unsupported groupSize \(groupSize)")
+        }
+        guard rows > 0, rows <= scratch.maxRows, hidden > 0, hidden % 256 == 0, hidden % groupSize == 0,
+              scratch.maxK >= hidden,
+              residual.shape.dtype == .f16, branch.shape.dtype == .f16,
+              postGamma.shape.dtype == .f16, nextPreGamma.shape.dtype == .f16, nextOut.shape.dtype == .f16,
+              residual.shape.elementCount >= rows * hidden,
+              branch.shape.elementCount >= rows * hidden,
+              postGamma.shape.elementCount >= hidden,
+              nextPreGamma.shape.elementCount >= hidden,
+              nextOut.shape.elementCount >= rows * hidden,
+              ((residual.region.base + residual.offset) & 15) == 0,
+              ((branch.region.base + branch.offset) & 15) == 0,
+              ((postGamma.region.base + postGamma.offset) & 15) == 0,
+              ((nextPreGamma.region.base + nextPreGamma.offset) & 15) == 0,
+              ((nextOut.region.base + nextOut.offset) & 15) == 0 else {
+            throw QWNormError.badShape("postRMSNormSandwichResidualA8 requires aligned [rows, hidden] f16 tensors (hidden % 256 == 0)")
+        }
+        if enc.dispatchType == .concurrent {
+            enc.memoryBarrier(resources: [scratch.buffer])
+        }
+        let pso = try hal.pipeline("qwg_post_rmsnorm_sandwich_residual_a8_f16")
+        var rowsU = UInt32(rows)
+        var hiddenU = UInt32(hidden)
+        var postEpsV = postEps
+        var preEpsV = preEps
+        var flags: UInt32 = 1
+            | (applyFwht32 ? 2 : 0)
+            | (postUnitOffset ? 4 : 0)
+            | (preUnitOffset ? 8 : 0)
+            | (groupMode << 4)
+        enc.setComputePipelineState(pso)
+        residual.bind(enc, index: 0)
+        branch.bind(enc, index: 1)
+        postGamma.bind(enc, index: 2)
+        nextPreGamma.bind(enc, index: 3)
+        nextOut.bind(enc, index: 4)
+        enc.setBuffer(scratch.buffer, offset: scratch.xqOffset, index: 5)
+        enc.setBuffer(scratch.buffer, offset: scratch.xscOffset, index: 6)
+        enc.setBuffer(scratch.buffer, offset: scratch.xsumOffset, index: 7)
+        enc.setBytes(&rowsU, length: 4, index: 8)
+        enc.setBytes(&hiddenU, length: 4, index: 9)
+        enc.setBytes(&postEpsV, length: 4, index: 10)
+        enc.setBytes(&preEpsV, length: 4, index: 11)
+        enc.setBytes(&flags, length: 4, index: 12)
+        enc.dispatchThreadgroups(
+            MTLSize(width: rows, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+        if enc.dispatchType == .concurrent {
+            enc.memoryBarrier(resources: [scratch.buffer])
+        }
+        return scratch.recordQuantTag(
+            xBuffer: nextOut.region.buffer,
+            xOffset: nextOut.region.base + nextOut.offset,
+            rows: rows,
+            k: hidden,
+            granularity: .group(groupSize),
+            flags: 0
         )
     }
 

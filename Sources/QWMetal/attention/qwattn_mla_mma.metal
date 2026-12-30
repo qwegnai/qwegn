@@ -507,8 +507,12 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
         while (slots > 0u && rowList[slots - 1u] < 0) --slots;
     }
 
+    const uint ropeDim = qw_mla_dsa_rope_dim(p);
+    const bool hasSink = qw_mla_dsa_has_sink(p);
+    const uint kPePolarOff = qw_mla_dsa_kpe_polar_scale_off(p);
+
     if (tid < MLA_MMA_HG) {
-        const float sk = (p.hasSink != 0u) ? attnSink[h0 + tid] : -1e30f;
+        const float sk = hasSink ? attnSink[h0 + tid] : -1e30f;
         mH[tid] = (sk > -1e29f) ? sk : -1e30f;
         lH[tid] = (sk > -1e29f) ? 1.0f : 0.0f;
     }
@@ -517,7 +521,7 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
     const uint rl = qw_mla_row(lane), cl = qw_mla_col(lane);
     const uint sHb = sg & 1u, sTb = (sg >> 1u) & 1u, kHalf = sg >> 2u;
     device const half* qBase = qAbs + ((size_t)t * p.qHeads + h0 + sHb * 8u) * MLA_MMA_RANK;
-    device const half* qRopeBase = mlaQFull + (size_t)t * p.qFullStride + p.qRopeOffset + (size_t)(h0 + sHb * 8u) * p.ropeDim;
+    device const half* qRopeBase = mlaQFull + (size_t)t * p.qFullStride + p.qRopeOffset + (size_t)(h0 + sHb * 8u) * ropeDim;
     simdgroup_float8x8 oacc0[8], oacc1[8];
     #pragma clang loop unroll(full)
     for (uint b = 0u; b < 8u; ++b) {
@@ -559,8 +563,8 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
                 simdgroup_load(kf, ks + sTb * 8u * MLA_MMA_KS + d * 8u, MLA_MMA_KS, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(sacc, qf, kf, sacc);
             }
-            for (uint ropeOff = 0u; ropeOff < p.ropeDim; ropeOff += 64u) {
-                const uint chunkCols = min(64u, p.ropeDim - ropeOff);
+            for (uint ropeOff = 0u; ropeOff < ropeDim; ropeOff += 64u) {
+                const uint chunkCols = min(64u, ropeDim - ropeOff);
                 const uint ropeVecs = chunkCols >> 2u;
                 for (uint i = tid; i < MLA_MMA_TK * ropeVecs; i += 256u) {
                     const uint r = i / ropeVecs, c4 = (i - r * ropeVecs) * 4u;
@@ -573,7 +577,7 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
                                 ? (startTok + slot)
                                 : (directSeq ? slot : min(uint(rawJ), seqLen - 1u));
                             const uint kpIdx = (p.kPeRingMask != 0u) ? (j & p.kPeRingMask) : j;
-                            rv = *(device const half4*)(kPeCache + (size_t)kpIdx * p.ropeDim + ropeOff + c4);
+                            rv = qw_mla_dsa_load_kpe_half4(kPeCache, kpIdx, ropeDim, ropeOff + c4, kPePolarOff);
                         }
                     }
                     *(threadgroup half4*)(kpsSp.kps + r * MLA_MMA_KPS + c4) = rv;
@@ -582,7 +586,7 @@ kernel void qwg_mla_dsa_sparse_attn_mma(
                 const uint ropeTiles = chunkCols >> 3u;
                 for (uint d = kHalf; d < ropeTiles; d += 2u) {
                     simdgroup_half8x8 qf, kf;
-                    simdgroup_load(qf, qRopeBase + ropeOff + d * 8u, p.ropeDim);
+                    simdgroup_load(qf, qRopeBase + ropeOff + d * 8u, ropeDim);
                     simdgroup_load(kf, kpsSp.kps + sTb * 8u * MLA_MMA_KPS + d * 8u, MLA_MMA_KPS, ulong2(0, 0), true);
                     simdgroup_multiply_accumulate(sacc, qf, kf, sacc);
                 }

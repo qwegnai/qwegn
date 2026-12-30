@@ -15,7 +15,6 @@ final class ShortConvLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Se
 
     override func encodeAttention(_ context: QWLayerDecodeContext) throws {
         let driver = context.driver
-        let enc = context.enc
         let sc = driver.sc
         let H = driver.geometry.hidden
         guard let w = context.weights.shortConv,
@@ -28,6 +27,7 @@ final class ShortConvLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Se
         }
         let ring = context.session.shortConvRing[scIdx]
         driver.profileStage("attn.shortconv")
+        let enc = driver.activeEnc ?? context.enc
         let convIn = driver.prefixRows(sc.shortConvIn16, rows: 1, cols: w.inProj.n, dt: .f16)
         let convOut = driver.prefixRows(sc.shortConvOut16, rows: 1, cols: H, dt: .f16)
         try driver.gemvH16T4(enc, n: w.inProj.n, k: H, x: sc.ln1, gs: sc.gs, wQ4: w.inProj, y16: convIn)
@@ -50,7 +50,6 @@ final class ShortConvLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Se
 
     override func encodeAttentionPrefill(_ context: QWLayerPrefillContext) throws {
         let driver = context.driver
-        let enc = context.enc
         let psc = driver.psc
         let H = driver.geometry.hidden
         let T = context.rows
@@ -64,6 +63,7 @@ final class ShortConvLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Se
         }
         let ring = context.session.shortConvRing[scIdx]
         driver.profileStage("attn.shortconv")
+        let enc = driver.activeEnc ?? context.enc
         let convIn = driver.prefixRows(psc.shortConvIn16, rows: T, cols: w.inProj.n, dt: .f16)
         let convOut = driver.prefixRows(psc.shortConvOut16, rows: T, cols: H, dt: .f16)
         try driver.gemmBatchedH16(

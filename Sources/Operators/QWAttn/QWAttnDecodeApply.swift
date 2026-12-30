@@ -22,6 +22,18 @@ public enum QWAttnDecodeError: Error, CustomStringConvertible {
 public final class QWAttnDecode {
     public static let maxSplits = 64
     public static let maxLongContextSplits = 256
+    /// Minimum verify rows where single-pass NAX sparse verify beats per-row sparse scans.
+    public static let verifyNAXMinRows = 4
+    /// Minimum attended keys where dense NAX verify (BK=32 tiles) beats shared-prefix scalar decode
+    /// and avoids q4/q8 self-key quantization drift at tiny contexts (< 4 tiles).
+    public static let denseVerifyNAXMinKeys = 128
+    /// Minimum dense verify rows where single-pass NAX beats multi-pass shared-prefix KV reads.
+    /// Shared-prefix scalar decode caps at 4 rows (`T <= 4` runs in 1 KV pass with 0 B spill),
+    /// so `T >= 5` avoids `>= 2` KV scans across all GQA ratios and head dimensions.
+    public static func denseVerifyNAXMinRows(gqaRatio: Int) -> Int {
+        _ = gqaRatio
+        return 5
+    }
     /// Floats per partial row: O[256] + m + l.
     /// The partial row's stride: the head's floats plus the two softmax
     /// accumulators. The kernel derives it from QW_HEAD_DIM.
@@ -37,10 +49,13 @@ public final class QWAttnDecode {
     private let psoDecodeSparse: any MTLComputePipelineState
     private let psoCombine: any MTLComputePipelineState
     private let psoSharedPrefixByRows: [Int: any MTLComputePipelineState]
-    private let psoSharedCombine: (any MTLComputePipelineState)?
+    let psoSharedCombine: (any MTLComputePipelineState)?
     private let psoVerifyNAX: (any MTLComputePipelineState)?
+    let psoVerifyNAXSparse: (any MTLComputePipelineState)?
     private let sharedPrefixRows: Int?
+    public var maxSharedPrefixRows: Int? { sharedPrefixRows }
     public var supportsVerifyNAX: Bool { psoVerifyNAX != nil && psoSharedCombine != nil }
+    public var supportsVerifyNAXSparse: Bool { psoVerifyNAXSparse != nil && psoSharedCombine != nil }
     /// 4c: pool addressing is a COMPILE-TIME template parameter of the
     /// kernels (exact-bit law), so the engine's KV mode picks the pipeline
     /// VARIANT at init; encode() asserts any caller's view matches it.
@@ -88,11 +103,12 @@ public final class QWAttnDecode {
         case .q4:  return "qwg_attn_decode_general_q4"
         }
     }
-    static func verifyNAXKernelName(_ mode: QWKVMode) -> String {
+    static func verifyNAXKernelName(_ mode: QWKVMode, headDim: Int) -> String {
+        let hdTag = headDim <= 128 ? "hd128" : "hd256"
         switch mode {
-        case .f16: return "qwg_attn_verify_nax_hd128"
-        case .q8:  return "qwg_attn_verify_nax_hd128_q8"
-        case .q4:  return "qwg_attn_verify_nax_hd128_q4"
+        case .f16: return "qwg_attn_verify_nax_\(hdTag)"
+        case .q8:  return "qwg_attn_verify_nax_\(hdTag)_q8"
+        case .q4:  return "qwg_attn_verify_nax_\(hdTag)_q4"
         }
     }
     public static func verifyNAXSplits(
@@ -102,7 +118,7 @@ public final class QWAttnDecode {
         if totalBlocks <= 2 { return 1 }
         let headGroups = (max(1, gqaRatio) + 3) / 4
         let baseTGs = max(1, kvHeads) * headGroups
-        let targetWaves = keys >= 1024 ? 2 : 1
+        let targetWaves = keys >= 65_536 ? 3 : (keys >= 1024 ? 2 : 1)
         let want = max(1, (max(1, gpuCores) * targetWaves + baseTGs - 1) / baseTGs)
         return max(1, min(min(maxSplits, totalBlocks), want))
     }
@@ -175,6 +191,16 @@ public final class QWAttnDecode {
         self.psoCombine = try hal.pipeline(general ? "qwg_attn_decode_combine_general"
                                                      : "qwg_attn_decode_combine")
         self.sharedPrefixRows = sharedPrefixRows
+        if hal.caps.isMetal4TensorCapable && geometry.headDim >= 32 && geometry.headDim <= 256 && geometry.headDim % 32 == 0 {
+            self.psoVerifyNAX = try hal.pipeline(Self.verifyNAXKernelName(kvMode, headDim: geometry.headDim))
+        } else {
+            self.psoVerifyNAX = nil
+        }
+        if hal.caps.isMetal4TensorCapable && geometry.headDim >= 32 && geometry.headDim <= 256 && geometry.headDim % 32 == 0 {
+            self.psoVerifyNAXSparse = try hal.pipeline(Self.verifyNAXSparseKernelName(kvMode, headDim: geometry.headDim))
+        } else {
+            self.psoVerifyNAXSparse = nil
+        }
         if let sharedPrefixRows, general || !hasSlidingWindow {
             // Cap shared-prefix runs at B <= 4 (0 B spill across M1-M5; m5..m8 spill 176-304 B).
             let maxLoadRows = min(4, sharedPrefixRows)
@@ -183,27 +209,27 @@ public final class QWAttnDecode {
                 let name = general
                     ? Self.generalSharedKernelName(kvMode, r, headDim: geometry.headDim)
                     : Self.sharedKernelName(kvMode, r)
-                map[r] = try hal.pipeline(name)
+                let pso = try hal.pipeline(name)
+                if self.threadsPerGroup <= pso.effectiveMaxThreadsPerThreadgroup {
+                    map[r] = pso
+                }
             }
             psoSharedPrefixByRows = map
-            psoSharedCombine = try hal.pipeline(general ? "qwg_attn_decode_combine_batched_general"
-                                                          : "qwg_attn_decode_combine_batched")
+            psoSharedCombine = (!map.isEmpty || self.psoVerifyNAX != nil || self.psoVerifyNAXSparse != nil)
+                ? try hal.pipeline(general ? "qwg_attn_decode_combine_batched_general"
+                                           : "qwg_attn_decode_combine_batched")
+                : nil
         } else {
             psoSharedPrefixByRows = [:]
-            psoSharedCombine = nil
+            psoSharedCombine = (self.psoVerifyNAX != nil || self.psoVerifyNAXSparse != nil)
+                ? try hal.pipeline(general ? "qwg_attn_decode_combine_batched_general"
+                                           : "qwg_attn_decode_combine_batched")
+                : nil
         }
-        if hal.caps.isMetal4TensorCapable && general && geometry.headDim <= 128 && geometry.headDim % 32 == 0 {
-            self.psoVerifyNAX = try hal.pipeline(Self.verifyNAXKernelName(kvMode))
-        } else {
-            self.psoVerifyNAX = nil
-        }
-        let requiredPSOs = [self.psoDecode, self.psoDecodeSparse] + Array(self.psoSharedPrefixByRows.values)
-        for pso in requiredPSOs {
-            let limit = pso.effectiveMaxThreadsPerThreadgroup
-            guard self.threadsPerGroup <= limit else {
-                throw QWAttnDecodeError.badShape(
-                    "decode threadsPerGroup \(self.threadsPerGroup) (gqaRatio \(gqa)) exceeds pipeline limit \(limit)")
-            }
+        let decodeLimit = self.psoDecode.effectiveMaxThreadsPerThreadgroup
+        guard self.threadsPerGroup <= decodeLimit else {
+            throw QWAttnDecodeError.badShape(
+                "decode threadsPerGroup \(self.threadsPerGroup) (gqaRatio \(gqa)) exceeds pipeline limit \(decodeLimit)")
         }
     }
 
@@ -413,8 +439,8 @@ public final class QWAttnDecode {
               knew.shape.elementCount == T * geometry.kvHeads * geometry.headDim,
               vnew.shape.elementCount == T * geometry.kvHeads * geometry.headDim,
               out.shape.elementCount == T * geometry.qHeads * geometry.headDim,
-              blockList.shape.elementCount >= T * listStride,
-              blockCount.shape.elementCount >= T,
+              blockList.shape.elementCount >= (listStride == 0 ? 1 : T * listStride),
+              blockCount.shape.elementCount >= (listStride == 0 ? 1 : T),
               partials.length >= Self.decodePartialsBytesBatched(T: T, geometry: geometry, maxSplits: max(Self.maxSplits, splits)),
               kv.k.pageBytes == QWKVCache.pageBytes(mode: kv.k.mode, geometry: geometry),
               kv.k.mode == kv.v.mode,
@@ -543,6 +569,8 @@ public final class QWAttnDecode {
             throw QWAttnDecodeError.badShape("slidingWindow \(resolvedSW) requires general decode pipeline")
         }
         let useSequentialFallback = !sharedPrefix
+            || psoSharedPrefixByRows.isEmpty
+            || psoSharedCombine == nil
             || (!isGeneral && (resolvedSW > 0 || hasSlidingWindow))
         func row(_ tensor: QWTensorValue, _ index: Int, _ columns: Int) -> QWTensorValue {
             QWTensorValue(region: tensor.region, offset: tensor.offset + index * columns * 2,
@@ -603,8 +631,12 @@ public final class QWAttnDecode {
             while qEnd < T && qEnd - qIdx < maxRunLen && splitStrideFor(qEnd) == per0 {
                 qEnd += 1
             }
-            ranges.append((qIdx, qEnd - qIdx))
-            qIdx = qEnd
+            var runLen = qEnd - qIdx
+            while runLen >= 2 && psoSharedPrefixByRows[runLen] == nil {
+                runLen -= 1
+            }
+            ranges.append((qIdx, runLen))
+            qIdx += runLen
         }
 
         let rowPartialsBytes = Self.decodePartialsBytes(geometry: geometry, maxSplits: max(Self.maxSplits, splits))
@@ -702,7 +734,7 @@ public final class QWAttnDecode {
         }
         let pages = (pos + T + 255) / 256
         guard pos >= 0, (2...16).contains(T), splits >= 1, splits <= Self.maxLongContextSplits,
-              geometry.headDim <= 128, kv.k.mode == kvMode, kv.k.mode == kv.v.mode,
+              geometry.headDim <= 256, kv.k.mode == kvMode, kv.k.mode == kv.v.mode,
               qgate.shape.elementCount == T * geometry.qProjOut,
               out.shape.elementCount == T * geometry.qHeads * geometry.headDim,
               partials.length >= Self.decodePartialsBytesBatched(T: T, geometry: geometry, maxSplits: max(Self.maxSplits, splits)),

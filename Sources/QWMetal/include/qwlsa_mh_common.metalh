@@ -3,6 +3,7 @@
 #define QW_LSA_MH_COMMON_METALH
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include "qw_mzf_polar.metalh"
 using namespace metal;
 
 struct LSAMHSelParams {
@@ -87,6 +88,73 @@ static inline void lsa_mh_pack_q4_head(device half2* metaOut,
         const float invSc = (scVal > 0.0f) ? (1.0f / scVal) : 0.0f;
         const uint q0 = uint(clamp(rint((v0 - mnVal) * invSc), 0.0f, 15.0f));
         const uint q1 = uint(clamp(rint((v1 - mnVal) * invSc), 0.0f, 15.0f));
+        payOut[head * sPairs + tid] = uchar(q0 | (q1 << 4u));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Orthonormal 128-thread slice rotation: full H_64 (64d), H_128 (128d), 2x H_128 (256d), or block-32 H_32.
+METAL_FUNC void lsa_mh_ortho_rotate_slice(thread float& v0,
+                                          thread float& v1,
+                                          uint rawSliceDim,
+                                          uint tid,
+                                          uint sg,
+                                          uint lane,
+                                          threadgroup float* shRot) {
+    if (tid < min(rawSliceDim, 128u)) v0 = qw_mzf_fwht32_lane_ortho(v0, lane);
+    if ((tid + 128u) < rawSliceDim)   v1 = qw_mzf_fwht32_lane_ortho(v1, lane);
+    if (rawSliceDim == 64u) {
+        if (tid < 64u) shRot[tid] = v0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 64u) {
+            const float a = shRot[lane], b = shRot[32u + lane];
+            v0 = ((sg == 0u) ? (a + b) : (a - b)) * 0.7071067811865475f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (rawSliceDim == 128u || rawSliceDim == 256u) {
+        shRot[tid] = v0;
+        if (rawSliceDim == 256u) shRot[128u + tid] = v1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float a0 = shRot[lane] + shRot[32u + lane];
+        const float a1 = shRot[lane] - shRot[32u + lane];
+        const float a2 = shRot[64u + lane] + shRot[96u + lane];
+        const float a3 = shRot[64u + lane] - shRot[96u + lane];
+        v0 = 0.5f * ((sg < 2u) ? ((sg == 0u) ? (a0 + a2) : (a1 + a3))
+                               : ((sg == 2u) ? (a0 - a2) : (a1 - a3)));
+        if (rawSliceDim == 256u) {
+            const float b0 = shRot[128u + lane] + shRot[160u + lane];
+            const float b1 = shRot[128u + lane] - shRot[160u + lane];
+            const float b2 = shRot[192u + lane] + shRot[224u + lane];
+            const float b3 = shRot[192u + lane] - shRot[224u + lane];
+            v1 = 0.5f * ((sg < 2u) ? ((sg == 0u) ? (b0 + b2) : (b1 + b3))
+                                   : ((sg == 2u) ? (b0 - b2) : (b1 - b3)));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+METAL_FUNC void lsa_mh_pack_polar_lm4_head(device half* rmsOut,
+                                           device uchar* payOut,
+                                           uint head,
+                                           uint rawSliceDim,
+                                           uint sPairs,
+                                           uint tid, uint sg, uint lane,
+                                           bool active,
+                                           float v0, float v1,
+                                           threadgroup float* tgSq) {
+    const float lSq = active ? (v0 * v0 + v1 * v1) : 0.0f;
+    const float sgSq = simd_sum(lSq);
+    if (lane == 0u) tgSq[sg] = sgSq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float totSq = (tgSq[0] + tgSq[1]) + (tgSq[2] + tgSq[3]);
+    const half rmsH = half(sqrt(max(totSq / float(rawSliceDim), 1e-16f)));
+    if (tid == 0u) rmsOut[head] = rmsH;
+    if (active) {
+        const float rmsVal = float(rmsH);
+        const float invRms = (rmsVal > 0.0f) ? (1.0f / rmsVal) : 0.0f;
+        const uint q0 = qw_mzf_quant_lm4(v0 * invRms);
+        const uint q1 = qw_mzf_quant_lm4(v1 * invRms);
         payOut[head * sPairs + tid] = uchar(q0 | (q1 << 4u));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

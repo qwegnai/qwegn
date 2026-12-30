@@ -1,5 +1,6 @@
 // QWInkling2Runtime+StochasticSpec.swift — Variational, stochastic & weight-free PLD speculative decode.
 import Foundation
+import Metal
 import QWCore
 import QWHead
 import QWMTP
@@ -102,6 +103,55 @@ extension QWInkling2Runtime {
         )
     }
 
+    private func makeGreedyStochasticVerifyRequest(
+        drafts: [Int],
+        roundMargin: Float,
+        constraint: (any QWTokenConstraint)?,
+        sampler: QWSampler,
+        stream: QWMTPRandomStream?,
+        usePenalty: Bool,
+        recentGeneratedForPenalty: [Int],
+        penaltyHistory: [Int]
+    ) throws -> FNGPUStochasticVerifyRequest? {
+        let V = ink2.unpaddedVocabSize
+        let cfg = sampler.config
+        guard !cfg.isGreedy, roundMargin == 0, constraint == nil,
+              cfg.uniformVersion == .upper24, !drafts.isEmpty,
+              drafts.count <= session.greedyProposals.maxRows,
+              let sel = session.tokenSelector,
+              drafts.count + 1 <= sel.maxRows,
+              let stream else {
+            return nil
+        }
+        var repByRow: [[Int]] = []
+        if usePenalty {
+            repByRow.reserveCapacity(1 + drafts.count)
+            for row in 0...drafts.count {
+                let rep = Self.loopPenaltyHistory(
+                    baseRecent: recentGeneratedForPenalty,
+                    baseActive: penaltyHistory,
+                    draftPrefix: drafts.prefix(row),
+                    vocab: V
+                )
+                guard rep.count <= QWTokenSelector.maxRepetitionTokens else { return nil }
+                repByRow.append(rep)
+            }
+        }
+        try session.greedyProposals.stageGreedyProposals(drafts, vocabulary: V)
+        let lcWin = try stream.beginLCRound(drafts: drafts.count, maxDrafts: max(15, drafts.count))
+        let effTopK = cfg.topK > 0 ? min(cfg.topK, V) : V
+        return FNGPUStochasticVerifyRequest(
+            draftProposals: session.greedyProposals,
+            draftCount: drafts.count,
+            params: QWStochasticSelectionParams(
+                temperature: cfg.temperature, topK: effTopK, topP: cfg.topP,
+                repetitionPenalty: cfg.repetitionPenalty,
+                seed: stream.seed, philoxOffsetBase: lcWin.start
+            ),
+            repetitionHistoryByRow: repByRow
+        )
+    }
+
     func runFlexibleSpeculativeDecode(
         dspark: QWInkling2DSpark?,
         requestedDrafts: Int,
@@ -130,7 +180,7 @@ extension QWInkling2Runtime {
         let logitsPtr = session.logitsF32Buf.contents().assumingMemoryBound(to: Float.self)
         let isGreedy = sampler.config.isGreedy
         let usePenalty = sampler.config.repetitionPenalty != 1.0
-        var stats = SpeculativeStats()
+        var stats = SpeculativeStats(label: dspark != nil ? "dspark" : "pld")
         let minProbFloor: Float = minLogProb == -.infinity ? 0 : Float(exp(Double(minLogProb)))
         let relaxedGreedySampler = (isGreedy && effectiveMargin > 0)
             ? QWSampler(config: QWSamplerConfig(
@@ -160,10 +210,17 @@ extension QWInkling2Runtime {
         let explicitTreeEnv = ProcessInfo.processInfo.environment["QWG_DSPARK_TREE"] != nil
         let pldCap = min(15, dspark != nil ? max(7, requestedDrafts) : requestedDrafts)
         let linCap = dspark.map { min(requestedDrafts, max(1, $0.config.blockSize - 1)) } ?? 0
+        var adaptivePolicy: Ink2DSparkAdaptivePolicy? = dspark.map {
+            makeDSparkAdaptivePolicy(dspark: $0, requestedDrafts: requestedDrafts, disabled: explicitTreeEnv)
+        }
         func maxVerifyDrafts(cap: Int) -> Int {
             let remB = effectiveMaxNew - generated.count
             let remC = (capacity - pos) - 2
             return max(0, min(cap, remB - 1, remC))
+        }
+        func nextDSparkCount() -> Int {
+            let cap = maxVerifyDrafts(cap: linCap)
+            return adaptivePolicy?.nextDraftCount(maxDrafts: cap) ?? cap
         }
 
         func proposeConstrainedOrPLD(maxCount: Int, allowRecycler: Bool) -> [Int] {
@@ -188,6 +245,7 @@ extension QWInkling2Runtime {
 
         func resolveRound(
             drafts: [Int],
+            gpuResolution: QWGPUVerifyResolution?,
             margin: Float,
             budget: Int,
             rowStopIDs: Set<Int>,
@@ -195,7 +253,7 @@ extension QWInkling2Runtime {
         ) throws -> QWSpeculativeRoundResolver.Resolution {
             let proposals = drafts.map { QWSpeculativeRoundResolver.DraftProposal.greedyToken($0) }
             return try QWSpeculativeRoundResolver.resolve(
-                draftProposals: proposals, stream: stream, isGreedy: isGreedy,
+                draftProposals: proposals, gpuResolution: gpuResolution, stream: stream, isGreedy: isGreedy,
                 maxNew: budget, stopIDs: rowStopIDs, constraint: constraint,
                 margin: margin, minProbability: minProbFloor
             ) { row, draftPrefix, probe in
@@ -231,15 +289,32 @@ extension QWInkling2Runtime {
         }
 
         var pendingDrafts: [Int]?, pendingWasPLD = false
-        var lowYieldStreak = 0, cooldownSteps = 0
+        var pendingRoundCB: (any MTLCommandBuffer)? = nil
+        func drainPendingRoundCB() throws {
+            guard let cb = pendingRoundCB else { return }
+            pendingRoundCB = nil
+            cb.waitUntilCompleted()
+            if cb.error != nil || cb.status == .error {
+                throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 DSpark async round CB failed")
+            }
+        }
+        defer {
+            if let cb = pendingRoundCB {
+                pendingRoundCB = nil
+                cb.waitUntilCompleted()
+            }
+        }
 
+        let allowAsyncSidecar = (gpuTurnArbitrator == nil)
         let initPld = proposeConstrainedOrPLD(maxCount: maxVerifyDrafts(cap: pldCap), allowRecycler: dspark == nil)
         if !initPld.isEmpty {
             pendingDrafts = initPld; pendingWasPLD = true
         } else if let ds = dspark {
-            let cnt = maxVerifyDrafts(cap: linCap)
+            let cnt = nextDSparkCount()
             if cnt > 0 {
-                let d = try ds.draftBlock(anchor: generated[generated.count - 1], count: cnt, profiler: profiler)
+                let d = try withGPUTurn {
+                    try ds.draftBlock(anchor: generated[generated.count - 1], count: cnt, profiler: profiler)
+                }
                 if !d.isEmpty { pendingDrafts = d }
             }
         }
@@ -255,46 +330,105 @@ extension QWInkling2Runtime {
                 let pldNow = proposeConstrainedOrPLD(
                     maxCount: maxVerifyDrafts(cap: pldCap), allowRecycler: dspark == nil)
                 if !pldNow.isEmpty {
-                    pendingDrafts = pldNow; pendingWasPLD = true; cooldownSteps = 0
+                    pendingDrafts = pldNow; pendingWasPLD = true
+                    adaptivePolicy?.clearCooldownForPLD()
                 }
             }
 
             guard let drafts = pendingDrafts, !drafts.isEmpty else {
-                try forwardPass.forward(
-                    tokens: [anchor], posOffset: pos, runHeadRows: 1, greedyHead: false,
-                    updateState: true, captureTapBuf: dspark?.tapBuf,
-                    tapVisits: dspark?.config.targetLayerIds ?? [], profiler: profiler
-                )
-                if let ds = dspark {
-                    try ds.ingestContextTaps(count: 1, posOffset: pos, rowStride: 1, profiler: profiler)
+                let stepPos = pos
+                let stepUnconstrained = (constraint == nil || constraint?.isUnconstrainedNow == true)
+                let stepGreedyHead = isGreedy && stepUnconstrained && (!usePenalty || penaltyHistory.isEmpty)
+                let canGPUDraft = !isGreedy && !sampler.config.hasExplicitSeed
+                    && stepUnconstrained && sampler.config.uniformVersion == .upper24
+                    && session.tokenSelector != nil
+                    && (!usePenalty || penaltyHistory.count <= QWTokenSelector.maxRepetitionTokens)
+                let gpuDraftReq: FNGPUStochasticDraftRequest? = canGPUDraft
+                    ? FNGPUStochasticDraftRequest(
+                        params: QWStochasticSelectionParams(
+                            config: sampler.config, vocab: V, seed: sampler.config.seed,
+                            philoxOffsetBase: sampler.drawsConsumed),
+                        repetitionHistoryByRow: usePenalty ? [penaltyHistory] : [])
+                    : nil
+                try withGPUTurn {
+                    try forwardPass.forward(
+                        tokens: [anchor], posOffset: stepPos, runHeadRows: 1, greedyHead: stepGreedyHead,
+                        updateState: true, captureTapBuf: dspark?.tapBuf,
+                        tapVisits: dspark?.config.targetLayerIds ?? [], profiler: profiler,
+                        stochasticDraft: gpuDraftReq
+                    )
                 }
-                pos += 1
+                try drainPendingRoundCB()
+                pos = stepPos + 1
                 let headTokPtr = session.headTokensBuf.contents().assumingMemoryBound(to: Int32.self)
-                let tok = try sampleRowToken(
-                    row: 0, vocab: V, useGreedyHead: false, logitsPtr: logitsPtr,
-                    headTokPtr: headTokPtr, sampler: sampler, penaltyHistory: penaltyHistory,
-                    constraint: constraint, allowedScratch: &allowedScratch)
-                stepMs.append(elapsedSeconds(roundStart.duration(to: clock.now)) * 1000.0)
+                let tok: Int
+                if gpuDraftReq != nil, let sel = session.tokenSelector,
+                   let hdr = try? sel.proposalBuffers.readSparseProposal(row: 0, vocabulary: V).header,
+                   hdr.isFinite, !hdr.overflow {
+                    sampler.advanceDraws(by: 1)
+                    tok = hdr.token
+                } else {
+                    tok = try sampleRowToken(
+                        row: 0, vocab: V, useGreedyHead: stepGreedyHead, logitsPtr: logitsPtr,
+                        headTokPtr: headTokPtr, sampler: sampler, penaltyHistory: penaltyHistory,
+                        constraint: constraint, allowedScratch: &allowedScratch)
+                }
                 let outcome = try consumeSpeculativeToken(
                     tok, vocab: V, stopIDs: stopIDs, constraint: constraint, usePenalty: usePenalty,
                     recentGeneratedForPenalty: &recentGeneratedForPenalty, penaltyHistory: &penaltyHistory,
                     history: &history, generated: &generated, stopTokenID: &stopTokenID,
-                    onStopToken: onStopToken, onToken: onToken
+                    onStopToken: onStopToken, onToken: nil
                 )
-                if outcome == .stopped { stepCounts.append(0); return (stats, true) }
-                stepCounts.append(1)
-                if outcome == .cancelled { return (stats, true) }
-                if cooldownSteps > 0 { cooldownSteps -= 1 }
-                let nextInit = proposeConstrainedOrPLD(
-                    maxCount: maxVerifyDrafts(cap: pldCap), allowRecycler: dspark == nil)
-                if !nextInit.isEmpty {
-                    pendingDrafts = nextInit; pendingWasPLD = true
-                } else if let ds = dspark, cooldownSteps == 0, generated.count < effectiveMaxNew {
-                    let cnt = maxVerifyDrafts(cap: linCap)
-                    if cnt > 0 {
-                        let d = try ds.draftBlock(anchor: tok, count: cnt, profiler: profiler)
-                        if !d.isEmpty { pendingDrafts = d; pendingWasPLD = false }
+                if outcome == .stopped {
+                    stepMs.append(elapsedSeconds(roundStart.duration(to: clock.now)) * 1000.0)
+                    stepCounts.append(0)
+                    return (stats, true)
+                }
+                adaptivePolicy?.consumeCooldownStep()
+                let canContinue = generated.count < effectiveMaxNew
+                let nextInit = canContinue
+                    ? proposeConstrainedOrPLD(maxCount: maxVerifyDrafts(cap: pldCap), allowRecycler: dspark == nil)
+                    : []
+                if let ds = dspark, canContinue {
+                    let cooling = adaptivePolicy?.isCoolingDown == true
+                    if !nextInit.isEmpty || cooling {
+                        pendingRoundCB = try withGPUTurn {
+                            try ds.ingestContextTaps(
+                                count: 1, posOffset: stepPos, rowStride: 1,
+                                profiler: profiler, wait: !allowAsyncSidecar
+                            )
+                        }
+                        if !nextInit.isEmpty {
+                            pendingDrafts = nextInit; pendingWasPLD = true
+                            adaptivePolicy?.clearCooldownForPLD()
+                        }
+                    } else {
+                        let cnt = nextDSparkCount()
+                        if cnt > 0 {
+                            let d = try withGPUTurn {
+                                try ds.ingestAndDraft(
+                                    count: 1, posOffset: stepPos, rowStride: 1,
+                                    anchor: tok, nextDraft: .linear(cnt), profiler: profiler
+                                )
+                            }
+                            if !d.isEmpty { pendingDrafts = d; pendingWasPLD = false }
+                        } else {
+                            pendingRoundCB = try withGPUTurn {
+                                try ds.ingestContextTaps(
+                                    count: 1, posOffset: stepPos, rowStride: 1,
+                                    profiler: profiler, wait: !allowAsyncSidecar
+                                )
+                            }
+                        }
                     }
+                } else if !nextInit.isEmpty {
+                    pendingDrafts = nextInit; pendingWasPLD = true
+                }
+                stepMs.append(elapsedSeconds(roundStart.duration(to: clock.now)) * 1000.0)
+                stepCounts.append(1)
+                if onToken?(tok) == false {
+                    try drainPendingRoundCB()
+                    return (stats, true)
                 }
                 continue
             }
@@ -305,17 +439,35 @@ extension QWInkling2Runtime {
             verifyTokens.append(anchor)
             verifyTokens.append(contentsOf: drafts)
             let B = verifyTokens.count
-
-            try forwardPass.forward(
-                tokens: verifyTokens, posOffset: pos, runHeadRows: B, greedyHead: false,
-                updateState: true, captureTapBuf: dspark?.tapBuf,
-                tapVisits: dspark?.config.targetLayerIds ?? [], recordVerifyConv: true,
-                profiler: profiler, moeSpecBudget: activeMoESpecBudget(verifyRows: B)
-            )
-
             let roundMargin: Float = usedPLDThisRound ? 0 : effectiveMargin
+            let verifyReq = try makeGreedyStochasticVerifyRequest(
+                drafts: drafts, roundMargin: roundMargin, constraint: constraint,
+                sampler: sampler, stream: stream, usePenalty: usePenalty,
+                recentGeneratedForPenalty: recentGeneratedForPenalty,
+                penaltyHistory: penaltyHistory
+            )
+            do {
+                try withGPUTurn {
+                    try forwardPass.forward(
+                        tokens: verifyTokens, posOffset: pos, runHeadRows: B, greedyHead: false,
+                        updateState: true, captureTapBuf: dspark?.tapBuf,
+                        tapVisits: dspark?.config.targetLayerIds ?? [], recordVerifyConv: true,
+                        profiler: profiler, moeSpecBudget: activeMoESpecBudget(verifyRows: B),
+                        stochasticVerify: verifyReq
+                    )
+                }
+            } catch {
+                if verifyReq != nil { stream?.cancelActiveRound() }
+                throw error
+            }
+            try drainPendingRoundCB()
+
+            var gpuRes: QWGPUVerifyResolution? = nil
+            if verifyReq != nil, let sel = session.tokenSelector {
+                gpuRes = try sel.readGPUVerifyResolution(draftCount: drafts.count)
+            }
             let roundRes = try resolveRound(
-                drafts: drafts, margin: roundMargin,
+                drafts: drafts, gpuResolution: gpuRes, margin: roundMargin,
                 budget: effectiveMaxNew - generated.count, rowStopIDs: stopIDs,
                 allowedScratch: &allowedScratch
             )
@@ -329,37 +481,55 @@ extension QWInkling2Runtime {
 
             let oldPos = pos, kept = 1 + accepted
             pos += kept
-            if dspark != nil && !explicitTreeEnv && !usedPLDThisRound {
-                if accepted == 0 { lowYieldStreak += 1 } else { lowYieldStreak = 0 }
-                if lowYieldStreak >= 2 { cooldownSteps = 3; lowYieldStreak = 0 }
+            if !usedPLDThisRound && drafts.count > 0 {
+                adaptivePolicy?.observeRound(verifiedDrafts: drafts.count, accepted: accepted, maxDrafts: linCap)
             }
 
             let continueSpec = !stopped && !cancelled && generated.count < effectiveMaxNew
             if let ds = dspark {
                 let pldNext = continueSpec
                     ? proposeConstrainedOrPLD(maxCount: maxVerifyDrafts(cap: pldCap), allowRecycler: false) : []
-                let inCooldown = !explicitTreeEnv && continueSpec && pldNext.isEmpty && cooldownSteps > 0
-                let nextDCount = (continueSpec && pldNext.isEmpty && !inCooldown)
-                    ? maxVerifyDrafts(cap: linCap) : 0
-                let gpuNext = try ds.finishSpeculativeRound(
-                    session: session, kept: kept, oldPos: oldPos, rowStride: B,
-                    ingestTaps: continueSpec, nextAnchor: generated[generated.count - 1],
-                    nextDraftCount: nextDCount, profiler: profiler
-                )
+                let inCooldown = continueSpec && pldNext.isEmpty && (adaptivePolicy?.isCoolingDown == true)
+                let nextDCount = (continueSpec && pldNext.isEmpty && !inCooldown) ? nextDSparkCount() : 0
+                let (gpuNext, roundCB) = try withGPUTurn {
+                    try ds.finishUnifiedSpeculativeRound(
+                        session: session, oldPos: oldPos, rowStride: B,
+                        keptNodes: Array(0..<kept), ingestTaps: continueSpec,
+                        nextAnchor: generated[generated.count - 1],
+                        nextDraft: nextDCount > 0 ? .linear(nextDCount) : .none,
+                        profiler: profiler, allowAsyncNoDraft: allowAsyncSidecar
+                    )
+                }
+                pendingRoundCB = roundCB
                 if !pldNext.isEmpty {
-                    pendingDrafts = pldNext; pendingWasPLD = true; cooldownSteps = 0
+                    pendingDrafts = pldNext; pendingWasPLD = true
+                    adaptivePolicy?.clearCooldownForPLD()
                 } else if nextDCount > 0 && !gpuNext.isEmpty {
                     pendingDrafts = gpuNext; pendingWasPLD = false
                 }
             } else {
-                try session.commitVerifyConv(hal: hal, kept: kept, profiler: profiler)
+                try withGPUTurn {
+                    try session.commitVerifyConv(hal: hal, kept: kept, profiler: profiler)
+                }
             }
 
-            stepMs.append(elapsedSeconds(roundStart.duration(to: clock.now)) * 1000.0)
+            let elapsedMs = elapsedSeconds(roundStart.duration(to: clock.now)) * 1000.0
+            stepMs.append(elapsedMs)
             stepCounts.append(emitted)
             stats.recordRound(emitted: emitted, proposals: drafts.count, accepted: accepted)
-            if stopped || cancelled { return (stats, true) }
+            if !usedPLDThisRound && drafts.count > 0 {
+                sharedBatchModeSelector().observeSingleSpecStep(
+                    isStochastic: !isGreedy || usePenalty, roundMs: elapsedMs,
+                    accepted: accepted, proposed: drafts.count,
+                    kvTokens: effectiveLSAKVTokens(pos: oldPos)
+                )
+            }
+            if stopped || cancelled {
+                try drainPendingRoundCB()
+                return (stats, true)
+            }
         }
+        try drainPendingRoundCB()
         return (stats, generated.count >= effectiveMaxNew)
     }
 }

@@ -153,6 +153,25 @@ extension QWGemm {
         (hal.caps.registerBudgetTier == .gpr96Pro && !weight.isIncumbentContainer && !weight.isSHVQ) ? 2 : 4
     }
 
+    /// Single-pass dense verification row capacity across Metal 4 NAX and Metal 3.2 containers.
+    public static func denseVerifySinglePassRows(
+        caps: QWDeviceCaps,
+        containerKind: QWWeightView.ContainerKind?
+    ) -> Int {
+        if caps.isMetal4TensorCapable { return 16 }
+        guard let kind = containerKind else { return 4 }
+        if kind.isInt8NAX || kind.isSWAR || kind.isIncumbentContainer || kind.isSHVQ
+            || kind == .bf16 || kind == .f16 {
+            return 4
+        }
+        return caps.registerBudgetTier == .gpr96Pro ? 2 : 4
+    }
+
+    /// Single-pass dense verification row capacity for a resolved weight view.
+    public static func denseVerifySinglePassRows(caps: QWDeviceCaps, weight: QWWeightView?) -> Int {
+        denseVerifySinglePassRows(caps: caps, containerKind: weight?.containerKind)
+    }
+
     private static func encodeHQ4Gemv(_ enc: any MTLComputeCommandEncoder, hal: QWHal, kernel: String,
                                       weight: QWWeightView, x: QWTensorValue, y: QWTensorValue,
                                       rows: Int, rowsPerTG: Int, epi: UInt32, scale: Float,
@@ -301,16 +320,18 @@ extension QWGemm {
         let slots = blockArgmaxSlots(weight.n)
         precondition(keysHi.shape.elementCount >= rows * slots && keysLo.shape.elementCount >= rows * slots,
                      "v4 argmax key buffers need \(rows * slots) slots")
-        if rows == 2 && epi == 0 {
+        if rows == 2 && epi == 0 && (!hal.caps.isMetal4TensorCapable || weight.isSHVQ) {
             try encodeHQ4F32V4Argmax2(enc, hal: hal, weight: weight, x: x, y: y,
                                       keysHi: keysHi, keysLo: keysLo, slots: slots, writeLogits: writeLogits)
             return
         }
         let name = try f32V4ArgmaxKernelName(for: weight)
         let logitSkipBit = writeLogits ? 0 : 0x10000
-        if rows >= 5 && rows <= 8 && !weight.isSHVQ {
+        let singlePassMinRows = hal.caps.isMetal4TensorCapable ? 2 : 5
+        if rows >= singlePassMinRows && rows <= 8 && !weight.isSHVQ {
+            let bucket: UInt8 = rows <= 4 ? 4 : 8
             let packedEpi = Int(epi) | (rows << 8) | logitSkipBit
-            enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: false, aqRowBucket: 8))
+            enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: false, aqRowBucket: bucket))
             enc.bindTensors(weight.blocks, x, y, startIndex: 0)
             keysHi.bind(enc, index: 7)
             keysLo.bind(enc, index: 8)
@@ -407,6 +428,15 @@ extension QWGemm {
     public static func encodeHQ4F32BM(_ enc: any MTLComputeCommandEncoder, hal: QWHal, weight: QWWeightView,
                                       x: QWTensorValue, y: QWTensorValue, rows: Int,
                                       epi: UInt32 = 0, scale: Float = 1) throws {
+        if weight.isSWAR {
+            guard epi <= 2 else {
+                throw QWGemmError.badWeights("encodeHQ4F32BM does not support \(weight.formatName) with epi=\(epi)")
+            }
+            try QWGemmSWAR.encodeProjection(
+                enc, hal: hal, weight: weight, x: x, y: y, rows: rows, epi: epi, scale: scale
+            )
+            return
+        }
         if weight.isInt8NAX {
             guard epi <= 2 else {
                 throw QWGemmError.badWeights("encodeHQ4F32BM does not support \(weight.formatName) with epi=\(epi)")
@@ -639,6 +669,12 @@ extension QWGemm {
                                     weight: QWGemmFP.BF16Bank(weights: weight.blocks, n: weight.n, k: weight.k),
                                     x: QWFPBufferSlice(src), y: QWFPBufferSlice(y),
                                     m: rows, inDtype: inDt, outDtype: outDt)
+            return
+        }
+        if weight.isSWAR {
+            try QWGemmSWAR.encodeProjection(
+                enc, hal: hal, weight: weight, x: x16Precast ?? x, y: y, rows: rows, epi: epi, scale: scale
+            )
             return
         }
         if weight.isInt8NAX {

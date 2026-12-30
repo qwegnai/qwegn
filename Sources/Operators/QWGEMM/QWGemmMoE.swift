@@ -136,19 +136,18 @@ extension QWGemm {
         let hasSoftcap = (gateSoftcap > 0 || upSoftcap > 0)
         let clamp = (useFused && !hasSoftcap) ? swigluClamp : nil
         let singleRow = dedupToks == 0
+        guard !bank.isSWAR else {
+            throw QWGemmError.badWeights("encodeMoEGateUpF32R1 does not support SWAR; use compact or grouped SWAR MoE")
+        }
         if bank.isInt8NAX {
             enc.setComputePipelineState(try QWGemmW4A8.r1GateUpPipeline(hal: hal, bank: bank, clamp: clamp, hasSoftcap: hasSoftcap))
         } else if bank.isIncumbentContainer {
-            enc.setComputePipelineState(try hal.pipeline(
-                "qwg_moe_gateup_q4g_f32_r1",
-                swigluClamp: clamp, aqSingleRow: singleRow, hasSoftcap: hasSoftcap))
+            enc.setComputePipelineState(try hal.pipeline("qwg_moe_gateup_q4g_f32_r1", swigluClamp: clamp, aqSingleRow: singleRow, hasSoftcap: hasSoftcap))
         } else {
-            guard let aqName = QWGemmAQ.moeGateUpF32R1KernelName(bits: bank.bits, group: bank.groupSize,
-                                                                 isSHVQ: bank.isSHVQ) else {
+            guard let aqName = QWGemmAQ.moeGateUpF32R1KernelName(bits: bank.bits, group: bank.groupSize, isSHVQ: bank.isSHVQ) else {
                 throw QWGemmError.badWeights("no affine-quantised moe gateup r1 kernel for \(bank.bits)-bit group \(bank.groupSize)")
             }
-            enc.setComputePipelineState(try hal.pipeline(
-                aqName, swigluClamp: clamp, aqSingleRow: singleRow, hasSoftcap: hasSoftcap))
+            enc.setComputePipelineState(try hal.pipeline(aqName, swigluClamp: clamp, aqSingleRow: singleRow, hasSoftcap: hasSoftcap))
         }
         enc.bindTensors(bank.blocks, x, ids, out, startIndex: 0)
         enc.setUInt32s(rowsPerExpert, bank.k, ePacked, startIndex: 4)
@@ -186,24 +185,21 @@ extension QWGemm {
                                                      tokenIndexedX: Bool = false) throws {
         let dedupToks = (!bank.isInt8NAX && numGroups == 0 && reuseExpertsAcrossTokens && (2...4).contains(tokens)) ? ((tokens & 0x7) << 8) : 0
         let singleRow = dedupToks == 0
+        guard !bank.isSWAR else {
+            throw QWGemmError.badWeights("encodeMoEDownSharedCombineF32 does not support SWAR; use compact or grouped SWAR MoE")
+        }
         if bank.isInt8NAX {
             enc.setComputePipelineState(try QWGemmW4A8.downSharedCombinePipeline(hal: hal, bank: bank))
         } else if bank.isIncumbentContainer {
             enc.setComputePipelineState(try hal.pipeline("qwg_moe_down_shared_combine_q4g_f32", aqSingleRow: singleRow))
         } else {
-            guard let aqName = QWGemmAQ.moeDownSharedCombineF32KernelName(bits: bank.bits, group: bank.groupSize,
-                                                                          isSHVQ: bank.isSHVQ) else {
+            guard let aqName = QWGemmAQ.moeDownSharedCombineF32KernelName(bits: bank.bits, group: bank.groupSize, isSHVQ: bank.isSHVQ) else {
                 throw QWGemmError.badWeights("no affine-quantised moe down combine kernel for \(bank.bits)-bit group \(bank.groupSize)")
             }
             enc.setComputePipelineState(try hal.pipeline(aqName, aqSingleRow: singleRow))
         }
         let residentE = coldBank != nil ? (bank.n / max(1, rowsPerRoute)) : 0
-        let filterMode: Int
-        switch tileFilter {
-        case .all:          filterMode = 0
-        case .residentOnly: filterMode = 1
-        case .coldOnly:     filterMode = 2
-        }
+        let filterMode: Int = switch tileFilter { case .all: 0; case .residentOnly: 1; case .coldOnly: 2 }
         let ePacked = (routes & 0xFF) | dedupToks | ((numGroups & 0x1F) << 11) | ((residentE & 0x3FFF) << 16) | (filterMode << 30)
         enc.bindTensors(bank.blocks, x, weights, shared, gate, out, startIndex: 0)
         enc.setUInt32s(rowsPerRoute, bank.k, ePacked, startIndex: 6)

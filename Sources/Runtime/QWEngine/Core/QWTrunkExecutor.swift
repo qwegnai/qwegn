@@ -39,6 +39,7 @@ protocol QWTrunkExecutor: AnyObject, Sendable {
     ) throws -> Int
     func mountStandalonePrefixCache(from fileURL: URL) throws -> (tokens: [Int], byteCount: Int)
     func unmountSharedBasePrefixes()
+    func evictIdleWarmPrefixes(olderThan cutoff: Date) -> Int
     func computeEchoPromptLogprobs(
         promptTokens: [Int],
         sampling: QWSamplerConfig,
@@ -70,9 +71,16 @@ protocol QWTrunkExecutor: AnyObject, Sendable {
 extension QWHyperStreamRuntime: QWTrunkExecutor {
     var dflashDrafter: QWDFlashDrafter? { dflash }
     var maxBatchSlots: Int { batchMaxSlots }
-    var supportsInterleavedSolo: Bool { false }
+    var supportsInterleavedSolo: Bool { batchMaxSlots >= 2 }
     func setRelaxedMinProb(_ value: Double) {
         configuredRelaxedMinProb = value
+    }
+    func evictIdleWarmPrefixes(olderThan cutoff: Date) -> Int {
+        let evicted = prefixCacheWarmStore?.evictIdleEntries(olderThan: cutoff) ?? 0
+        if evicted > 0 && prefixCacheSSDByteLimit > 0 {
+            Self.drainSSDWriteQueue()
+        }
+        return evicted
     }
 }
 

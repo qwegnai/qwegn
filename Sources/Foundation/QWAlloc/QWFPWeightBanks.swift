@@ -192,4 +192,19 @@ public enum QWMoEExpertBank: Sendable {
         if case .weightView(let v) = self { return v }
         return nil
     }
+
+    public var residentBytes: Int {
+        switch self {
+        case .weightView(let v):
+            return v.blocks.bytes
+        case .nvfp4(let b):
+            return max(0, b.experts) * max(0, b.rowsPerExpert) * (max(0, b.k) / 2 + max(0, b.k) / 16)
+        case .mxfp8(let b):
+            return max(0, b.experts) * max(0, b.rowsPerExpert) * (max(0, b.k) + max(0, b.k) / 32)
+        case .mxfp4(let b):
+            return max(0, b.experts) * max(0, b.rowsPerExpert) * (max(0, b.k) / 2 + max(0, b.k) / 32)
+        case .bf16(let b):
+            return max(0, b.experts) * max(0, b.rowsPerExpert) * max(0, b.k) * 2
+        }
+    }
 }

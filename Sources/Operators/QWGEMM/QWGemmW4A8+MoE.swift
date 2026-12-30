@@ -11,7 +11,9 @@ extension QWGemmW4A8 {
         bits: Int = 4,
         useNAX: Bool,
         hasMoESoftcap: Bool = false,
-        swigluClamps: [QWSwiGLUClampSpec] = []
+        swigluClamps: [QWSwiGLUClampSpec] = [],
+        tile16DirectBias: Bool? = nil,
+        swigluRotated: Bool? = nil
     ) -> [QWHalPipelineSpec] {
         guard let guC = compactGateUpKernelName(group: group, bits: bits),
               let dnC = compactDownKernelName(group: group, bits: bits),
@@ -20,27 +22,29 @@ extension QWGemmW4A8 {
               let guN = naxGateUpKernelName(group: group, bits: bits),
               let guSN = naxGateUpSwiGLUKernelName(group: group, bits: bits),
               let dnN = naxDownKernelName(group: group, bits: bits) else { return [] }
+        let db = tile16DirectBias
+        let sr = swigluRotated
         var specs: [QWHalPipelineSpec] = [
             QWHalPipelineSpec(name: "qwg_quant_a8_g\(group)"),
-            QWHalPipelineSpec(name: guC),
-            QWHalPipelineSpec(name: dnC),
-            QWHalPipelineSpec(name: guR1),
-            QWHalPipelineSpec(name: dnComb),
+            QWHalPipelineSpec(name: guC, tile16DirectBias: db),
+            QWHalPipelineSpec(name: dnC, tile16DirectBias: db),
+            QWHalPipelineSpec(name: guR1, tile16DirectBias: db, swigluRotated: sr),
+            QWHalPipelineSpec(name: dnComb, tile16DirectBias: db),
         ]
         if hasMoESoftcap {
-            specs.append(QWHalPipelineSpec(name: guC, hasSoftcap: true))
-            specs.append(QWHalPipelineSpec(name: guR1, hasSoftcap: true))
+            specs.append(QWHalPipelineSpec(name: guC, hasSoftcap: true, tile16DirectBias: db))
+            specs.append(QWHalPipelineSpec(name: guR1, hasSoftcap: true, tile16DirectBias: db, swigluRotated: sr))
         }
         for clamp in swigluClamps {
-            specs.append(QWHalPipelineSpec(name: guC, swigluClamp: clamp))
-            specs.append(QWHalPipelineSpec(name: guR1, swigluClamp: clamp))
+            specs.append(QWHalPipelineSpec(name: guC, swigluClamp: clamp, tile16DirectBias: db))
+            specs.append(QWHalPipelineSpec(name: guR1, swigluClamp: clamp, tile16DirectBias: db, swigluRotated: sr))
         }
         if useNAX {
-            specs.append(QWHalPipelineSpec(name: guN))
-            specs.append(QWHalPipelineSpec(name: guSN))
-            specs.append(QWHalPipelineSpec(name: dnN))
+            specs.append(QWHalPipelineSpec(name: guN, tile16DirectBias: db))
+            specs.append(QWHalPipelineSpec(name: guSN, tile16DirectBias: db, swigluRotated: sr))
+            specs.append(QWHalPipelineSpec(name: dnN, tile16DirectBias: db))
             for clamp in swigluClamps {
-                specs.append(QWHalPipelineSpec(name: guSN, swigluClamp: clamp))
+                specs.append(QWHalPipelineSpec(name: guSN, swigluClamp: clamp, tile16DirectBias: db, swigluRotated: sr))
             }
         }
         return specs

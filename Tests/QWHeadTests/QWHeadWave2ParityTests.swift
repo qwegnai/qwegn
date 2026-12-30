@@ -257,4 +257,133 @@ final class QWHeadWave2ParityTests: XCTestCase {
         XCTAssertEqual(QWGemm.f32V4MaxPairRows(hal: a9Hal, weight: incLarge), 4)
         XCTAssertEqual(QWGemm.f32V4MaxPairRows(hal: a9Hal, weight: shvqLarge), 4)
     }
+
+    func testInlineMultiMaxGreedyArgmaxZeroULPParityAcrossContainers() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "requires Apple Silicon GPU")
+        let geo = QWModelGeometry.qwen38_27b
+        let hal = try makeHal()
+        let head = try QWHead(hal: hal, geometry: geo)
+        let h = geo.hidden, g32 = h / 32, n = 192, maxM = 12
+        let arena = try QWArena(
+            hal: hal,
+            weights: n * g32 * 36 + n * h * 4 + 16_384,
+            activations: maxM * h * 2 + 2 * maxM * n * 4 + maxM * QWHead.batchedArgmaxSlots(n) * 16 + 16_384,
+            kv: 256, gdnStates: 256
+        )
+        let wReg = arena.weightsRegion()
+        let aq8Blk = try wReg.allocate(QWTensorShape([n * g32 * 18], .f16))
+        let f16Blk = try wReg.allocate(QWTensorShape([n * h], .f16))
+        let mmBuf = try wReg.allocate(QWTensorShape([8], .f32))
+
+        // Non-monotonic MultiMax curve that strongly penalizes logits > 0.05 so post-MultiMax argmax differs from raw argmax.
+        let mmVals: [Float] = [-0.25, 0.05, -0.10, 0.02, 0.35, -3.75, 0.15, -4.50]
+        let mmPtr = mmBuf.region.buffer.contents().advanced(by: mmBuf.region.base + mmBuf.offset).assumingMemoryBound(to: Float.self)
+        withExtendedLifetime(mmBuf.region.buffer) {
+            for i in 0..<8 { mmPtr[i] = mmVals[i] }
+        }
+
+        var state: UInt64 = 0x9988_7766_5544_3321
+        func nextByte() -> UInt8 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return UInt8(truncatingIfNeeded: state >> 33)
+        }
+        let u16Ptr = aq8Blk.region.buffer.contents().advanced(by: aq8Blk.region.base + aq8Blk.offset).assumingMemoryBound(to: UInt16.self)
+        let f16Ptr = f16Blk.region.buffer.contents().advanced(by: f16Blk.region.base + f16Blk.offset).assumingMemoryBound(to: Float16.self)
+        withExtendedLifetime(aq8Blk.region.buffer) {
+            for b in 0..<(n * g32) {
+                let base = b * 18
+                let sc = Float16(0.004 + Float(nextByte() & 0x0F) * 0.0005)
+                let mn = Float16(Float(Int(nextByte()) - 128) * 0.003)
+                u16Ptr[base + 0] = sc.bitPattern
+                u16Ptr[base + 1] = mn.bitPattern
+                for w in 2..<18 { u16Ptr[base + w] = UInt16(nextByte()) | (UInt16(nextByte()) << 8) }
+            }
+            for i in 0..<(n * h) {
+                f16Ptr[i] = Float16(Float(Int(nextByte()) - 128) * 0.002)
+            }
+        }
+        let aq8View = try XCTUnwrap(QWWeightView(
+            blocks: aq8Blk, n: n, k: h, bits: 8, groupSize: 32, isRotated: false, isIncumbentContainer: false
+        ))
+
+        let act = arena.activationsRegion()
+        let x = try act.allocate(QWTensorShape([maxM * h], .f16))
+        let yRef = try act.allocate(QWTensorShape([maxM * n], .f32))
+        let yGot = try act.allocate(QWTensorShape([maxM * n], .f32))
+        let slots = QWHead.batchedArgmaxSlots(n)
+        let keysHi = try act.allocate(QWTensorShape([maxM * slots], .i32))
+        let keysLo = try act.allocate(QWTensorShape([maxM * slots], .i32))
+        let tokGot = try act.allocate(QWTensorShape([maxM], .i32))
+        let tokRef = try act.allocate(QWTensorShape([maxM], .i32))
+
+        let xPtr = x.region.buffer.contents().advanced(by: x.region.base + x.offset).assumingMemoryBound(to: Float16.self)
+        withExtendedLifetime(x.region.buffer) {
+            for i in 0..<(maxM * h) { xPtr[i] = Float16(sin(Float(i) * 0.029) * 0.85) }
+        }
+        func readI32(_ t: QWTensorValue, count: Int) -> [Int32] {
+            let p = t.region.buffer.contents().advanced(by: t.region.base + t.offset).assumingMemoryBound(to: Int32.self)
+            return withExtendedLifetime(t.region.buffer) { Array(UnsafeBufferPointer(start: p, count: count)) }
+        }
+
+        // 1. T=1 encodeGreedyQ4g inline MultiMax parity (token + written calibrated logits).
+        try submit(hal) { enc in
+            let x1 = x.slice(byteOffset: 0, count: h, dtype: .f16)
+            try head.encodeGreedyQ4g(
+                enc, x: x1, w: aq8View, y: yGot.slice(byteOffset: 0, count: n, dtype: .f32),
+                keysHi: keysHi, keysLo: keysLo, token: tokGot.slice(byteOffset: 0, count: 1, dtype: .i32),
+                writeLogits: true, multimaxParams: mmBuf
+            )
+            try QWHead.encodeQ4g(enc, hal: hal, weight: aq8View, x: x1, y: yRef.slice(byteOffset: 0, count: n, dtype: .f32))
+            enc.memoryBarrier(scope: .buffers)
+            try head.encodeMultiMax(enc, logits: yRef, params: mmBuf, count: n)
+            enc.memoryBarrier(scope: .buffers)
+            try head.encodeArgmax(enc, y: yRef, keysHi: keysHi, keysLo: keysLo,
+                                  token: tokRef.slice(byteOffset: 0, count: 1, dtype: .i32), N: n, rejectNonFinite: true)
+        }
+        XCTAssertEqual(readI32(tokGot, count: 1), readI32(tokRef, count: 1))
+        let calGot = readFloats(yGot, count: n)
+        let calRef = readFloats(yRef, count: n)
+        for i in 0..<n { XCTAssertEqual(calGot[i].bitPattern, calRef[i].bitPattern, "T=1 MultiMax logit \(i)") }
+
+        // 2. Batched M=1,3,4,7,8,12 inline MultiMax parity across AQ8_G32 and F16 heads.
+        for storage in [QWHeadStorage.q4g(aq8View), QWHeadStorage.f16(f16Blk)] {
+            for m in [1, 3, 4, 7, 8, 12] {
+                let xm = x.slice(byteOffset: 0, count: m * h, dtype: .f16)
+                let ym = yRef.slice(byteOffset: 0, count: m * n, dtype: .f32)
+                try submit(hal) { enc in
+                    try QWHead.encodeBatchedGreedyArgmax(
+                        enc, hal: hal, storage: storage, x: xm,
+                        keysHi: keysHi, keysLo: keysLo, tokens: tokGot.slice(byteOffset: 0, count: m, dtype: .i32),
+                        geometry: geo, M: m, N: n, allowSinglePassM16: true, multimaxParams: mmBuf
+                    )
+                    switch storage {
+                    case .q4g(let vw):
+                        for r in 0..<m {
+                            try QWHead.encodeQ4g(
+                                enc, hal: hal, weight: vw,
+                                x: x.slice(byteOffset: r * h * 2, count: h, dtype: .f16),
+                                y: yRef.slice(byteOffset: r * n * 4, count: n, dtype: .f32)
+                            )
+                        }
+                    case .f16(let fw):
+                        try QWHead.encodeF16(enc, hal: hal, w: fw, x: xm, y: ym, geometry: geo, M: m, N: n)
+                    case .bf16:
+                        break
+                    }
+                    enc.memoryBarrier(scope: .buffers)
+                    try head.encodeMultiMax(enc, logits: ym, params: mmBuf, count: m * n)
+                    enc.memoryBarrier(scope: .buffers)
+                    for r in 0..<m {
+                        try head.encodeArgmax(
+                            enc, y: yRef.slice(byteOffset: r * n * 4, count: n, dtype: .f32),
+                            keysHi: keysHi, keysLo: keysLo,
+                            token: tokRef.slice(byteOffset: r * 4, count: 1, dtype: .i32),
+                            N: n, rejectNonFinite: true
+                        )
+                    }
+                }
+                XCTAssertEqual(readI32(tokGot, count: m), readI32(tokRef, count: m), "MultiMax batched mismatch m=\(m)")
+            }
+        }
+    }
 }

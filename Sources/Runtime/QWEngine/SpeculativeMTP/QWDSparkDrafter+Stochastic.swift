@@ -31,7 +31,8 @@ extension QWDSparkDrafter {
         }
         let repPen = owner.config.repetitionPenalty
         let baseRecent = repPen != 1.0 ? session.recentGeneratedHistory() : []
-        try stagePromptTokens(anchorToken: anchorToken, driver: driver, copyEmbedRow: copyEmbedRow)
+        let trunkRows = activeTrunkRows(forDraftLimit: draftLimit)
+        try stagePromptTokens(anchorToken: anchorToken, trunkRows: trunkRows, driver: driver, copyEmbedRow: copyEmbedRow)
         guard let cb = hal.makeUnretainedCommandBuffer() else {
             throw QWEngineDriverError.state("DSpark GPU stochastic CB failed")
         }
@@ -66,6 +67,7 @@ extension QWDSparkDrafter {
 
     private func stagePromptTokens(
         anchorToken: Int,
+        trunkRows: Int,
         driver: QWEngineDriver,
         copyEmbedRow: ((Int, QWTensorValue) throws -> Void)?
     ) throws {
@@ -80,7 +82,7 @@ extension QWDSparkDrafter {
             }
         }
         if driver.mtpDeviceEmbedding == nil, let copyEmbedRow {
-            for r in 0..<B {
+            for r in 0..<min(B, max(1, trunkRows)) {
                 let tok = (r == 0) ? anchorToken : config.noiseTokenId
                 let rowVal = blkX.slice(byteOffset: r * weights.hidden * 2, count: weights.hidden, dtype: .f16)
                 try copyEmbedRow(tok, rowVal)
@@ -100,7 +102,8 @@ extension QWDSparkDrafter {
         owner: QWStochasticSession
     ) throws {
         let B = config.blockSize
-        let headRows = (config.sampleOffset == 0) ? draftLimit : B
+        let trunkRows = activeTrunkRows(forDraftLimit: draftLimit)
+        let headRows = trunkRows
         let sampleOff = config.sampleOffset
         let baseSlice = baseLogits.slice(
             byteOffset: sampleOff * weights.vocab * 4,
@@ -114,10 +117,15 @@ extension QWDSparkDrafter {
         let drawBase = owner.stream.drawsConsumed
         var enc = try makeProposeEncoder(cb)
         do {
-            try encodeBlockAndBaseLogits(&enc, cb: cb, driver: driver, slot: slot, pos0: pos0, headRows: headRows)
+            try encodeBlockAndBaseLogits(&enc, cb: cb, driver: driver, slot: slot, pos0: pos0,
+                                         trunkRows: trunkRows, headRows: headRows)
             for j in 0..<draftLimit {
                 encodeMarkovLogitsStep(enc, baseLogitsSlice: baseSlice, stepIdx: j)
                 enc.memoryBarrier(scope: .buffers)
+                if let cap = targetGeometry.finalLogitSoftcapping, cap > 0 {
+                    try driver.head.encodeSoftcapF32(enc, logits: stepLogits, count: weights.vocab, softcap: cap)
+                    enc.memoryBarrier(scope: .buffers)
+                }
                 if let mm = driver.multimaxParams {
                     try driver.head.encodeMultiMax(enc, logits: stepLogits, params: mm, count: weights.vocab)
                     enc.memoryBarrier(scope: .buffers)
@@ -202,18 +210,18 @@ extension QWDSparkDrafter {
         copyEmbedRow: ((Int, QWTensorValue) throws -> Void)?,
         completed: ((any MTLCommandBuffer) throws -> Void)?
     ) throws -> (dists: [QWSamplingDistribution], drafts: [Int], confProbs: [Float]) {
-        let B = config.blockSize
-        try stagePromptTokens(anchorToken: anchorToken, driver: driver, copyEmbedRow: copyEmbedRow)
+        let trunkRows = activeTrunkRows(forDraftLimit: draftLimit)
+        try stagePromptTokens(anchorToken: anchorToken, trunkRows: trunkRows, driver: driver, copyEmbedRow: copyEmbedRow)
         let seqPtr = tokSeqBuf.contents().assumingMemoryBound(to: Int32.self)
 
-        let headRows = (config.sampleOffset == 0) ? draftLimit : B
+        let headRows = trunkRows
         guard let blockCB = hal.makeUnretainedCommandBuffer() else {
             throw QWEngineDriverError.state("DSpark stochastic block CB failed")
         }
         var enc = try makeProposeEncoder(blockCB)
         do {
             try encodeBlockAndBaseLogits(&enc, cb: blockCB, driver: driver, slot: slot, pos0: pos0,
-                                         headRows: headRows)
+                                         trunkRows: trunkRows, headRows: headRows)
         } catch {
             enc.endEncoding()
             throw error
@@ -254,6 +262,10 @@ extension QWDSparkDrafter {
                 useResources(on: stepEnc)
                 encodeMarkovLogitsStep(stepEnc, baseLogitsSlice: baseSlice, stepIdx: j)
                 stepEnc.memoryBarrier(scope: .buffers)
+                if let cap = targetGeometry.finalLogitSoftcapping, cap > 0 {
+                    try driver.head.encodeSoftcapF32(stepEnc, logits: stepLogits, count: weights.vocab, softcap: cap)
+                    stepEnc.memoryBarrier(scope: .buffers)
+                }
                 if let mm = driver.multimaxParams {
                     try driver.head.encodeMultiMax(stepEnc, logits: stepLogits, params: mm, count: weights.vocab)
                 }

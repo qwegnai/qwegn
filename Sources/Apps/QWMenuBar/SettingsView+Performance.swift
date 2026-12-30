@@ -199,6 +199,21 @@ extension SettingsView {
                     }
                 }
 
+                formRow(label: "MZF-KV Mode:", key: "mzfMode") {
+                    Picker("", selection: $draftSettings.mzfMode) {
+                        if !["auto", "polar_nax", "full", "off"].contains(draftSettings.mzfMode) {
+                            Text("\(draftSettings.mzfMode) (Custom)").tag(draftSettings.mzfMode)
+                        }
+                        Text("Auto (Default)").tag("auto")
+                        Text("Polar-NAX").tag("polar_nax")
+                        Text("Full (+ FMSA-2)").tag("full")
+                        Text("Off").tag("off")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
                 HStack(spacing: 8) {
                     Circle()
                         .fill(selectedModelHasLSASidecar ? TelemetryTheme.active : TelemetryTheme.unknown)

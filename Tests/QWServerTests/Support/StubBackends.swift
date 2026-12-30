@@ -32,6 +32,7 @@ final class StubModelBackend: QWModelBackend, @unchecked Sendable {
     private var _promptLogprobsCount = 0
     private var _mountCount = 0
     private var _unmountCount = 0
+    private var _idleEvictCutoffs: [Date] = []
     private var _capturedRequests: [QWModelGenerationRequest] = []
     private var _mountedURLs: [URL] = []
     private var _builtTokenCounts: [Int] = []
@@ -45,6 +46,7 @@ final class StubModelBackend: QWModelBackend, @unchecked Sendable {
     var promptLogprobsCount: Int { lock.withLock { _promptLogprobsCount } }
     var mountCount: Int { lock.withLock { _mountCount } }
     var unmountCount: Int { lock.withLock { _unmountCount } }
+    var idleEvictCutoffs: [Date] { lock.withLock { _idleEvictCutoffs } }
     var capturedRequests: [QWModelGenerationRequest] { lock.withLock { _capturedRequests } }
     var mountedURLs: [URL] { lock.withLock { _mountedURLs } }
     var builtTokenCounts: [Int] { lock.withLock { _builtTokenCounts } }
@@ -65,6 +67,7 @@ final class StubModelBackend: QWModelBackend, @unchecked Sendable {
     private let onBuildPrefixCache: BuildCacheHandler?
     private let onMountPrefixCache: MountCacheHandler?
     private let onUnmountPrefixCache: (@Sendable () -> QWPrefixCacheState?)?
+    private let onEvictIdleWarmPrefixes: (@Sendable (Date) -> (count: Int, nextCache: QWPrefixCacheState?))?
     private let onComputePromptLogprobs: PromptLogprobsHandler?
 
     init(
@@ -82,6 +85,7 @@ final class StubModelBackend: QWModelBackend, @unchecked Sendable {
         onBuildPrefixCache: BuildCacheHandler? = nil,
         onMountPrefixCache: MountCacheHandler? = nil,
         onUnmountPrefixCache: (@Sendable () -> QWPrefixCacheState?)? = nil,
+        onEvictIdleWarmPrefixes: (@Sendable (Date) -> (count: Int, nextCache: QWPrefixCacheState?))? = nil,
         onComputePromptLogprobs: PromptLogprobsHandler? = nil,
         onGenerate: GenerateHandler? = nil
     ) {
@@ -93,6 +97,7 @@ final class StubModelBackend: QWModelBackend, @unchecked Sendable {
         self.onBuildPrefixCache = onBuildPrefixCache
         self.onMountPrefixCache = onMountPrefixCache
         self.onUnmountPrefixCache = onUnmountPrefixCache
+        self.onEvictIdleWarmPrefixes = onEvictIdleWarmPrefixes
         self.onComputePromptLogprobs = onComputePromptLogprobs
         if let parametersInfo {
             self.parametersInfo = parametersInfo
@@ -172,6 +177,15 @@ final class StubModelBackend: QWModelBackend, @unchecked Sendable {
         }
     }
 
+    func evictIdleWarmPrefixes(olderThan cutoff: Date) -> Int {
+        let outcome = onEvictIdleWarmPrefixes?(cutoff)
+        lock.withLock {
+            _idleEvictCutoffs.append(cutoff)
+            if let next = outcome?.nextCache { _prefixCache = next }
+        }
+        return outcome?.count ?? 0
+    }
+
     func computePromptLogprobs(
         promptTokens: [Int],
         topLogprobsCount: Int,
@@ -236,6 +250,14 @@ final class StubVisionBackend: QWVisionBackend, @unchecked Sendable {
 
     func setVisionLoaded(_ loaded: Bool) throws {
         lock.withLock { _isLoaded = loaded }
+    }
+
+    func unloadTransient() {
+        lock.withLock {
+            guard !_keepResident, _isLoaded else { return }
+            _unloadTransitions += 1
+            _isLoaded = false
+        }
     }
 
     func prepareForPrompt(hasImages: Bool) throws {

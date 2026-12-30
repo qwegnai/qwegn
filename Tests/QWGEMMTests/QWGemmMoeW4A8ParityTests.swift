@@ -494,4 +494,172 @@ final class QWGemmMoeW4A8ParityTests: XCTestCase {
         try runNaxCase(group: 128, tokens: 96, fusedSwiglu: false)
         try runNaxCase(group: 128, tokens: 256, fusedSwiglu: true)
     }
+
+    private static func copyInto<U>(_ dst: QWTensorValue, _ src: [U]) {
+        let p = dst.region.buffer.contents()
+        withExtendedLifetime(dst.region.buffer) {
+            src.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                if let b = raw.baseAddress, !raw.isEmpty { p.copyMemory(from: b, byteCount: raw.count) }
+            }
+        }
+    }
+
+    func testDownSharedCombineRouteOutputAndColdAccumulation() throws {
+        let hal = try QWHal(geometry: .qwen38_27b, weightBasis: .standard)
+        let dev = hal.device
+        let group = 64, E = 6, resE = 4, K = 3, H = 128, I = 128, T = 2
+        let dnW = Self.fillWeights(seed: 191, e: E, n: H, k: I, group: group)
+        let fullBank = try Self.makeBank(dev: dev, q: dnW.q, sc: dnW.sc, off: dnW.off, e: E, n: H, k: I, group: group, rotated: false)
+        let resBank = try Self.makeBank(
+            dev: dev, q: Array(dnW.q.prefix(resE * H * I)),
+            sc: Array(dnW.sc.prefix(resE * H * (I / group))),
+            off: Array(dnW.off.prefix(resE * H * (I / group))),
+            e: resE, n: H, k: I, group: group, rotated: false
+        )
+        let coldE = E - resE
+        let coldBank = try Self.makeBank(
+            dev: dev, q: Array(dnW.q.suffix(coldE * H * I)),
+            sc: Array(dnW.sc.suffix(coldE * H * (I / group))),
+            off: Array(dnW.off.suffix(coldE * H * (I / group))),
+            e: coldE, n: H, k: I, group: group, rotated: false
+        )
+        let xVals = (0..<(T * K * I)).map { sin(Float($0) * 0.13) * 0.5 }
+        let rawIds: [Int32] = [0, 4, 2, 5, 1, 4]
+        let wtVals: [Float] = [0.5, 0.3, 0.2, 0.25, 0.45, 0.3]
+        let shVals = (0..<(T * H)).map { cos(Float($0) * 0.11) * 0.4 }
+        let gateVals: [Float] = [0.6, 0.8]
+        let xT = try Self.makeTensor(dev, count: T * K * I, dtype: .f32); Self.copyInto(xT, xVals)
+        let idsT = try Self.makeTensor(dev, count: T * K, dtype: .i32); Self.copyInto(idsT, rawIds)
+        let wtsT = try Self.makeTensor(dev, count: T * K, dtype: .f32); Self.copyInto(wtsT, wtVals)
+        let shT = try Self.makeTensor(dev, count: T * H, dtype: .f32); Self.copyInto(shT, shVals)
+        let gateT = try Self.makeTensor(dev, count: T, dtype: .f32); Self.copyInto(gateT, gateVals)
+        let kgI = I / group
+        func dot(_ e: Int, _ row: Int, _ xOff: Int) -> Float {
+            Self.refA16Dot(x: xVals, xOff: xOff, q: dnW.q, qOff: (e * H + row) * I,
+                           sc: dnW.sc, off: dnW.off, sOff: (e * H + row) * kgI, k: I, group: group, directBias: false)
+        }
+
+        let routeOut = try Self.makeTensor(dev, count: T * K * H, dtype: .f32)
+        let (cb1, enc1) = try XCTUnwrap(hal.begin())
+        try QWGemm.encodeMoEDownSharedCombineF32(
+            enc1, hal: hal, x: xT, bank: fullBank, rowsPerRoute: H, routes: K,
+            weights: wtsT, shared: shT, gate: gateT, out: routeOut, ids: idsT, tokens: T, routeOutput: true
+        )
+        hal.end(cb1, enc1); cb1.waitUntilCompleted(); XCTAssertNil(cb1.error)
+        let rPtr = routeOut.region.buffer.contents().assumingMemoryBound(to: Float.self)
+        withExtendedLifetime(routeOut.region.buffer) {
+            for t in 0..<T {
+                for r in 0..<K {
+                    let e = Int(rawIds[t * K + r])
+                    for row in 0..<H {
+                        XCTAssertEqual(rPtr[(t * K + r) * H + row], dot(e, row, (t * K + r) * I), accuracy: 1e-3)
+                    }
+                }
+            }
+        }
+
+        let splitOut = try Self.makeTensor(dev, count: T * H, dtype: .f32)
+        let (cb2, enc2) = try XCTUnwrap(hal.begin())
+        try QWGemm.encodeMoEDownSharedCombineF32(
+            enc2, hal: hal, x: xT, bank: resBank, rowsPerRoute: H, routes: K,
+            weights: wtsT, shared: shT, gate: gateT, out: splitOut, ids: idsT, tokens: T,
+            coldBank: coldBank, tileFilter: .residentOnly
+        )
+        enc2.memoryBarrier(scope: .buffers)
+        try QWGemm.encodeMoEDownSharedCombineF32(
+            enc2, hal: hal, x: xT, bank: resBank, rowsPerRoute: H, routes: K,
+            weights: wtsT, shared: shT, gate: gateT, out: splitOut, ids: idsT, tokens: T,
+            coldBank: coldBank, tileFilter: .coldOnly
+        )
+        hal.end(cb2, enc2); cb2.waitUntilCompleted(); XCTAssertNil(cb2.error)
+        let sPtr = splitOut.region.buffer.contents().assumingMemoryBound(to: Float.self)
+        withExtendedLifetime(splitOut.region.buffer) {
+            for t in 0..<T {
+                for row in 0..<H {
+                    var want = gateVals[t] * shVals[t * H + row]
+                    for r in 0..<K { want += wtVals[t * K + r] * dot(Int(rawIds[t * K + r]), row, (t * K + r) * I) }
+                    XCTAssertEqual(sPtr[t * H + row], want, accuracy: 2e-3)
+                }
+            }
+        }
+    }
+
+    func testDownSharedCombineGroupLatentFiltering() throws {
+        let hal = try QWHal(geometry: .qwen38_27b, weightBasis: .standard)
+        let dev = hal.device
+        let group = 64, E = 6, K = 3, H = 128, I = 128, T = 2
+        let dnW = Self.fillWeights(seed: 199, e: E, n: H, k: I, group: group)
+        let fullBank = try Self.makeBank(dev: dev, q: dnW.q, sc: dnW.sc, off: dnW.off, e: E, n: H, k: I, group: group, rotated: false)
+        let xVals = (0..<(T * K * I)).map { sin(Float($0) * 0.13) * 0.5 }
+        let wtVals: [Float] = [0.5, 0.3, 0.2, 0.25, 0.45, 0.3]
+        let groupedIds: [Int32] = [0 | (0 << 16), 4 | (1 << 16), 2 | (0 << 16), 5 | (1 << 16), 1 | (0 << 16), 3 | (1 << 16)]
+        let xT = try Self.makeTensor(dev, count: T * K * I, dtype: .f32); Self.copyInto(xT, xVals)
+        let gIdsT = try Self.makeTensor(dev, count: T * K, dtype: .i32); Self.copyInto(gIdsT, groupedIds)
+        let wtsT = try Self.makeTensor(dev, count: T * K, dtype: .f32); Self.copyInto(wtsT, wtVals)
+        let dummy = try Self.makeTensor(dev, count: T * H, dtype: .f32)
+        let grpOut = try Self.makeTensor(dev, count: T * 2 * H, dtype: .f32)
+        let (cb, enc) = try XCTUnwrap(hal.begin())
+        try QWGemm.encodeMoEDownSharedCombineF32(
+            enc, hal: hal, x: xT, bank: fullBank, rowsPerRoute: H, routes: K,
+            weights: wtsT, shared: dummy, gate: wtsT, out: grpOut, ids: gIdsT, tokens: T, numGroups: 2
+        )
+        hal.end(cb, enc); cb.waitUntilCompleted(); XCTAssertNil(cb.error)
+        let gPtr = grpOut.region.buffer.contents().assumingMemoryBound(to: Float.self)
+        let kgI = I / group
+        withExtendedLifetime(grpOut.region.buffer) {
+            for t in 0..<T {
+                for g in 0..<2 {
+                    for row in 0..<H {
+                        var want: Float = 0
+                        for r in 0..<K {
+                            let packed = Int(groupedIds[t * K + r])
+                            if ((packed >> 16) & 0x7F) == g {
+                                let e = packed & 0xFFFF
+                                let d = Self.refA16Dot(
+                                    x: xVals, xOff: (t * K + r) * I, q: dnW.q, qOff: (e * H + row) * I,
+                                    sc: dnW.sc, off: dnW.off, sOff: (e * H + row) * kgI,
+                                    k: I, group: group, directBias: false
+                                )
+                                want += wtVals[t * K + r] * d
+                            }
+                        }
+                        XCTAssertEqual(gPtr[(t * 2 + g) * H + row], want, accuracy: 2e-3)
+                    }
+                }
+            }
+        }
+    }
+
+    func testSWARFailClosedAndMoENaxSwigluUseNAXContract() throws {
+        let hal = try QWHal(geometry: .qwen38_27b, weightBasis: .standard)
+        let dev = hal.device
+        let w4Blocks = try Self.makeTensor(dev, count: 4096 * 32, dtype: .f16)
+        let w4View = try XCTUnwrap(QWWeightView(
+            blocks: w4Blocks, n: 256, k: 128, containerKind: .w4a8Swiz(group: 64, rotated: false)
+        ))
+        XCTAssertTrue(QWGemm.supportsMoEGateUpNaxSwiglu(w4View, useNAX: true))
+        XCTAssertFalse(QWGemm.supportsMoEGateUpNaxSwiglu(w4View, useNAX: false))
+
+        let swarBlocks = try Self.makeTensor(dev, count: 4096 * 32, dtype: .f16)
+        let swarView = try XCTUnwrap(QWWeightView(
+            blocks: swarBlocks, n: 256, k: 128, containerKind: .swar(bits: 3, group: 64)
+        ))
+        XCTAssertTrue(QWGemm.supportsMoEGateUpNaxSwiglu(swarView, useNAX: true))
+        XCTAssertTrue(QWGemm.supportsMoEGateUpNaxSwiglu(swarView, useNAX: false))
+
+        let x = try Self.makeTensor(dev, count: 128, dtype: .f32)
+        let ids = try Self.makeTensor(dev, count: 2, dtype: .i32)
+        let wts = try Self.makeTensor(dev, count: 2, dtype: .f32)
+        let out = try Self.makeTensor(dev, count: 256, dtype: .f32)
+        let (cb, enc) = try XCTUnwrap(hal.begin())
+        XCTAssertThrowsError(try QWGemm.encodeMoEGateUpF32R1(
+            enc, hal: hal, x: x, bank: swarView, ids: ids, out: out,
+            rowsPerExpert: 128, routes: 2, tokens: 1, fuseSiluFwht: true
+        ))
+        XCTAssertThrowsError(try QWGemm.encodeMoEDownSharedCombineF32(
+            enc, hal: hal, x: x, bank: swarView, rowsPerRoute: 128, routes: 2,
+            weights: wts, shared: out, gate: wts, out: out, ids: ids, tokens: 1
+        ))
+        hal.end(cb, enc); cb.waitUntilCompleted()
+    }
 }

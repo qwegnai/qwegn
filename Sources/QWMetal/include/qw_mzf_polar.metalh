@@ -1,0 +1,87 @@
+// qw_mzf_polar.metalh — Canonical MZF-KV Spherical Gaussian Lloyd-Max Polar-LM4 primitives:
+// single 32-byte N(0, 1) codebook (<< 32 KiB AGX LUT ceiling), 4-step branchless quantizer,
+// 8-nibble unpack helper, and orthonormal 64/128-point Sylvester FWHT (H_D / sqrt(D)).
+
+#pragma once
+#include <metal_stdlib>
+#include <metal_simdgroup>
+using namespace metal;
+
+#if !defined(METAL_FUNC)
+#define METAL_FUNC __attribute__((always_inline)) static inline
+#endif
+
+// 32-byte optimal N(0, 1) 4-bit Lloyd-Max reconstruction table (32 B << 32 KiB Law 27).
+constant half kGaussianLM4[16] = {
+    -2.7324h, -2.0684h, -1.6182h, -1.2559h,
+    -0.9424h, -0.6567h, -0.3879h, -0.1284h,
+     0.1284h,  0.3879h,  0.6567h,  0.9424h,
+     1.2559h,  1.6182h,  2.0684h,  2.7324h
+};
+
+// 4-step branchless binary search over the 15 optimal N(0, 1) Lloyd-Max decision thresholds.
+METAL_FUNC uint qw_mzf_quant_lm4(float x) {
+    uint idx = (x >= 0.0f) ? 8u : 0u;
+    const float t2 = (idx != 0u) ? 1.0992668f : -1.0992668f;
+    if (x >= t2) idx += 4u;
+    const float t3 = (idx < 8u)
+        ? ((idx == 0u) ? -1.8435312f : -0.5224035f)
+        : ((idx == 8u) ?  0.5224035f :  1.8435312f);
+    if (x >= t3) idx += 2u;
+    float t4;
+    if (idx < 8u) {
+        t4 = (idx < 4u)
+            ? ((idx == 0u) ? -2.4008032f : -1.4371190f)
+            : ((idx == 4u) ? -0.7995504f : -0.2582214f);
+    } else {
+        t4 = (idx < 12u)
+            ? ((idx == 8u)  ? 0.2582214f : 0.7995504f)
+            : ((idx == 12u) ? 1.4371190f : 2.4008032f);
+    }
+    if (x >= t4) idx += 1u;
+    return idx;
+}
+
+METAL_FUNC void qw_mzf_unpack_lm4_8(uint packed8, half rms, threadgroup half* dst) {
+    dst[0] = kGaussianLM4[(packed8 >>  0u) & 0xFu] * rms;
+    dst[1] = kGaussianLM4[(packed8 >>  4u) & 0xFu] * rms;
+    dst[2] = kGaussianLM4[(packed8 >>  8u) & 0xFu] * rms;
+    dst[3] = kGaussianLM4[(packed8 >> 12u) & 0xFu] * rms;
+    dst[4] = kGaussianLM4[(packed8 >> 16u) & 0xFu] * rms;
+    dst[5] = kGaussianLM4[(packed8 >> 20u) & 0xFu] * rms;
+    dst[6] = kGaussianLM4[(packed8 >> 24u) & 0xFu] * rms;
+    dst[7] = kGaussianLM4[(packed8 >> 28u) & 0xFu] * rms;
+}
+
+// Orthonormal 32-point Sylvester Walsh-Hadamard transform (H_32 / sqrt(32)) across 32 lanes x 1 elem.
+METAL_FUNC float qw_mzf_fwht32_lane_ortho(float v, uint lane) {
+    #pragma unroll
+    for (ushort step = 1u; step < 32u; step <<= 1u) {
+        const float mate = simd_shuffle_xor(v, step);
+        v = ((lane & uint(step)) == 0u) ? (v + mate) : (mate - v);
+    }
+    return v * 0.17677669529663689f;
+}
+
+// Orthonormal 64-point Sylvester Walsh-Hadamard transform (H_64 / sqrt(64)) across 32 lanes x 2 elems.
+METAL_FUNC float2 qw_mzf_fwht64_ortho(float2 v, uint lane) {
+    v = float2(v.x + v.y, v.x - v.y);
+    #pragma unroll
+    for (ushort step = 1u; step < 32u; step <<= 1u) {
+        const float2 mate = simd_shuffle_xor(v, step);
+        v = ((lane & uint(step)) == 0u) ? (v + mate) : (mate - v);
+    }
+    return v * 0.125f;
+}
+
+// Orthonormal 128-point Sylvester Walsh-Hadamard transform (H_128 / sqrt(128)) across 32 lanes x 4 elems.
+METAL_FUNC float4 qw_mzf_fwht128_ortho(float4 v, uint lane) {
+    const float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+    v = float4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+    #pragma unroll
+    for (ushort step = 1u; step < 32u; step <<= 1u) {
+        const float4 mate = simd_shuffle_xor(v, step);
+        v = ((lane & uint(step)) == 0u) ? (v + mate) : (mate - v);
+    }
+    return v * 0.08838834764831844f;
+}

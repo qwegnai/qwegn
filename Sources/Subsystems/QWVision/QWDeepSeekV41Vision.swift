@@ -25,13 +25,18 @@ public struct QWDeepSeekV41VisionWeights: Sendable {
     public let imageStart: [Float], imageEnd: [Float], imageNewline: [Float]
 
     public var residentBytes: Int {
-        var count = patchW.count + patchB.count + normW.count
-            + alignerW1W.count + alignerW1B.count + alignerW2W.count + alignerW2B.count
-            + imageStart.count + imageEnd.count + imageNewline.count
+        var count: Int = patchW.count + patchB.count
+        count += normW.count
+        count += alignerW1W.count + alignerW1B.count
+        count += alignerW2W.count + alignerW2B.count
+        count += imageStart.count + imageEnd.count
+        count += imageNewline.count
         for blk in layers {
-            count += blk.norm1W.count + blk.qkvW.count + blk.qkvB.count
-                + blk.oW.count + blk.oB.count + blk.norm2W.count
-                + blk.wGateW.count + blk.wUpW.count + blk.w2W.count
+            count += blk.norm1W.count + blk.norm2W.count
+            count += blk.qkvW.count + blk.qkvB.count
+            count += blk.oW.count + blk.oB.count
+            count += blk.wGateW.count + blk.wUpW.count
+            count += blk.w2W.count
         }
         return count * MemoryLayout<Float>.stride
     }

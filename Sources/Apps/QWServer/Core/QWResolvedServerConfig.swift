@@ -26,7 +26,7 @@ public struct QWResolvedServerConfig: Sendable, Equatable {
     public var dsparkConfidenceSchedule: Bool? = nil
     public var gdnPrefill: String, evictPrefillScratch: String, prefillChunkSize: Int
     public var maxConcurrentSessions: Int
-    public var lsaMode: String, lsaBudget: Int, lsaClusterBlock: Int, lsaSidecarPath: String
+    public var lsaMode: String, mzfMode: String, lsaBudget: Int, lsaClusterBlock: Int, lsaSidecarPath: String
     public var lsaCrossLoopReuse: Bool = false
     public var lsaLoopShareStride: Int = 0
     public var warmRAMLimitGB: Double, ssdCacheEnabled: Bool, ssdCacheLimitGB: Double, cacheDir: String
@@ -63,7 +63,7 @@ public struct QWResolvedServerConfig: Sendable, Equatable {
         gdnPrefill: String = "chunked", evictPrefillScratch: String = "auto",
         prefillChunkSize: Int = QWPrefillLimits.chunkRows,
         maxConcurrentSessions: Int = 8,
-        lsaMode: String = "auto", lsaBudget: Int = QWLSAConfig.defaultBudget,
+        lsaMode: String = "auto", mzfMode: String = "auto", lsaBudget: Int = QWLSAConfig.defaultBudget,
         lsaClusterBlock: Int = QWLSAConfig.defaultClusterBlock, lsaSidecarPath: String = "",
         lsaCrossLoopReuse: Bool = false, lsaLoopShareStride: Int = 0,
         warmRAMLimitGB: Double = 4.0, ssdCacheEnabled: Bool = false, ssdCacheLimitGB: Double = 10.0, cacheDir: String = "~/.qwg/cache",
@@ -93,7 +93,7 @@ public struct QWResolvedServerConfig: Sendable, Equatable {
         self.gdnPrefill = gdnPrefill; self.evictPrefillScratch = evictPrefillScratch
         self.prefillChunkSize = prefillChunkSize
         self.maxConcurrentSessions = max(1, min(16, maxConcurrentSessions))
-        self.lsaMode = lsaMode; self.lsaBudget = lsaBudget
+        self.lsaMode = lsaMode; self.mzfMode = mzfMode; self.lsaBudget = lsaBudget
         self.lsaClusterBlock = lsaClusterBlock; self.lsaSidecarPath = lsaSidecarPath
         self.lsaCrossLoopReuse = lsaCrossLoopReuse; self.lsaLoopShareStride = lsaLoopShareStride
         self.warmRAMLimitGB = warmRAMLimitGB; self.ssdCacheEnabled = ssdCacheEnabled; self.ssdCacheLimitGB = ssdCacheLimitGB; self.cacheDir = cacheDir
@@ -131,6 +131,7 @@ public struct QWResolvedServerConfig: Sendable, Equatable {
         return QWLSAConfig(mode: QWLSAMode.resolve(lsaMode) ?? .off, budget: lsaBudget,
                            clusterBlock: lsaClusterBlock, sidecarPath: lsaSidecarPath,
                            crossLoopReuse: lsaCrossLoopReuse, loopShareStride: lsaLoopShareStride,
-                           explicitBudget: explicitBudget, explicitClusterBlock: explicitClusterBlock)
+                           explicitBudget: explicitBudget, explicitClusterBlock: explicitClusterBlock,
+                           mzfMode: QWMZFMode.parse(mzfMode) ?? .auto)
     }
 }

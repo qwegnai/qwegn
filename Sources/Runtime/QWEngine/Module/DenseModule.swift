@@ -5,6 +5,7 @@ import Foundation
 import QWCore
 import QWHead
 import QWKV
+import QWQuant
 
 /// Unified engine module serving dense, MoE, and hybrid families via `QWEngineDriver`.
 public final class DenseModule: QWInferenceModule, QWInferenceEngine, @unchecked Sendable {
@@ -107,6 +108,7 @@ public final class DenseModule: QWInferenceModule, QWInferenceEngine, @unchecked
 
     public var lastTurn: QWGenerationResult? { engine?.lastTurn }
     public var supportsTokenConstraints: Bool { engine?.supportsTokenConstraints ?? true }
+    public var rank1AdapterProvenance: QWRank1AdapterProvenance? { engine?.rank1AdapterProvenance }
 
     public func makeConversation() -> QWConversation? {
         engine?.makeConversation()
@@ -185,6 +187,11 @@ public final class DenseModule: QWInferenceModule, QWInferenceEngine, @unchecked
                 "DenseModule.configurePrefixCache — engine not loaded")
         }
         try engine.configurePrefixCache(config: config)
+    }
+
+    @discardableResult
+    public func evictIdleWarmPrefixes(olderThan cutoff: Date) -> Int {
+        engine?.evictIdleWarmPrefixes(olderThan: cutoff) ?? 0
     }
 }
 

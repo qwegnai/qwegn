@@ -23,10 +23,11 @@ kernel void qwg_mla_sparse_attn_nax_h32(
     const uint sg_h = sg >> 2u;
     const uint sg_d = sg & 3u;
     const uint h0 = tg.x * 32u + sg_h * MLA_NAX_HG;
-    if (p.kvMode == 0u) {
+    const uint effKV = (QW_KV_MODE_SPEC < 3u) ? QW_KV_MODE_SPEC : p.kvMode;
+    if (effKV == 0u) {
         qwg_mla_nax_attend<false, 0u, 2u>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, nullptr, p,
                                           t, h0, 0u, 1u, sg_h, sg_d, lane, sPart);
-    } else if (p.kvMode == 1u) {
+    } else if (effKV == 1u) {
         qwg_mla_nax_attend<false, 1u, 2u>(qAbs, kPool, vPool, kTable, vTable, blockList, uLatOut, nullptr, p,
                                           t, h0, 0u, 1u, sg_h, sg_d, lane, sPart);
     } else {

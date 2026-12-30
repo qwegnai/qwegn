@@ -99,6 +99,16 @@ final class QWStandardTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
         try driver.configureStandardPrefixCache(config: config)
     }
 
+    func evictIdleWarmPrefixes(olderThan cutoff: Date) -> Int {
+        let evicted = (try? driver.withFlightPermit {
+            driver.prefixStore?.core.evictIdleEntries(olderThan: cutoff) ?? 0
+        }) ?? 0
+        if evicted > 0 && driver.cacheDiskManager != nil {
+            driver.coldWriteController.waitUntilIdle()
+        }
+        return evicted
+    }
+
     func buildStandalonePrefixCache(
         tokens: [Int],
         outputURL: URL,

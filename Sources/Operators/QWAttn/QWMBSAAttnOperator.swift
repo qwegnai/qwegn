@@ -26,6 +26,8 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
     public let geometry: QWModelGeometry
     public let config: QWModelDescriptor.BlockSparseGQAConfig
     public let kvMode: QWKVMode
+    public let mzfMode: QWMZFMode
+    public let polarRmsByteOff: Int
     public let maxContext: Int
     public let maxRows: Int
     public let layerCount: Int
@@ -50,13 +52,37 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
     public let idxKCaches: [QWTensorValue]
     public let blockListScratch: QWTensorValue
     public let blockCountScratch: QWTensorValue
+    internal struct SelectFastParams {
+        var pos0: UInt32
+        var rows: UInt32
+        var kvHeads: UInt32
+        var idxHeads: UInt32
+        var blockSize: UInt32
+        var prefixBlks: UInt32
+        var localBlks: UInt32
+        var remoteBlks: UInt32
+        var listStride: UInt32
+        var numParts: UInt32
+        var polarRmsByteOff: UInt32
+        var pad: UInt32
+    }
+
+    internal static let maxSelectFastRows = 8
+    internal static let maxSelectFastParts = 8
+
     public let tileBlockListScratch: QWTensorValue
     public let tileBlockMaskScratch: QWTensorValue
     public let tileBlockCountScratch: QWTensorValue
+    internal let selectPartScoresScratch: QWTensorValue
+    internal let selectPartIdsScratch: QWTensorValue
     public weak var stateOwner: AnyObject?
 
     internal let psoIndexPrep: any MTLComputePipelineState
+    internal let psoIndexPrepPolar: (any MTLComputePipelineState)?
     internal let psoSelectBlocks: any MTLComputePipelineState
+    internal let psoSelectPartNAX: (any MTLComputePipelineState)?
+    internal let psoSelectPartMMA: (any MTLComputePipelineState)?
+    internal let psoSelectMerge: (any MTLComputePipelineState)?
     internal let psoSelectBlocksTiled32: (any MTLComputePipelineState)?
     internal let psoSparseAttn: any MTLComputePipelineState
     internal let psoPrefillNAX: (any MTLComputePipelineState)?
@@ -64,18 +90,64 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
     internal let psoDecodeSparse: any MTLComputePipelineState
     internal let psoCombineBatched: any MTLComputePipelineState
 
+    public static func mzfCapabilities(
+        idxDim: Int,
+        isMetal4TensorCapable: Bool,
+        supportsSimdgroupMMA: Bool = false,
+        m1m4UMAPromote: Bool = false
+    ) -> QWMZFCapabilities {
+        QWMZFPolicy.mbsaCapabilities(
+            idxDim: idxDim,
+            isMetal4TensorCapable: isMetal4TensorCapable,
+            supportsSimdgroupMMA: supportsSimdgroupMMA,
+            m1m4UMAPromote: m1m4UMAPromote
+        )
+    }
+
+    public static func effectiveMZFMode(
+        geometry: QWModelGeometry,
+        isMetal4TensorCapable: Bool,
+        supportsSimdgroupMMA: Bool = false,
+        explicit: QWMZFMode = .auto
+    ) -> QWMZFMode {
+        guard geometry.blockSparseGQAConfig != nil else { return .off }
+        let caps = mzfCapabilities(
+            idxDim: geometry.mbsaIndexerHeadDim,
+            isMetal4TensorCapable: isMetal4TensorCapable,
+            supportsSimdgroupMMA: supportsSimdgroupMMA
+        )
+        return QWMZFMode.resolved(requested: explicit, capabilities: caps)
+    }
+
+    public static func perTokenSidecarBytes(
+        geometry: QWModelGeometry,
+        attnLayerCount: Int,
+        isMetal4TensorCapable: Bool,
+        supportsSimdgroupMMA: Bool = false,
+        explicitMZFMode: QWMZFMode = .auto
+    ) -> Int {
+        guard geometry.blockSparseGQAConfig != nil, attnLayerCount > 0 else { return 0 }
+        let eff = effectiveMZFMode(
+            geometry: geometry, isMetal4TensorCapable: isMetal4TensorCapable,
+            supportsSimdgroupMMA: supportsSimdgroupMMA, explicit: explicitMZFMode
+        )
+        return attnLayerCount * (eff.usesPolarSidecars ? 66 : (geometry.mbsaIndexerHeadDim * 2))
+    }
+
     public static func makeIfEnabled(
         hal: QWHal,
         geometry: QWModelGeometry,
         attnLayers: [Int],
         kvMode: QWKVMode,
         maxContext: Int,
-        maxPrefillChunk: Int
+        maxPrefillChunk: Int,
+        mzfMode: QWMZFMode = .auto
     ) throws -> QWMBSAAttnOperator? {
         guard let bsa = geometry.blockSparseGQAConfig, !attnLayers.isEmpty else { return nil }
         return try QWMBSAAttnOperator(
             hal: hal, geometry: geometry, config: bsa, kvMode: kvMode,
-            layerCount: attnLayers.count, maxContext: maxContext, maxPrefillChunk: maxPrefillChunk)
+            layerCount: attnLayers.count, maxContext: maxContext,
+            maxPrefillChunk: maxPrefillChunk, mzfMode: mzfMode)
     }
 
     public static func tileListStride(config: QWModelDescriptor.BlockSparseGQAConfig) -> Int {
@@ -102,7 +174,8 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         kvMode: QWKVMode,
         layerCount: Int,
         maxContext: Int,
-        maxPrefillChunk: Int
+        maxPrefillChunk: Int,
+        mzfMode requestedMZF: QWMZFMode = .off
     ) throws {
         self.geometry = geometry
         self.config = config
@@ -115,6 +188,15 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         self.headDim = geometry.headDim
         self.idxHeads = geometry.mbsaIndexerHeads
         self.idxDim = geometry.mbsaIndexerHeadDim
+        let resolvedMZF = QWMZFMode.resolved(
+            requested: requestedMZF,
+            capabilities: Self.mzfCapabilities(
+                idxDim: self.idxDim,
+                isMetal4TensorCapable: hal.caps.isMetal4TensorCapable,
+                supportsSimdgroupMMA: hal.caps.supportsSimdgroupMMA
+            )
+        )
+        self.mzfMode = resolvedMZF
         self.listStride = max(1, config.maxSelectedBlocks)
         self.tileListStride = Self.tileListStride(config: config)
         self.maxTiles = (self.maxRows + 31) / 32
@@ -130,16 +212,39 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
             && hal.caps.supportsSimdgroupMMA
             && tiledPrefillGeometryOK
         self.supportsSplitKDecode = geometry.gqaRatio <= 8 && self.headDim <= 256
-        self.layerKCacheElems = self.maxContext * self.idxDim
-        let rawKBytes = self.layerKCacheElems * 2
-        self.layerKCacheStrideBytes = (rawKBytes + 255) & ~255
+        if resolvedMZF.usesPolarSidecars {
+            let slab = QWPolarSlabLayout.alignedSlab(
+                rows: self.maxContext, dim: self.idxDim, rowAlignment: 1, byteAlignment: 256
+            )
+            self.polarRmsByteOff = slab.scaleByteOff
+            self.layerKCacheStrideBytes = slab.totalBytes
+            self.layerKCacheElems = self.layerKCacheStrideBytes / 2
+        } else {
+            self.polarRmsByteOff = 0
+            self.layerKCacheElems = self.maxContext * self.idxDim
+            let rawKBytes = self.layerKCacheElems * 2
+            self.layerKCacheStrideBytes = (rawKBytes + 255) & ~255
+        }
 
         self.psoIndexPrep = try hal.pipeline("qwg_mbsa_index_prep_f16")
+        self.psoIndexPrepPolar = resolvedMZF.usesPolarSidecars
+            ? try hal.pipeline("qwg_mbsa_index_prep_polar_lm4")
+            : nil
         self.psoSelectBlocks = try hal.pipeline("qwg_mbsa_select_blocks")
+        let canFastSmallSelect = self.idxDim == 128 && self.idxHeads <= self.kvHeads && config.remoteBlocks <= 32
+        self.psoSelectPartNAX = (canFastSmallSelect && hal.caps.isMetal4TensorCapable)
+            ? try hal.pipeline("qwg_mbsa_select_part_nax") : nil
+        self.psoSelectPartMMA = (canFastSmallSelect && !hal.caps.isMetal4TensorCapable && hal.caps.supportsSimdgroupMMA)
+            ? try hal.pipeline("qwg_mbsa_select_part_mma") : nil
+        self.psoSelectMerge = (canFastSmallSelect && (hal.caps.isMetal4TensorCapable || hal.caps.supportsSimdgroupMMA))
+            ? try hal.pipeline("qwg_mbsa_select_merge") : nil
         if self.supportsNAXPrefill {
             self.psoSelectBlocksTiled32 = try hal.pipeline("qwg_mbsa_select_blocks_tiled32")
         } else if self.supportsMMAPrefill {
-            self.psoSelectBlocksTiled32 = try hal.pipeline("qwg_mbsa_select_blocks_tiled32_mma")
+            let mmaSelName = resolvedMZF.usesPolarSidecars
+                ? "qwg_mbsa_select_blocks_tiled32_mma_lm4"
+                : "qwg_mbsa_select_blocks_tiled32_mma"
+            self.psoSelectBlocksTiled32 = try hal.pipeline(mmaSelName)
         } else {
             self.psoSelectBlocksTiled32 = nil
         }
@@ -177,12 +282,14 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         let blkCntElems = self.maxRows * self.kvHeads
         let tileListElems = self.maxTiles * self.kvHeads * self.tileListStride
         let tileCntElems = self.maxTiles * self.kvHeads
+        let partSelectElems = Self.maxSelectFastRows * self.kvHeads * Self.maxSelectFastParts * 32
         let totalBytes = align256(qkvScratchElems * 2)
             + align256(qScratchElems * 2)
             + align256(blkListElems * 4)
             + align256(blkCntElems * 4)
             + align256(tileListElems * 4) * 2
             + align256(tileCntElems * 4)
+            + align256(partSelectElems * 4) * 2
             + layerCount * self.layerKCacheStrideBytes
             + 4096
 
@@ -201,6 +308,8 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         self.tileBlockListScratch = try sub.allocate(QWTensorShape([tileListElems], .i32))
         self.tileBlockMaskScratch = try sub.allocate(QWTensorShape([tileListElems], .i32))
         self.tileBlockCountScratch = try sub.allocate(QWTensorShape([tileCntElems], .i32))
+        self.selectPartScoresScratch = try sub.allocate(QWTensorShape([partSelectElems], .f32))
+        self.selectPartIdsScratch = try sub.allocate(QWTensorShape([partSelectElems], .i32))
         var kCaches: [QWTensorValue] = []
         kCaches.reserveCapacity(layerCount)
         for _ in 0..<layerCount {
@@ -222,7 +331,8 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         let qkvSlice = qkvSource ?? idxQKVScratch.slice(byteOffset: 0, count: rows * (idxHeads + 1) * idxDim, dtype: .f16)
         let qSlice = idxQScratch.slice(byteOffset: 0, count: rows * idxHeads * idxDim, dtype: .f16)
         let kCache = idxKCaches[layerIndex]
-        enc.setComputePipelineState(psoIndexPrep)
+        let activePSO = (mzfMode.usesPolarSidecars ? psoIndexPrepPolar : nil) ?? psoIndexPrep
+        enc.setComputePipelineState(activePSO)
         qkvSlice.bind(enc, index: 0)
         qSlice.bind(enc, index: 1)
         kCache.bind(enc, index: 2)
@@ -233,10 +343,14 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         var eps = geometry.rmsEps
         enc.setBytes(&dims, length: 16, index: 6)
         enc.setBytes(&eps, length: 4, index: 7)
+        if mzfMode.usesPolarSidecars && psoIndexPrepPolar != nil {
+            var polarOffU = UInt32(polarRmsByteOff)
+            enc.setBytes(&polarOffU, length: 4, index: 8)
+        }
         enc.dispatchCheckedThreadgroups(
             MTLSize(width: idxHeads + 1, height: rows, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
-            pipeline: psoIndexPrep
+            pipeline: activePSO
         )
     }
 
@@ -267,7 +381,7 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
         var p1: (UInt32, UInt32, UInt32, UInt32) = (
             UInt32(config.prefixBlocks), UInt32(config.localBlocks),
             UInt32(config.remoteBlocks), UInt32(tileListStride))
-        var p2: (UInt32, UInt32, UInt32, UInt32) = (UInt32(rows), UInt32(listStride), 0, 0)
+        var p2: (UInt32, UInt32, UInt32, UInt32) = (UInt32(rows), UInt32(listStride), UInt32(polarRmsByteOff), 0)
         enc.setBytes(&p0, length: 16, index: 5)
         enc.setBytes(&p1, length: 16, index: 6)
         enc.setBytes(&p2, length: 16, index: 7)
@@ -340,23 +454,67 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
             return
         }
 
-        enc.setComputePipelineState(psoSelectBlocks)
-        qSlice.bind(enc, index: 0)
-        kCache.bind(enc, index: 1)
-        blockListScratch.bind(enc, index: 2)
-        blockCountScratch.bind(enc, index: 3)
-        var p0: (UInt32, UInt32, UInt32, UInt32) = (
-            UInt32(pos0), packedHeads, UInt32(idxDim), UInt32(config.blockSize))
-        var p1: (UInt32, UInt32, UInt32, UInt32) = (
-            UInt32(config.prefixBlocks), UInt32(config.localBlocks),
-            UInt32(config.remoteBlocks), UInt32(listStride))
-        enc.setBytes(&p0, length: 16, index: 4)
-        enc.setBytes(&p1, length: 16, index: 5)
-        enc.dispatchCheckedThreadgroups(
-            MTLSize(width: kvHeads, height: rows, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
-            pipeline: psoSelectBlocks
-        )
+        let maxCurBlk = (pos0 + max(0, rows - 1)) / max(1, config.blockSize)
+        let maxLocalStart = max(0, maxCurBlk + 1 - config.localBlocks)
+        let remotePoolCount = max(0, maxLocalStart - config.prefixBlocks)
+        if rows >= 1 && rows <= Self.maxSelectFastRows && remotePoolCount >= 16,
+           let pPart = psoSelectPartNAX ?? psoSelectPartMMA,
+           let pMerge = psoSelectMerge {
+            let targetWaveParts = max(1, min(Self.maxSelectFastParts, (gpuCores * 2) / max(1, kvHeads)))
+            let numParts = max(1, min(targetWaveParts, remotePoolCount / 16))
+            var fp = SelectFastParams(
+                pos0: UInt32(pos0), rows: UInt32(rows),
+                kvHeads: UInt32(kvHeads), idxHeads: UInt32(idxHeads),
+                blockSize: UInt32(config.blockSize), prefixBlks: UInt32(config.prefixBlocks),
+                localBlks: UInt32(config.localBlocks), remoteBlks: UInt32(config.remoteBlocks),
+                listStride: UInt32(listStride), numParts: UInt32(numParts),
+                polarRmsByteOff: UInt32(mzfMode.usesPolarSidecars ? polarRmsByteOff : 0), pad: 0
+            )
+            let plen = MemoryLayout<SelectFastParams>.stride
+            enc.setComputePipelineState(pPart)
+            qSlice.bind(enc, index: 0)
+            kCache.bind(enc, index: 1)
+            selectPartScoresScratch.bind(enc, index: 2)
+            selectPartIdsScratch.bind(enc, index: 3)
+            enc.setBytes(&fp, length: plen, index: 4)
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: kvHeads, height: numParts, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1),
+                pipeline: pPart
+            )
+            enc.memoryBarrier(scope: .buffers)
+
+            enc.setComputePipelineState(pMerge)
+            selectPartScoresScratch.bind(enc, index: 0)
+            selectPartIdsScratch.bind(enc, index: 1)
+            blockListScratch.bind(enc, index: 2)
+            blockCountScratch.bind(enc, index: 3)
+            enc.setBytes(&fp, length: plen, index: 4)
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: kvHeads, height: rows, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
+                pipeline: pMerge
+            )
+        } else {
+            enc.setComputePipelineState(psoSelectBlocks)
+            qSlice.bind(enc, index: 0)
+            kCache.bind(enc, index: 1)
+            blockListScratch.bind(enc, index: 2)
+            blockCountScratch.bind(enc, index: 3)
+            let packedIdxDim = UInt32(idxDim & 0x1FF) | (UInt32(polarRmsByteOff >> 8) << 9)
+            var p0: (UInt32, UInt32, UInt32, UInt32) = (
+                UInt32(pos0), packedHeads, packedIdxDim, UInt32(config.blockSize))
+            var p1: (UInt32, UInt32, UInt32, UInt32) = (
+                UInt32(config.prefixBlocks), UInt32(config.localBlocks),
+                UInt32(config.remoteBlocks), UInt32(listStride))
+            enc.setBytes(&p0, length: 16, index: 4)
+            enc.setBytes(&p1, length: 16, index: 5)
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: kvHeads, height: rows, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                pipeline: psoSelectBlocks
+            )
+        }
         enc.memoryBarrier(scope: .buffers)
 
         if rows <= 8 && supportsSplitKDecode && gqaRatio * 32 <= psoDecodeSparse.effectiveMaxThreadsPerThreadgroup {
@@ -426,23 +584,33 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
 
     public func indexerStateBytes(position: Int) -> Int {
         guard position > 0, position <= maxContext else { return 0 }
-        return layerCount * position * idxDim * 2
+        let perTok = (mzfMode.usesPolarSidecars && polarRmsByteOff > 0) ? 66 : (idxDim * 2)
+        return layerCount * position * perTok
     }
 
     public func captureIndexerState(position: Int) -> Data {
         let len = min(position, maxContext)
         guard len > 0 else { return Data() }
-        let rowBytes = len * idxDim * 2
-        var data = Data(count: layerCount * rowBytes)
+        let isPolar = mzfMode.usesPolarSidecars && polarRmsByteOff > 0
+        let layerBytes = len * (isPolar ? 66 : (idxDim * 2))
+        var data = Data(count: layerCount * layerBytes)
         let srcs = (0..<layerCount).map { i -> UnsafeRawPointer in
             let c = idxKCaches[i]
             return UnsafeRawPointer(c.region.buffer.contents().advanced(by: c.region.base + c.offset))
         }
+        let rmsOff = polarRmsByteOff
         withExtendedLifetime(idxKCaches) {
             data.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
                 guard let dst = raw.baseAddress else { return }
                 for i in 0..<layerCount {
-                    dst.advanced(by: i * rowBytes).copyMemory(from: srcs[i], byteCount: rowBytes)
+                    if isPolar {
+                        let nibBytes = len * 64
+                        dst.advanced(by: i * layerBytes).copyMemory(from: srcs[i], byteCount: nibBytes)
+                        dst.advanced(by: i * layerBytes + nibBytes)
+                            .copyMemory(from: srcs[i].advanced(by: rmsOff), byteCount: len * 2)
+                    } else {
+                        dst.advanced(by: i * layerBytes).copyMemory(from: srcs[i], byteCount: layerBytes)
+                    }
                 }
             }
         }
@@ -452,18 +620,27 @@ public final class QWMBSAAttnOperator: @unchecked Sendable {
     public func restoreIndexerState(_ data: Data, position: Int) -> Bool {
         let len = min(position, maxContext)
         guard len >= 0 else { return false }
-        let rowBytes = len * idxDim * 2
-        guard data.count == layerCount * rowBytes else { return false }
-        if rowBytes > 0 {
+        let isPolar = mzfMode.usesPolarSidecars && polarRmsByteOff > 0
+        let layerBytes = len * (isPolar ? 66 : (idxDim * 2))
+        guard data.count == layerCount * layerBytes else { return false }
+        if layerBytes > 0 {
             let dsts = (0..<layerCount).map { i -> UnsafeMutableRawPointer in
                 let c = idxKCaches[i]
                 return c.region.buffer.contents().advanced(by: c.region.base + c.offset)
             }
+            let rmsOff = polarRmsByteOff
             withExtendedLifetime(idxKCaches) {
                 data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                     guard let src = raw.baseAddress else { return }
                     for i in 0..<layerCount {
-                        dsts[i].copyMemory(from: src.advanced(by: i * rowBytes), byteCount: rowBytes)
+                        if isPolar {
+                            let nibBytes = len * 64
+                            dsts[i].copyMemory(from: src.advanced(by: i * layerBytes), byteCount: nibBytes)
+                            dsts[i].advanced(by: rmsOff)
+                                .copyMemory(from: src.advanced(by: i * layerBytes + nibBytes), byteCount: len * 2)
+                        } else {
+                            dsts[i].copyMemory(from: src.advanced(by: i * layerBytes), byteCount: layerBytes)
+                        }
                     }
                 }
             }

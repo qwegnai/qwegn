@@ -36,11 +36,15 @@ public final class QWInkling2VisionLayerW: @unchecked Sendable {
     }
 
     var residentBytes: Int {
-        var n = lnBeforeG.count + lnBeforeB.count + lnAfterG.count + lnAfterB.count
+        var n: Int = lnBeforeG.count + lnBeforeB.count
+        n += lnAfterG.count + lnAfterB.count
         n += lambda1.count + lambda2.count
-        n += qW.count + qB.count + kW.count + kB.count
-        n += vW.count + vB.count + outW.count + outB.count
-        n += fc1W.count + fc1B.count + fc2W.count + fc2B.count
+        n += qW.count + qB.count
+        n += kW.count + kB.count
+        n += vW.count + vB.count
+        n += outW.count + outB.count
+        n += fc1W.count + fc1B.count
+        n += fc2W.count + fc2B.count
         return n * MemoryLayout<Float>.stride
     }
 }
@@ -63,10 +67,15 @@ public final class QWInkling2VisionWeights: @unchecked Sendable {
     public let outDim: Int
 
     public var residentBytes: Int {
-        var n = patchW.count + posEmbed.count + classEmbed.count + clsPosEmbed.count
-        n += preNormG.count + preNormB.count + projInW.count + (projInB?.count ?? 0)
-        n += projOutW.count + (projOutB?.count ?? 0) + invFreq.count
-        return n * MemoryLayout<Float>.stride + layers.reduce(0) { $0 + $1.residentBytes }
+        var n: Int = patchW.count + posEmbed.count
+        n += classEmbed.count + clsPosEmbed.count
+        n += preNormG.count + preNormB.count
+        n += projInW.count + (projInB?.count ?? 0)
+        n += projOutW.count + (projOutB?.count ?? 0)
+        n += invFreq.count
+        var total = n * MemoryLayout<Float>.stride
+        for layer in layers { total += layer.residentBytes }
+        return total
     }
 
     public init(checkpoint ck: QWVisionCheckpoint) throws {

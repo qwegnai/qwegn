@@ -155,20 +155,38 @@ extension QWEngineDriver {
         let fcOutBuf = prefixRows(psc.o16, rows: pairs, cols: H, dt: .f16)
         let ln1Buf = prefixRows(psc.dn16, rows: pairs, cols: H, dt: .f16)
         if let gn = mtpWeights.gatedNorms {
-            for p in 0..<pairs {
-                let embRow = stridedRow(embeddings, row: tStart + p, cols: H, dt: .f16)
-                let hidRow = (tStart == 0 && p == 0)
-                    ? prefixRows(previous, rows: 1, cols: H, dt: .f16)
-                    : stridedRow(hidden, row: tStart + p - 1, cols: H, dt: .f16)
-                let eOut = concatBuf.slice(byteOffset: p * 2 * H * 2, count: H, dtype: .f16)
-                let hOut = concatBuf.slice(byteOffset: (p * 2 * H + H) * 2, count: H, dtype: .f16)
+            let embRows = embeddings.slice(byteOffset: tStart * H * 2, count: pairs * H, dtype: .f16)
+            try QWNorm.encodeGatedRMSNorm(
+                enc, hal: hal, x: embRows, weights: gn.enorm,
+                out: concatBuf, hidden: H, applyFwht32: mtpWeights.fc.isRotated,
+                outRowStride: 2 * H)
+            enc.memoryBarrier(scope: .buffers)
+            if tStart == 1 {
+                let hidRows = hidden.slice(byteOffset: 0, count: pairs * H, dtype: .f16)
+                let hOut = concatBuf.slice(byteOffset: H * 2, count: (pairs - 1) * 2 * H + H, dtype: .f16)
                 try QWNorm.encodeGatedRMSNorm(
-                    enc, hal: hal, x: embRow, weights: gn.enorm,
-                    out: eOut, hidden: H, applyFwht32: mtpWeights.fc.isRotated)
+                    enc, hal: hal, x: hidRows, weights: gn.hnorm,
+                    out: hOut, hidden: H, applyFwht32: mtpWeights.fc.isRotated,
+                    outRowStride: 2 * H)
+            } else {
+                let prevRow = prefixRows(previous, rows: 1, cols: H, dt: .f16)
+                let hOut0 = concatBuf.slice(byteOffset: H * 2, count: H, dtype: .f16)
                 try QWNorm.encodeGatedRMSNorm(
-                    enc, hal: hal, x: hidRow, weights: gn.hnorm,
-                    out: hOut, hidden: H, applyFwht32: mtpWeights.fc.isRotated)
+                    enc, hal: hal, x: prevRow, weights: gn.hnorm,
+                    out: hOut0, hidden: H, applyFwht32: mtpWeights.fc.isRotated)
+                if pairs > 1 {
+                    enc.memoryBarrier(scope: .buffers)
+                    let rem = pairs - 1
+                    let hidRows = hidden.slice(byteOffset: 0, count: rem * H, dtype: .f16)
+                    let hOutRem = concatBuf.slice(
+                        byteOffset: (2 * H + H) * 2, count: (rem - 1) * 2 * H + H, dtype: .f16)
+                    try QWNorm.encodeGatedRMSNorm(
+                        enc, hal: hal, x: hidRows, weights: gn.hnorm,
+                        out: hOutRem, hidden: H, applyFwht32: mtpWeights.fc.isRotated,
+                        outRowStride: 2 * H)
+                }
             }
+            enc.memoryBarrier(scope: .buffers)
             try gemmBatchedH16(enc, m: pairs, n: H, k: 2 * H, x: concatBuf, wQ4: mtpWeights.fc, y16: fcOutBuf)
             try QWNorm.encodeGatedRMSNorm(
                 enc, hal: hal, x: fcOutBuf, weights: gn.input,

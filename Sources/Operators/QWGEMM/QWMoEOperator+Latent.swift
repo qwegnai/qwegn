@@ -259,6 +259,7 @@ extension QWMoEOperator {
         }
 
         // Rank-1 GEMV / sparse high-E fallback before Grouped-NAX breaks even
+        if !concurrentBarriers, let nextEnc = profileStage?("moe.router") { enc = nextEnc }
         if T <= 8, let decodeRouter = w.decodeRouterOverride {
             try decodeRouter(enc, hal, w.router, xPlain, s.logits, s.gate, T, routerCols, H)
         } else {
@@ -269,6 +270,7 @@ extension QWMoEOperator {
                                           exactFP32: w.exactFP32Router)
         }
         let naxScratchH = hasNaxHScratch ? s.naxX16!.slice(byteOffset: 0, count: T * H, dtype: .f16) : nil
+        if !concurrentBarriers, let nextEnc = profileStage?("moe.latent_fc1") { enc = nextEnc }
         try encodeDenseFallback(weight: latent.fc1, x: xRot, y: ls.bufA32, rows: T,
                                 naxScratch: naxScratchH ?? fc1Precast16, precast16: fc1Precast16)
         let useFusedShFallback = Self.canFuseSharedSwiGLUNax(hal: hal, weights: w, shPrecast16: shPrecast16, shAct16: shAct16)
@@ -279,6 +281,7 @@ extension QWMoEOperator {
             && T <= QWGemmW4A8.directA16MaxRows(useNAX: hal.caps.isMetal4TensorCapable)
             && s.actSh32 != nil
         if let shGU = w.sharedGateUp, ISh > 0 {
+            if !concurrentBarriers, let nextEnc = profileStage?("moe.shared_gu") { enc = nextEnc }
             if useFusedShFallback, let x16Sh = shPrecast16, let out16Sh = shAct16 {
                 try QWGemm.encodeDenseSwiGLUNax(enc, hal: hal, weight: shGU, x16: x16Sh, out16: out16Sh,
                                                 rows: T, intermediate: ISh, swigluClamp: w.sharedSwigluClamp)

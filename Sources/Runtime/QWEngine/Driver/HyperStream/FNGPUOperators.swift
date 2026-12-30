@@ -196,7 +196,7 @@ public enum QWQSAOperator {
     }
 
     public static func encodePrefill(
-        _ enc: any MTLComputeCommandEncoder,
+        _ enc: inout any MTLComputeCommandEncoder,
         ctx: FNGPUContext,
         a: FNGPUAttnMixer,
         c: FNGPUAttnDecodeState,
@@ -204,11 +204,12 @@ public enum QWQSAOperator {
         pos: Int,
         out: QWTensorValue,
         cacheOnly: Bool = false,
-        lastRowOnly: Bool = false
+        lastRowOnly: Bool = false,
+        stage: ((String, inout any MTLComputeCommandEncoder) throws -> Void)? = nil
     ) throws {
-        try FNGPULayerPasses.attentionPrefill(
-            enc, ctx: ctx, a: a, c: c, s: s, pos: pos, out: out,
-            cacheOnly: cacheOnly, lastRowOnly: lastRowOnly
+        try FNGPULayerPasses.attentionPrefillInOut(
+            &enc, ctx: ctx, a: a, c: c, s: s, pos: pos, out: out,
+            cacheOnly: cacheOnly, lastRowOnly: lastRowOnly, stage: stage
         )
     }
 }

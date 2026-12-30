@@ -247,7 +247,7 @@ kernel void qwg_spec_verify_lc_pure_mass(
 
     const uint repCount = (hasRepMask != 0u) ? min(repCounts[rStar], QW_SPEC_MAX_REP) : 0u;
     threadgroup uint sRep[QW_SPEC_MAX_REP];
-    threadgroup atomic_uint sBloom[16];
+    threadgroup atomic_uint sBloom[QW_SPEC_BLOOM_WORDS];
     qw_spec_init_rep_mask(repTokens, rStar, repCount, tid, sRep, sBloom);
 
     threadgroup uint sDId[QW_SPEC_MAX_CAND];
@@ -320,7 +320,7 @@ kernel void qwg_spec_verify_lc_pure_sample(
 
     const uint repCount = (hasRepMask != 0u) ? min(repCounts[rStar], QW_SPEC_MAX_REP) : 0u;
     threadgroup uint sRep[QW_SPEC_MAX_REP];
-    threadgroup atomic_uint sBloom[16];
+    threadgroup atomic_uint sBloom[QW_SPEC_BLOOM_WORDS];
     qw_spec_init_rep_mask(repTokens, rStar, repCount, tid, sRep, sBloom);
 
     threadgroup uint sDId[QW_SPEC_MAX_CAND];

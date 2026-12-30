@@ -47,9 +47,14 @@ extension QWInkling2Runtime {
         waveSlots.dropFirst().reduce(0) { $0 + $1.residentStateBytes }
     }
     var arenaBytes: Int {
-        weights.totalBytes + (dspark?.totalBytes ?? 0) + (dflash?.totalBytes ?? 0)
-            + (dflashTapBuf?.length ?? 0) + (lsaOperator?.region.buffer.length ?? 0)
-            + session.residentStateBytes + companionResidentBytes + session.scratchBytes
+        var total: Int = weights.totalBytes
+        total += dspark?.totalBytes ?? 0
+        total += dflash?.totalBytes ?? 0
+        total += dflashTapBuf?.length ?? 0
+        total += lsaOperator?.region.buffer.length ?? 0
+        total += session.residentStateBytes + companionResidentBytes
+        total += session.scratchBytes
+        return total
     }
     var weightUsedBytes: Int { weights.totalBytes + (dspark?.totalBytes ?? 0) + (dflash?.weightBytes ?? 0) }
     var weightReservedBytes: Int { weights.totalBytes + (dspark?.totalBytes ?? 0) + (dflash?.weightBytes ?? 0) }
@@ -105,7 +110,8 @@ extension QWInkling2Runtime {
     func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool {
         guard !tokens.isEmpty, prefixCache.isEnabled else { return false }
         guard let entry = prefixCache.matchLongestPrefix(
-            tokens: tokens, salt: cacheSalt, limit: tokens.count, allowExact: true, touchOnHit: false
+            tokens: tokens, salt: cacheSalt, limit: tokens.count, allowExact: true,
+            lsaMZFPolar: lsaOperator?.mzfMode.usesPolarSidecars == true, touchOnHit: false
         ) else { return false }
         return entry.key.tokens.count == tokens.count
     }
@@ -122,6 +128,9 @@ extension QWInkling2Runtime {
             format: "runtime:                 inkling2-loop (visits=%d, kv=%@, capacity=%d%@%@)\n",
             session.executionPlan.count, rawKVMode, capacity, draftLabel, lsaLabel
         )
+        let activeSpecDrafts: Int = (dflash != nil || dspark != nil) ? activeMtpDrafts : requestedMtpDrafts
+        let activeSpecBackend: String? = dflash != nil ? "dflash2"
+            : (dspark != nil ? "dspark" : (requestedMtpDrafts > 0 ? "pld" : nil))
         return QWEngineReport(
             capacityLog: capacityLogMessage,
             arenaBytes: arenaBytes,
@@ -133,9 +142,14 @@ extension QWInkling2Runtime {
             detailLines: lines,
             contextCapacity: capacity,
             weightFormat: weightFormat.name,
+            headFormat: weights.lmHeadStorage.formatName,
+            weightFormatDeclineReason: weightFormatDeclineReason,
             freeKVPages: activeCapacity,
             activePrimarySteps: gpuTurnArbitrator?.activePrimarySteps,
-            gpuWaiterCount: gpuTurnArbitrator.map { $0.waiterCounts.sidecars + $0.waiterCounts.primaries }
+            gpuWaiterCount: gpuTurnArbitrator.map { $0.waiterCounts.sidecars + $0.waiterCounts.primaries },
+            resolvedMZFMode: lsaOperator?.mzfMode ?? .off,
+            activeSpeculativeDrafts: activeSpecDrafts,
+            activeSpeculativeBackend: activeSpecBackend
         )
     }
 
@@ -158,6 +172,10 @@ extension QWInkling2Runtime {
                 maxSlots: warmAdm.maxConcurrentSessions
             )
         }
+    }
+
+    func evictIdleWarmPrefixes(olderThan cutoff: Date) -> Int {
+        prefixCache.core.evictIdleEntries(olderThan: cutoff)
     }
 
     func buildStandalonePrefixCache(
@@ -184,8 +202,15 @@ extension QWInkling2Runtime {
                 let denseTailTokens = 64
                 while pos < tokens.count {
                     let rem = tokens.count - pos
+                    let cfg = session.globalAttnConfig
+                    let gqa = max(1, cfg.nH / max(1, cfg.nKV))
+                    let useNaxSparse = hal.caps.supportsSimdgroupMMA
+                        && cfg.headDim == 128 && gqa <= 16
+                        && forwardPass.attnSinkRel.supportsPrefillSparse(mode: cfg.kvMode, gqa: gqa)
+                    let estChunkRows = min(rem, session.maxChunk)
                     let prefillSparseThresh = lsaOperator?.prefillSparseThreshold(
-                        kvBits: session.globalAttnConfig.kvMode.bitsPerElement)
+                        kvBits: cfg.kvMode.bitsPerElement, rows: estChunkRows, usesNAX: useNaxSparse,
+                        sequenceLength: pos + estChunkRows / 2)
                     let chunkSize: Int
                     if rem > session.maxChunk {
                         let nChunks = (rem + session.maxChunk - 1) / session.maxChunk
@@ -340,13 +365,15 @@ extension QWInkling2Runtime {
         var restoredFromCache = false
         var restoredExactFinalNorm: Data? = nil
 
+        let liveLSAPolar = (lsaOperator?.mzfMode.usesPolarSidecars == true)
         if canUseCache, request.prompt.count >= 1,
            let entry = prefixCache.matchLongestPrefix(
                tokens: request.prompt, salt: request.cacheSalt,
                limit: request.prompt.count, allowExact: true,
                requireLSA: allowAuxOperators && lsaOperator != nil,
                requireDSpark: allowAuxOperators && dspark != nil,
-               requireDFlash: false
+               requireDFlash: false,
+               lsaMZFPolar: liveLSAPolar
            ) {
             let outcome = QWInkling2PrefixCache.restore(
                 entry: entry, into: slot, kvModeRaw: session.kvModeRaw,
@@ -386,17 +413,25 @@ extension QWInkling2Runtime {
         var retainTargets: [Int] = []
         if canUseCache, pos < request.prompt.count {
             let firstVis = request.visualSpans.map(\.tokenOffset).min() ?? request.prompt.count
-            let sharedBranch = prefixCache.sharedBranchPrefixLength(for: request.prompt, salt: request.cacheSalt)
-            let intermediates = QWTwoTierPrefixCache.computeRetainPoints(
+            let sharedBranch = prefixCache.sharedBranchPrefixLength(
+                for: request.prompt, salt: request.cacheSalt, lsaMZFPolar: liveLSAPolar)
+            let estFullBytes = QWInkling2PrefixCache.estimateEntryBytes(
+                slot: session.primarySlotState, kvModeRaw: session.kvModeRaw,
+                tokenCount: request.prompt.count, slidingWindow: ink2.slidingWindowSize,
+                dflash: dflashActive ? dflash : nil, lsaOperator: lsaOperator
+            )
+            let includeNearTail = prefixCache.isEnabled && prefixCache.core.byteLimit >= 2 * estFullBytes
+            let plan = QWTwoTierPrefixCache.planRetainPoints(
                 explicitRetainLength: request.retainPrefixLength,
                 matchedTokens: pos,
                 firstVisualTokenOffset: firstVis,
                 promptCount: request.prompt.count,
                 sharedBranchPrefixLength: sharedBranch,
                 periodicCheckpointInterval: 0,
-                includeTrailingAutoRetain: false
+                includeTrailingAutoRetain: false,
+                includeNearTailCheckpoint: includeNearTail
             )
-            for pt in intermediates
+            for pt in plan.points
             where pt > pos && pt < request.prompt.count
                 && (pt == request.retainPrefixLength || pt < request.prompt.count - 4) {
                 retainTargets.append(pt)

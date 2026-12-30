@@ -21,7 +21,7 @@ final class QWEnginePrefixStore<Value: Sendable> {
     private let extractPhysicalPages: (@Sendable (Value) -> Set<QWPrefixPhysicalPage>)?
     var onEvict: ((Key, Value, Bool) -> Void)?
 
-    init(byteLimit: Int, entryLimit: Int = 16, vocab: Int,
+    init(byteLimit: Int, entryLimit: Int = 32, vocab: Int,
          maxSlots: Int = QWEnginePrefixStore.defaultMaxSlots,
          extractPhysicalPages: (@Sendable (Value) -> Set<QWPrefixPhysicalPage>)? = nil) throws {
         guard byteLimit > 0, entryLimit > 0, vocab > 0 else {
@@ -190,7 +190,8 @@ final class QWEnginePrefixStore<Value: Sendable> {
     /// Oversized valid entries are not retained. The caller records that result.
     @discardableResult
     func insert(tokens: [Int], mode: String, value: Value, payloadBytes: Int,
-                allowsSuffix: Bool = false, isSharedBase: Bool = false, pinToSlot: Bool = true) throws -> Bool {
+                allowsSuffix: Bool = false, isSharedBase: Bool = false, pinToSlot: Bool = true,
+                isBranchCheckpoint: Bool? = nil) throws -> Bool {
         let keyBytes = try keyBytes(tokens: tokens, mode: mode)
         guard payloadBytes >= 0 else {
             throw QWEngineDriverError.state("invalid prefix payload charge")
@@ -205,12 +206,20 @@ final class QWEnginePrefixStore<Value: Sendable> {
             let fixedPayloadBytes = max(0, payloadBytes - ownPageBytes)
             guard keyBytes <= byteLimit, fixedPayloadBytes <= byteLimit - keyBytes else { return false }
             let coreCharge = fixedPayloadBytes + keyBytes
+            if pinToSlot && !isSharedBase {
+                core.evictEphemeralMatching { cand in
+                    cand.mode == key.mode && key.tokens.starts(with: cand.tokens)
+                }
+            }
+            let protectAncestors: (Key) -> Bool = { cand in
+                cand == key || (cand.mode == key.mode && key.tokens.starts(with: cand.tokens))
+            }
             while core.count > 0 {
                 let projectedPages = pageLedger.projectedUniqueBytes(adding: pages, replacing: key)
                 let priorFixed = core.value(for: key, touchOnHit: false)?.charge ?? 0
                 let totalAfter = (core.chargedBytes - priorFixed) + coreCharge + projectedPages
                 if totalAfter <= byteLimit { break }
-                if !core.evictOldest() { break }
+                if !core.evictOldest(protecting: protectAncestors) { break }
             }
             let projectedPages = pageLedger.projectedUniqueBytes(adding: pages, replacing: key)
             let priorFixed = core.value(for: key, touchOnHit: false)?.charge ?? 0
@@ -222,7 +231,8 @@ final class QWEnginePrefixStore<Value: Sendable> {
                 stored = core.store(
                     key: key, value: value, charge: coreCharge, tokenCount: tokens.count,
                     allowsSuffix: allowsSuffix, slot: nil, rootHash: rootHash,
-                    history: history64, isSharedBase: false, isBranchCheckpoint: true
+                    history: history64, isSharedBase: false, isBranchCheckpoint: isBranchCheckpoint ?? true,
+                    protectingBranch: protectAncestors
                 )
             } else {
                 stored = QWTwoTierPrefixCache.storeWithSlotPinning(
@@ -246,7 +256,7 @@ final class QWEnginePrefixStore<Value: Sendable> {
                     allowsSuffix: allowsSuffix, isSharedBase: isSharedBase
                 )
                 while core.count > 1 && (core.chargedBytes + pageLedger.uniqueBytes > byteLimit) {
-                    if !core.evictOldest() { break }
+                    if !core.evictOldest(protecting: protectAncestors) { break }
                 }
             }
             return stored
@@ -255,10 +265,14 @@ final class QWEnginePrefixStore<Value: Sendable> {
         guard keyBytes <= byteLimit, payloadBytes <= byteLimit - keyBytes else { return false }
         let charge = payloadBytes + keyBytes
         if !pinToSlot && !isSharedBase {
+            let protectAncestors: (Key) -> Bool = { cand in
+                cand == key || (cand.mode == key.mode && key.tokens.starts(with: cand.tokens))
+            }
             return core.store(
                 key: key, value: value, charge: charge, tokenCount: tokens.count,
                 allowsSuffix: allowsSuffix, slot: nil, rootHash: rootHash,
-                history: history64, isSharedBase: false, isBranchCheckpoint: true
+                history: history64, isSharedBase: false, isBranchCheckpoint: isBranchCheckpoint ?? true,
+                protectingBranch: protectAncestors
             )
         }
         let stored = QWTwoTierPrefixCache.storeWithSlotPinning(

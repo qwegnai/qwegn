@@ -592,7 +592,7 @@ final class QWContextErrorAndThinkingBudgetTests: XCTestCase {
         )
         let pExplicitLarge = QWChatPolicyResolver.resolveThinkingPolicy(for: explicitEnableLarge, defaultEnableThinking: true, defaultMaxTokens: 512)
         XCTAssertTrue(pExplicitLarge.shouldThink)
-        XCTAssertEqual(pExplicitLarge.thinkingBudget, 65280)
+        XCTAssertEqual(pExplicitLarge.thinkingBudget, 63488)
     }
 
     private func makeGracefulTable() -> (table: QWJSONTokenTable, nl: Int, doubleNL: Int, endThink: Int, word: Int, dot: Int, brace: Int, eos: Int) {

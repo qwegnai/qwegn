@@ -553,9 +553,16 @@ final class QWLSATests: XCTestCase {
             opOpt.encodeIndexAndCluster(e2, qgate: qTV512, kIn: kTV512, fullAttnLayer: 0, pos0: sb * chunk, rows: chunk, qMode: .none)
             Self.hal.end(c1, e1); Self.hal.end(c2, e2); c1.waitUntilCompleted(); c2.waitUntilCompleted()
         }
-        let pkRef = opRef.region.pointer.advanced(by: opRef.layers[0].pooledKeys.offset).assumingMemoryBound(to: UInt16.self)
-        let pkOpt = opOpt.region.pointer.advanced(by: opOpt.layers[0].pooledKeys.offset).assumingMemoryBound(to: UInt16.self)
-        for i in 0..<(1024 * opRef.indexDim) { XCTAssertEqual(pkOpt[i], pkRef[i], "pooledKeys mismatch at \(i)") }
+        let pkRef = opRef.region.pointer.advanced(by: opRef.layers[0].pooledKeys.offset).assumingMemoryBound(to: UInt8.self)
+        let pkOpt = opOpt.region.pointer.advanced(by: opOpt.layers[0].pooledKeys.offset).assumingMemoryBound(to: UInt8.self)
+        if opRef.pooledPolarRmsByteOff > 0 {
+            let p0Bytes = 1024 * (opRef.indexDim / 2)
+            for i in 0..<p0Bytes { XCTAssertEqual(pkOpt[i], pkRef[i], "pooledKeys plane0 mismatch at \(i)") }
+            let rmsOff = opRef.pooledPolarRmsByteOff
+            for i in 0..<(1024 * 2) { XCTAssertEqual(pkOpt[rmsOff + i], pkRef[rmsOff + i], "pooledKeys plane1 mismatch at \(i)") }
+        } else {
+            for i in 0..<(1024 * opRef.indexDim * 2) { XCTAssertEqual(pkOpt[i], pkRef[i], "pooledKeys mismatch at \(i)") }
+        }
 
         for T in [50, 64] {
             guard let (c1, e1) = Self.hal.begin(), let (c2, e2) = Self.hal.begin() else { XCTFail("hal.begin"); return }
@@ -644,7 +651,9 @@ final class QWLSATests: XCTestCase {
     func testMillionTokenLayoutStridesAndLiveGPUPoolSelect() throws {
         let context1M = 1_048_576
         for clusterBlk in [QWLSAConfig.defaultClusterBlock, QWLSAConfig.emeansClusterBlock] {
-            let cfg = QWLSAConfig(mode: .svd, budget: 2048, clusterBlock: clusterBlk)
+            let cfg = QWLSAConfig(
+                mode: .svd, budget: 2048, clusterBlock: clusterBlk,
+                explicitClusterBlock: true, mzfMode: .off)
             let emeans = (cfg.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
             let maxBlocks = (context1M + 3) / 4
             let maxSB = emeans
@@ -677,7 +686,9 @@ final class QWLSATests: XCTestCase {
         let op = try QWLSAOperator(
             hal: Self.hal,
             geometry: Self.geometry,
-            config: QWLSAConfig(mode: .svd, budget: 512, clusterBlock: 512),
+            config: QWLSAConfig(
+                mode: .svd, budget: 512, clusterBlock: 512,
+                explicitClusterBlock: true, mzfMode: .off),
             layerWeights: [QWLSAOperator.LayerWeights(physicalLayer: 0, wqIdxF16: wq, wkIdxF16: wk)],
             maxContext: context1M,
             maxPrefillChunk: 32

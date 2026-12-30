@@ -57,6 +57,7 @@ struct QWVerifyWindow {
 
     final class HeadStateBox: @unchecked Sendable {
         var logitsPopulated: Bool = false
+        var encodedStochasticVerify: Bool = false
     }
 
     let geometry: QWModelGeometry
@@ -81,13 +82,19 @@ struct QWVerifyWindow {
     let stochasticVerifyBox = StochasticVerifyBox()
     let headStateBox = HeadStateBox()
 
+    var isGreedyOnly: Bool {
+        logits.shape.elementCount < rows * vocabulary
+    }
+
     static func allocationBytes(geometry: QWModelGeometry, rows: Int, vocabulary: Int? = nil,
                                 layerMajor: Bool = false, gpuTargets: Bool = false,
-                                q4Head: Bool = false, useGroupedNAX: Bool = true) -> Int {
+                                q4Head: Bool = false, useGroupedNAX: Bool = true,
+                                greedyOnly: Bool = false) -> Int {
         let vocabulary = vocabulary ?? geometry.vocab
         precondition((2...16).contains(rows) && (1...geometry.vocab).contains(vocabulary))
         func aligned(_ bytes: Int) -> Int { (bytes + 255) / 256 * 256 }
-        let base = 2 * aligned(rows * geometry.hidden * 2) + aligned(rows * vocabulary * 4)
+        let logitsBytes = greedyOnly ? aligned(4) : aligned(rows * vocabulary * 4)
+        let base = 2 * aligned(rows * geometry.hidden * 2) + logitsBytes
         let mhcStreams = geometry.mhcConfig?.streams ?? 2
         let mhcCtrlCount = geometry.mhcConfig?.controlFloatsPerRow ?? (mhcStreams + mhcStreams * mhcStreams)
         let mhcExtra = (layerMajor && geometry.mhcConfig != nil)
@@ -100,7 +107,7 @@ struct QWVerifyWindow {
         let effInter = max(geometry.intermediate, geometry.moeIntermediate)
         let argmaxSlots = QWHead.batchedArgmaxSlots(vocabulary)
         let targetExtra = gpuTargets
-            ? QWTokenSelector.allocationBytes(vocabLimit: geometry.vocab, vocabulary: vocabulary, maxRows: rows)
+            ? (greedyOnly ? 0 : QWTokenSelector.allocationBytes(vocabLimit: geometry.vocab, vocabulary: vocabulary, maxRows: rows))
                 + aligned(rows * 4)
                 + 2 * aligned(rows * argmaxSlots * 4)
             : 0
@@ -115,7 +122,7 @@ struct QWVerifyWindow {
 
     init(geometry: QWModelGeometry, allocator: QWSubAllocator, rows: Int, vocabulary: Int? = nil,
          layerMajor: Bool = false, gpuTargets: Bool = false, q4Head: Bool = false,
-         useGroupedNAX: Bool = true) throws {
+         useGroupedNAX: Bool = true, greedyOnly: Bool = false) throws {
         let vocabulary = vocabulary ?? geometry.vocab
         self.geometry = geometry
         guard (2...16).contains(rows), (1...geometry.vocab).contains(vocabulary) else {
@@ -126,7 +133,7 @@ struct QWVerifyWindow {
         let effInter = max(1, max(geometry.intermediate, geometry.moeIntermediate))
         embeddings = try allocator.allocate(QWTensorShape([rows * geometry.hidden], .f16))
         hidden = try allocator.allocate(QWTensorShape([rows * geometry.hidden], .f16))
-        logits = try allocator.allocate(QWTensorShape([rows * vocabulary], .f32))
+        logits = try allocator.allocate(QWTensorShape([greedyOnly ? 1 : rows * vocabulary], .f32))
         gsHead = q4Head ? try allocator.allocate(QWTensorShape([rows * geometry.hidden / 128], .f32)) : nil
         headGroupSums = try allocator.allocate(QWTensorShape([rows * geometry.hidden / 128], .f32))
         normalized = layerMajor ? try allocator.allocate(QWTensorShape([rows * geometry.hidden], .f16)) : nil
@@ -149,8 +156,10 @@ struct QWVerifyWindow {
             ? try allocator.allocate(QWTensorShape([rows * mhcCtrlCount], .f32))
             : nil
         if gpuTargets {
-            targetSelector = try QWTokenSelector(vocabLimit: geometry.vocab, allocator: allocator,
-                                                 vocabulary: vocabulary, maxRows: rows)
+            targetSelector = greedyOnly ? nil : try QWTokenSelector(
+                vocabLimit: geometry.vocab, allocator: allocator,
+                vocabulary: vocabulary, maxRows: rows
+            )
             targetTokens = try allocator.allocate(QWTensorShape([rows], .i32))
             let argmaxSlots = QWHead.batchedArgmaxSlots(vocabulary)
             argmaxKeysHi = try allocator.allocate(QWTensorShape([rows * argmaxSlots], .i32))
@@ -204,14 +213,17 @@ struct QWVerifyWindow {
             throw QWEngineDriverError.state("verify head active row count is invalid")
         }
         headStateBox.logitsPopulated = false
+        headStateBox.encodedStochasticVerify = false
         let srcHidden = headInput ?? hidden
         let headPreferNAX: Bool = hal.caps.isMetal4TensorCapable && count >= 5 && {
             if case .q4g(let weight) = storage { return weight.isSHVQ && weight.k % 64 == 0 }
             return false
         }()
         let stage1SoftcapOK = (softcap == 0 && logitScale == 1.0) || QWHead.supportsStage1SoftcapArgmax(storage)
-        if greedyArgmaxOnly, !headPreferNAX, q4Head == nil, multimaxParams == nil,
-           stochasticVerifyBox.pending == nil, targetSelector != nil,
+        let stage1MultiMaxOK = multimaxParams == nil
+            || (logitScale == 1.0 && QWHead.supportsStage1MultiMaxArgmax(storage, softcap: softcap))
+        if greedyArgmaxOnly, !headPreferNAX, q4Head == nil, stage1MultiMaxOK,
+           stochasticVerifyBox.pending == nil,
            let journal = targetTokens, let keysHi = argmaxKeysHi, let keysLo = argmaxKeysLo,
            stage1SoftcapOK {
             if case .q4g(let weight) = storage, weight.n != vocabulary {
@@ -235,7 +247,8 @@ struct QWVerifyWindow {
                 enc, hal: hal, storage: storage, x: input,
                 keysHi: keysHi, keysLo: keysLo, tokens: saved,
                 geometry: geometry, M: count, N: vocabulary, softcap: softcap,
-                logitScale: logitScale, allowSinglePassM16: true)
+                logitScale: logitScale, allowSinglePassM16: true,
+                multimaxParams: multimaxParams)
             if unrotate {
                 enc.memoryBarrier(scope: .buffers)
                 try QWGemm.encodeFwht32(enc, hal: hal, x: input)
@@ -318,7 +331,7 @@ struct QWVerifyWindow {
                                            shape: QWTensorShape([count * vocabulary], .f32))
                 try QWHead.encodeBatched(enc, hal: hal, view: weight,
                                          x: input, gs: sums, y: output, m: count,
-                                         preferNAX: count >= 5 && (stochasticVerifyBox.pending != nil || weight.isSHVQ || weight.isInt8NAX),
+                                         preferNAX: hal.caps.supportsSimdgroupMMA && count >= 5 && (stochasticVerifyBox.pending != nil || weight.isSHVQ || weight.isInt8NAX),
                                          softcap: softcap, logitScale: logitScale)
             }
         }
@@ -330,15 +343,10 @@ struct QWVerifyWindow {
             enc.memoryBarrier(scope: .buffers)
         }
         headStateBox.logitsPopulated = true
-        if let selector = targetSelector, let journal = targetTokens {
+        if let selector = targetSelector {
             let activeLogits = QWTensorValue(region: logits.region, offset: logits.offset,
                 shape: QWTensorShape([count * vocabulary], .f32))
-            let saved = QWTensorValue(region: journal.region, offset: journal.offset,
-                shape: QWTensorShape([count], .i32))
-            try selector.encodeGreedyBatched(enc, hal: hal, logits: activeLogits, rows: count,
-                                             ordering: .shippingTarget, destination: saved)
             if let stoch = stochasticVerifyBox.pending, count == stoch.draftCount + 1 {
-                enc.memoryBarrier(scope: .buffers)
                 try selector.encodeStochasticVerifyLC(
                     enc, hal: hal, logits: activeLogits,
                     draftProposals: stoch.draftProposals,
@@ -348,6 +356,12 @@ struct QWVerifyWindow {
                     repetitionHistoryByRow: stoch.repetitionHistoryByRow,
                     deviceRepetition: stoch.deviceRepetition
                 )
+                headStateBox.encodedStochasticVerify = true
+            } else if let journal = targetTokens {
+                let saved = QWTensorValue(region: journal.region, offset: journal.offset,
+                    shape: QWTensorShape([count], .i32))
+                try selector.encodeGreedyBatched(enc, hal: hal, logits: activeLogits, rows: count,
+                                                 ordering: .shippingTarget, destination: saved)
             }
         }
     }
@@ -449,16 +463,17 @@ struct QWVerifyWindow {
                               checkpoint: QWGDNReplayCheckpoint, decoder: QWGDNDecode,
                               rec: QWTensorValue, ring: QWTensorValue,
                               trunkHidden: QWTensorValue, activeRows: Int? = nil,
-                              retaining count: Int) throws {
+                              retaining count: Int, carryRowOffset: Int = 0) throws {
         let verifiedRows = activeRows ?? rows
         guard (2...rows).contains(verifiedRows), (0...verifiedRows).contains(count),
-              checkpoint.rows == rows else {
+              carryRowOffset >= 0, carryRowOffset + count <= rows,
+              checkpoint.rows >= verifiedRows else {
             throw QWEngineDriverError.state("verify retained prefix is invalid")
         }
         try checkpoint.validateResolution(rec: rec, ring: ring, activeRows: verifiedRows)
         let carryFromStream = trunkHidden.shape.dtype == .f32
         let carrySource: QWTensorValue? = count > 0
-            ? (carryFromStream ? try mhcStreamRow(count - 1) : try hiddenRow(count - 1))
+            ? (carryFromStream ? try mhcStreamRow(carryRowOffset + count - 1) : try hiddenRow(carryRowOffset + count - 1))
             : nil
         if let carrySource {
             let carryStorage = carryFromStream ? mhcStream! : hidden

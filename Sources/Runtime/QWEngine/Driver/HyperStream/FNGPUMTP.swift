@@ -50,6 +50,7 @@ public final class FNGPUMTP: @unchecked Sendable {
                 embedTable: FNGPUEmbedTable, headWeight: QWWeightView,
                 capacity: Int, maxPrefillRows: Int = 512,
                 kvMode: FNKVStorageMode = .f16,
+                mzfMode: QWMZFMode = .off,
                 sharedRope: (cos: QWTensorValue, sin: QWTensorValue, bcos: QWTensorValue, bsin: QWTensorValue)? = nil,
                 sharedQSAScores1: QWTensorValue? = nil,
                 sharedQSAScores2: QWTensorValue? = nil,
@@ -80,7 +81,7 @@ public final class FNGPUMTP: @unchecked Sendable {
             throw FNGPUError.notHQ4("mtp.layers.0.self_attn")
         }
         attnState1 = try FNGPUAttnDecodeState(arena: arena, mixer: attnM, hidden: H, capacity: capacity,
-                                              kvMode: kvMode,
+                                              kvMode: kvMode, mzfMode: mzfMode,
                                               sharedRope: sharedRope, sharedQSAScores: sharedQSAScores1)
         attnState2 = try FNGPUAttnDecodeState(sharingCachesOf: attnState1, arena: arena, mixer: attnM, rows: 8,
                                               sharedQSAScores: sharedQSAScores2)
@@ -109,36 +110,13 @@ public final class FNGPUMTP: @unchecked Sendable {
     }
 
     public func resetState(usedPositions: Int? = nil) {
-        guard attnState1.hasIndexCache else { return }
         let cap = attnState1.capacity
         let n = min(cap, max(0, usedPositions ?? cap))
-        guard n > 0 else { return }
-        let idxRowBytes = (attnState1.indexK.bytes / cap) * n
-        let poolBlocks = (n + 3) / 4
-        let poolBytes = min(attnState1.pooled.bytes, (attnState1.pooled.bytes / max(1, cap / 4)) * poolBlocks)
-        memset(arena.cpuPointer(of: attnState1.indexK), 0, idxRowBytes)
-        memset(arena.cpuPointer(of: attnState1.pooled), 0, poolBytes)
+        attnState1.zeroIndexCacheTail(arena: arena, from: 0, to: n, blockStart: 0)
     }
 
     public func resetStateTail(from startPos: Int, usedPositions: Int) {
-        guard attnState1.hasIndexCache else { return }
-        let cap = attnState1.capacity
-        let s = min(cap, max(0, startPos))
-        let e = min(cap, max(s, usedPositions))
-        if e > s {
-            let rowStride = attnState1.indexK.bytes / cap
-            memset(arena.cpuPointer(of: attnState1.indexK).advanced(by: s * rowStride), 0, (e - s) * rowStride)
-        }
-        let bStart = s / 4
-        let bEnd = (e + 3) / 4
-        if bEnd > bStart {
-            let blockStride = attnState1.pooled.bytes / max(1, cap / 4)
-            let startByte = min(attnState1.pooled.bytes, bStart * blockStride)
-            let endByte = min(attnState1.pooled.bytes, bEnd * blockStride)
-            if endByte > startByte {
-                memset(arena.cpuPointer(of: attnState1.pooled).advanced(by: startByte), 0, endByte - startByte)
-            }
-        }
+        attnState1.zeroIndexCacheTail(arena: arena, from: startPos, to: usedPositions)
     }
 
     /// Encodes a T-row MTP pass into `enc` using `streamPrev [T, W]` and on-device `tokens [T]` at `pos`.

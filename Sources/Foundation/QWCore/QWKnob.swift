@@ -44,6 +44,8 @@ public enum QWKnobCapability: String, Sendable, Codable, CaseIterable {
     case vision
     /// Latent Sparse Attention (LSA, arXiv:2610.42147) subquadratic KV retrieval.
     case lsa
+    /// Multipole-Zonotope-Field (MZF-KV) sidecar compression, NAX/MMA indexing, and FMSA-2 blending.
+    case mzf
     /// MoE experts that stream from SSD past a resident set (residency and cold-expert pipeline knobs).
     case expertStreaming
 }

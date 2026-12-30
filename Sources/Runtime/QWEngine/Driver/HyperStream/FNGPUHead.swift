@@ -246,7 +246,8 @@ public final class FNGPUHead {
     }
 
     internal static func canUseNaxHead(hal: QWHal, weight: QWWeightView, rows: Int) -> Bool {
-        guard rows >= 5, weight.k >= 512, weight.k % 64 == 0, weight.containerKind != .bf16 else {
+        let minRows = (hal.caps.isMetal4TensorCapable && !weight.isSHVQ) ? 2 : 5
+        guard rows >= minRows, weight.k >= 512, weight.k % 64 == 0, weight.containerKind != .bf16 else {
             return false
         }
         let useNAX = hal.caps.isMetal4TensorCapable
@@ -262,8 +263,9 @@ public final class FNGPUHead {
         hal: QWHal, weight: QWWeightView, rows: Int, allowSinglePassArgmax: Bool
     ) -> Bool {
         let maxPair = QWGemm.f32V4MaxPairRows(hal: hal, weight: weight)
+        let minRows = hal.caps.isMetal4TensorCapable ? 2 : 5
         return allowSinglePassArgmax && !weight.isSHVQ && !weight.isInt8NAX && !weight.isSWAR && rows <= 8
-            && (rows >= 5 || (rows > maxPair && weight.bits >= 8))
+            && (rows >= minRows || (rows > maxPair && weight.bits >= 8))
     }
 
     private func encodeHeadLogitsNax(_ enc: any MTLComputeCommandEncoder, hal: QWHal, rows: Int) throws {
@@ -277,6 +279,8 @@ public final class FNGPUHead {
         _ enc: any MTLComputeCommandEncoder, hal: QWHal,
         activeLogits: QWTensorValue, rows: Int, allowSinglePassArgmax: Bool
     ) throws {
+        let softcap = hal.geometry.finalLogitSoftcapping ?? 0.0
+        let logitScale = hal.geometry.logitOutputMultiplier
         if weight.containerKind == .bf16 {
             try QWGemmFP.encodeBF16(
                 enc, hal: hal,
@@ -284,22 +288,46 @@ public final class FNGPUHead {
                 x: QWFPBufferSlice(mixed), y: QWFPBufferSlice(activeLogits),
                 m: rows, inDtype: .f32, outDtype: .f32
             )
+            if softcap > 0 || logitScale != 1.0 {
+                enc.memoryBarrier(scope: .buffers)
+                try QWHead.encodeSoftcapF32(enc, hal: hal, logits: activeLogits,
+                                            count: rows * vocab, softcap: softcap, logitScale: logitScale)
+            }
         } else if weight.isSWAR {
-            try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: weight, x: rotM, y: activeLogits, rows: rows)
+            try QWGemmSWAR.encodeProjection(
+                enc, hal: hal, weight: weight, x: rotM, y: activeLogits, rows: rows,
+                logitScale: logitScale, softcap: softcap
+            )
         } else if weight.isInt8NAX {
             try QWGemmW4A8.encodeProjection(
-                enc, hal: hal, weight: weight, x: weight.isRotated ? rotM : mixed, y: activeLogits, rows: rows
+                enc, hal: hal, weight: weight, x: weight.isRotated ? rotM : mixed, y: activeLogits, rows: rows,
+                logitScale: logitScale, softcap: softcap
             )
         } else if Self.canUseNaxHead(hal: hal, weight: weight, rows: rows) {
             try encodeHeadLogitsNax(enc, hal: hal, rows: rows)
+            if softcap > 0 || logitScale != 1.0 {
+                enc.memoryBarrier(scope: .buffers)
+                try QWHead.encodeSoftcapF32(enc, hal: hal, logits: activeLogits,
+                                            count: rows * vocab, softcap: softcap, logitScale: logitScale)
+            }
         } else if Self.prefersSinglePassStochasticArgmax(
             hal: hal, weight: weight, rows: rows, allowSinglePassArgmax: allowSinglePassArgmax
         ) {
             try QWGemm.encodeHQ4F32V4Argmax(
                 enc, hal: hal, weight: weight, x: rotM, y: logits,
                 keysHi: keysHi, keysLo: keysLo, rows: rows, writeLogits: true)
+            if softcap > 0 || logitScale != 1.0 {
+                enc.memoryBarrier(scope: .buffers)
+                try QWHead.encodeSoftcapF32(enc, hal: hal, logits: activeLogits,
+                                            count: rows * vocab, softcap: softcap, logitScale: logitScale)
+            }
         } else {
             try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: weight, x: rotM, y: logits, rows: rows)
+            if softcap > 0 || logitScale != 1.0 {
+                enc.memoryBarrier(scope: .buffers)
+                try QWHead.encodeSoftcapF32(enc, hal: hal, logits: activeLogits,
+                                            count: rows * vocab, softcap: softcap, logitScale: logitScale)
+            }
         }
     }
 
@@ -356,7 +384,22 @@ public final class FNGPUHead {
                 journalOffset: sd.journalOffset,
                 repetitionHistoryByRow: sd.repetitionHistoryByRow
             )
-        } else if weight.containerKind == .bf16 {
+        } else {
+            try encodeGreedyOrVariational(
+                enc, hal: hal, activeLogits: activeLogits, rows: rows,
+                writeLogits: writeLogits, variational: variational
+            )
+        }
+    }
+
+    private func encodeGreedyOrVariational(
+        _ enc: any MTLComputeCommandEncoder, hal: QWHal,
+        activeLogits: QWTensorValue, rows: Int,
+        writeLogits: Bool, variational: QWVariationalAcceptance?
+    ) throws {
+        let softcap = hal.geometry.finalLogitSoftcapping ?? 0.0
+        let logitScale = hal.geometry.logitOutputMultiplier
+        if weight.containerKind == .bf16 {
             try QWGemmFP.encodeBF16(
                 enc, hal: hal,
                 weight: QWGemmFP.BF16Bank(weights: weight.blocks, n: weight.n, k: weight.k),
@@ -364,6 +407,11 @@ public final class FNGPUHead {
                 m: rows, inDtype: .f32, outDtype: .f32
             )
             enc.memoryBarrier(scope: .buffers)
+            if softcap > 0 || logitScale != 1.0 {
+                try QWHead.encodeSoftcapF32(enc, hal: hal, logits: activeLogits,
+                                            count: rows * vocab, softcap: softcap, logitScale: logitScale)
+                enc.memoryBarrier(scope: .buffers)
+            }
             if let v = variational, v.margin > 0, rows > 1 {
                 let slots = QWHead.argmaxSlots(vocab)
                 let psoAmax = try hal.pipeline("qwg_mtp_argmax_target_checked")
@@ -386,7 +434,7 @@ public final class FNGPUHead {
                 enc, hal: hal, weight: weight, x: rotM,
                 y: writeLogits ? activeLogits : nil,
                 keysHi: keysHi, keysLo: keysLo, dummyY: token,
-                rows: rows, vocabN: vocab
+                rows: rows, vocabN: vocab, logitScale: logitScale, softcap: softcap
             )
             enc.memoryBarrier(scope: .buffers)
             try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: keysHi, keysLo: keysLo,
@@ -397,20 +445,41 @@ public final class FNGPUHead {
                 enc, hal: hal, weight: weight, x: weight.isRotated ? rotM : mixed,
                 y: writeLogits ? activeLogits : nil,
                 keysHi: keysHi, keysLo: keysLo, dummyY: token,
-                rows: rows, vocabN: vocab
+                rows: rows, vocabN: vocab, logitScale: logitScale, softcap: softcap
             )
             enc.memoryBarrier(scope: .buffers)
             try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: keysHi, keysLo: keysLo,
                                        token: token, slots: slots, rows: rows,
                                        variational: variational)
         } else {
-            try QWGemm.encodeHQ4F32V4Argmax(enc, hal: hal, weight: weight, x: rotM, y: logits,
-                                            keysHi: keysHi, keysLo: keysLo, rows: rows,
-                                            writeLogits: writeLogits)
-            enc.memoryBarrier(scope: .buffers)
-            try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: keysHi, keysLo: keysLo,
-                                       token: token, slots: QWGemm.blockArgmaxSlots(vocab), rows: rows,
-                                       variational: variational)
+            let needsPostTransform = (softcap > 0 || logitScale != 1.0)
+                && (writeLogits || (variational?.margin ?? 0) > 0)
+            if needsPostTransform {
+                try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: weight, x: rotM, y: logits, rows: rows)
+                enc.memoryBarrier(scope: .buffers)
+                try QWHead.encodeSoftcapF32(enc, hal: hal, logits: activeLogits,
+                                            count: rows * vocab, softcap: softcap, logitScale: logitScale)
+                enc.memoryBarrier(scope: .buffers)
+                let slots = QWHead.argmaxSlots(vocab)
+                let psoAmax = try hal.pipeline("qwg_mtp_argmax_target_checked")
+                enc.setComputePipelineState(psoAmax)
+                enc.bindTensors(activeLogits, keysHi, keysLo, startIndex: 0)
+                enc.setUInt32s(vocab, startIndex: 3)
+                enc.dispatchThreadgroups(MTLSize(width: slots, height: rows, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                enc.memoryBarrier(scope: .buffers)
+                try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: keysHi, keysLo: keysLo,
+                                           token: token, slots: slots, rows: rows,
+                                           variational: variational)
+            } else {
+                try QWGemm.encodeHQ4F32V4Argmax(enc, hal: hal, weight: weight, x: rotM, y: logits,
+                                                keysHi: keysHi, keysLo: keysLo, rows: rows,
+                                                writeLogits: writeLogits)
+                enc.memoryBarrier(scope: .buffers)
+                try QWGemm.encodeArgmaxFin(enc, hal: hal, keysHi: keysHi, keysLo: keysLo,
+                                           token: token, slots: QWGemm.blockArgmaxSlots(vocab), rows: rows,
+                                           variational: variational)
+            }
         }
     }
 

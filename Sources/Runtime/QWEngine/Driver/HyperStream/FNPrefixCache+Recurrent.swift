@@ -17,30 +17,66 @@ extension QWHyperStreamRuntime {
         let idxRowStride: Int
         let poolBlockStride: Int
         let pooledBufferBytes: Int
+        let isMZFPolar: Bool
+        let polarNibbleBytes: Int
+        let polarRmsByteOff: Int
+        let polarPendingRowBytes: Int
 
         init(_ a: FNGPUAttnDecodeState) {
             let cap = max(1, a.capacity)
             self.kvRowStride = a.k.bytes / cap
             self.metaRowStride = (a.kMeta.bytes > 2) ? (a.kMeta.bytes / cap) : 0
             if a.hasIndexCache {
-                self.idxRowStride = a.indexK.bytes / cap
-                self.poolBlockStride = a.pooled.bytes / max(1, cap / 4)
-                self.pooledBufferBytes = a.pooled.bytes
+                let polar = a.mzfMode.usesPolarSidecars && a.pooledPolarRmsByteOff > 0
+                self.isMZFPolar = polar
+                if polar {
+                    let nibBytes = max(64, a.indexHeadDim / 2)
+                    self.idxRowStride = 0
+                    self.polarNibbleBytes = nibBytes
+                    self.poolBlockStride = nibBytes + 2
+                    self.pooledBufferBytes = a.pooled.bytes
+                    self.polarRmsByteOff = a.pooledPolarRmsByteOff
+                    self.polarPendingRowBytes = max(2, a.indexHeadDim * 2)
+                } else {
+                    self.idxRowStride = a.indexK.bytes / cap
+                    self.polarNibbleBytes = 0
+                    self.poolBlockStride = a.pooled.bytes / max(1, cap / 4)
+                    self.pooledBufferBytes = a.pooled.bytes
+                    self.polarRmsByteOff = 0
+                    self.polarPendingRowBytes = 0
+                }
             } else {
+                self.isMZFPolar = false
                 self.idxRowStride = 0
+                self.polarNibbleBytes = 0
                 self.poolBlockStride = 0
                 self.pooledBufferBytes = 0
+                self.polarRmsByteOff = 0
+                self.polarPendingRowBytes = 0
             }
         }
 
         func fullBytes(tokens N: Int, clampedToBuffer: Bool = true) -> Int {
+            if isMZFPolar {
+                guard N > 0 else { return 0 }
+                let blocks = (N + 3) / 4
+                let maxBlocks = max(1, polarRmsByteOff / max(1, polarNibbleBytes))
+                let effBlocks = clampedToBuffer ? min(maxBlocks, blocks) : blocks
+                let pendingBytes = min(N, 4) * polarPendingRowBytes
+                return 2 * (kvRowStride * N) + 2 * (metaRowStride * N) + effBlocks * poolBlockStride + pendingBytes
+            }
             let rawPool = poolBlockStride * ((N + 3) / 4)
             let pool = clampedToBuffer ? min(pooledBufferBytes, rawPool) : rawPool
             return 2 * (kvRowStride * N) + 2 * (metaRowStride * N) + (idxRowStride * N) + pool
         }
 
-        func recurrentBytes(isMTP: Bool) -> Int {
-            isMTP ? (2 * kvRowStride + 2 * metaRowStride + idxRowStride + poolBlockStride) : poolBlockStride
+        func recurrentBytes(tokens N: Int = 4, isMTP: Bool) -> Int {
+            if isMZFPolar {
+                let pendingBytes = min(max(0, N), 4) * polarPendingRowBytes
+                let poolBytes = N > 0 ? poolBlockStride : 0
+                return (isMTP ? (2 * kvRowStride + 2 * metaRowStride) : 0) + poolBytes + pendingBytes
+            }
+            return isMTP ? (2 * kvRowStride + 2 * metaRowStride + idxRowStride + poolBlockStride) : poolBlockStride
         }
     }
 
@@ -58,15 +94,20 @@ extension QWHyperStreamRuntime {
         let fileSize: Int
     }
 
+    struct FNColdDiskSnapshot {
+        var entries: [FNPrefixDiskEntry]? = nil
+        var synced: Bool = false
+    }
+
     struct FNRetainPlan: Equatable {
         let points: [Int]
         let periodicPoints: Set<Int>
         let canHoldFullDescendant: Bool
     }
 
-    /// Snapshots `cacheDir` once per lookup with file sizes so orphan fallback never re-lists or re-syncs.
-    func snapshotColdPrefixEntries(in cacheDir: URL) -> [FNPrefixDiskEntry] {
-        Self.ssdWriteQueue.sync {}
+    /// Snapshots `cacheDir` entries; skips `ssdWriteQueue` sync when `sync == false` to keep warm hits stall-free.
+    func snapshotColdPrefixEntries(in cacheDir: URL, sync: Bool = true) -> [FNPrefixDiskEntry] {
+        if sync { Self.drainSSDWriteQueue() }
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(
             at: cacheDir, includingPropertiesForKeys: [.fileSizeKey]
@@ -81,6 +122,24 @@ extension QWHyperStreamRuntime {
             out.append(FNPrefixDiskEntry(url: file, len: len, hex: String(parts[2]), fileSize: size))
         }
         return out
+    }
+
+    /// Returns cached cold entries when synced; never poisons `snapshot` with an unsynced listing during in-flight writes.
+    func ensureColdDiskSnapshot(in cacheDir: URL, sync: Bool, snapshot: inout FNColdDiskSnapshot) -> [FNPrefixDiskEntry] {
+        if snapshot.synced, let cached = snapshot.entries { return cached }
+        if sync {
+            let entries = snapshotColdPrefixEntries(in: cacheDir, sync: true)
+            snapshot.entries = entries
+            snapshot.synced = true
+            return entries
+        }
+        let anyInFlight = Self.hasAnyInFlightColdWrite()
+        let entries = snapshotColdPrefixEntries(in: cacheDir, sync: false)
+        if !anyInFlight {
+            snapshot.entries = entries
+            snapshot.synced = true
+        }
+        return entries
     }
 
     /// Computes exact byte offsets for a full (`!isCompact && !isRecurrentOnly`) `.qwcache` blob of length `M`
@@ -145,7 +204,7 @@ extension QWHyperStreamRuntime {
         requireMTP: Bool,
         rootHash: UInt64? = nil,
         cacheDir: URL?,
-        diskSnapshot: inout [FNPrefixDiskEntry]?
+        diskSnapshot: inout FNColdDiskSnapshot
     ) -> FNDescendantKVSource? {
         let N = expectedTokens.count
         if let warm = prefixCacheWarmStore {
@@ -159,8 +218,8 @@ extension QWHyperStreamRuntime {
             }
         }
         guard prefixCacheSSDByteLimit > 0, let cacheDir else { return nil }
-        if diskSnapshot == nil { diskSnapshot = snapshotColdPrefixEntries(in: cacheDir) }
-        guard let entries = diskSnapshot, !entries.isEmpty else { return nil }
+        let entries = ensureColdDiskSnapshot(in: cacheDir, sync: true, snapshot: &diskSnapshot)
+        guard !entries.isEmpty else { return nil }
         let diskCandidates = entries.filter { cand in
             guard cand.len >= N else { return false }
             let minBytes = estimateMinimumFullBlobBytes(tokenCount: cand.len, requireMTP: requireMTP)
@@ -218,10 +277,10 @@ extension QWHyperStreamRuntime {
         for rec in layerRecords {
             if let g = rec.gdn { bytes += g.states[0].bytes + g.convState[0].bytes }
             if let p = rec.weights.ple { bytes += p.history[0].bytes }
-            if let a = rec.attnState { bytes += FNAttnKVLayout(a).recurrentBytes(isMTP: false) }
+            if let a = rec.attnState { bytes += FNAttnKVLayout(a).recurrentBytes(tokens: N, isMTP: false) }
         }
         if hasMTP, let mtp = self.mtp {
-            bytes += FNAttnKVLayout(mtp.attnState1).recurrentBytes(isMTP: true)
+            bytes += FNAttnKVLayout(mtp.attnState1).recurrentBytes(tokens: N, isMTP: true)
         }
         if hasDFlash, let dflash = self.dflash {
             bytes += FNGPUDFlash.prefixPayloadBytes(config: dflash.config, tokenCount: N)
@@ -261,7 +320,7 @@ extension QWHyperStreamRuntime {
         return periodic.prefix(maxByBudget).sorted()
     }
 
-    /// Plans one 64-aligned near-tail recurrent-only checkpoint (~128..191 tokens before `firstVis`)
+    /// Plans one 64-aligned near-tail recurrent-only checkpoint (~192..255 tokens before `firstVis`)
     /// so partial-suffix rewrites avoid re-prefilling long unchanged prefixes.
     static func planNearTailRecurrentCheckpoint(
         matchedTokens: Int,
@@ -275,14 +334,66 @@ extension QWHyperStreamRuntime {
         guard firstVis >= 1024,
               firstVis - matchedTokens >= 512,
               activeTierBudget >= fullBytes + recurrentBytes else { return nil }
-        let tailLow = firstVis - 512
-        let tailHigh = firstVis - 32
-        if existingPoints.contains(where: { $0 >= tailLow && $0 < tailHigh }) { return nil }
-        let anchor = ((firstVis - 128) / 64) * 64
-        guard anchor >= 128, anchor > matchedTokens + 64, anchor < tailHigh, anchor < promptCount else {
+        let tailLow = firstVis - 384
+        let tailHigh = firstVis - 128
+        if existingPoints.contains(where: { $0 >= tailLow && $0 <= tailHigh }) { return nil }
+        let anchor = ((firstVis - 192) / 64) * 64
+        guard anchor >= 128, anchor > matchedTokens + 64, anchor <= tailHigh, anchor < promptCount else {
             return nil
         }
         return anchor
+    }
+
+    static func planRetainPoints(
+        explicitRetainLength: Int?,
+        matchedTokens: Int,
+        firstVisualTokenOffset: Int,
+        promptCount: Int,
+        sharedBranchPrefixLength: Int?,
+        includeTrailingAutoRetain: Bool,
+        fullBytes: Int,
+        recurrentBytes: Int,
+        warmCanHoldFull: Bool,
+        warmByteLimit: Int,
+        ssdByteLimit: Int,
+        hasCacheDir: Bool
+    ) -> FNRetainPlan {
+        let firstVis = min(promptCount, max(0, firstVisualTokenOffset))
+        let ssdCanHoldFull = ssdByteLimit > 0 && hasCacheDir && fullBytes <= ssdByteLimit
+        guard warmCanHoldFull || ssdCanHoldFull else {
+            return FNRetainPlan(points: [], periodicPoints: [], canHoldFullDescendant: false)
+        }
+        let activeTierBudget = max(warmCanHoldFull ? warmByteLimit : 0, ssdCanHoldFull ? ssdByteLimit : 0)
+        let explicitAndBranch = QWTwoTierPrefixCache.computeRetainPoints(
+            explicitRetainLength: explicitRetainLength,
+            matchedTokens: matchedTokens,
+            firstVisualTokenOffset: firstVis,
+            promptCount: promptCount,
+            sharedBranchPrefixLength: sharedBranchPrefixLength,
+            periodicCheckpointInterval: 0,
+            includeTrailingAutoRetain: includeTrailingAutoRetain
+        ).filter { $0 >= 128 && $0 < promptCount && $0 > matchedTokens }
+        let periodicList = Self.planSparsePeriodicCheckpoints(
+            matchedTokens: matchedTokens, firstVis: firstVis, promptCount: promptCount,
+            fullBytes: fullBytes, recurrentBytes: recurrentBytes, activeTierBudget: activeTierBudget
+        )
+        let explicitSet = Set(explicitAndBranch)
+        var periodicOnly = Set(periodicList.filter { pt in
+            !explicitSet.contains(pt) && !explicitAndBranch.contains(where: { abs($0 - pt) < 2048 })
+        })
+        if let nearTail = Self.planNearTailRecurrentCheckpoint(
+            matchedTokens: matchedTokens, firstVis: firstVis, promptCount: promptCount,
+            existingPoints: Array(explicitSet.union(periodicOnly)),
+            fullBytes: fullBytes, recurrentBytes: recurrentBytes, activeTierBudget: activeTierBudget
+        ) {
+            periodicOnly.insert(nearTail)
+        }
+        let merged = Array(explicitSet.union(periodicOnly)).sorted()
+        return FNRetainPlan(
+            points: merged,
+            periodicPoints: periodicOnly,
+            canHoldFullDescendant: true
+        )
     }
 
     /// Computes one-shot intermediate retain offsets anchored to the initial post-restore position.
@@ -294,71 +405,99 @@ extension QWHyperStreamRuntime {
         cacheHistory: [Int64],
         useSpec: Bool
     ) -> FNRetainPlan {
-        let firstVis = min(promptCount, max(0, firstVisualTokenOffset))
         let hasMTP = (useSpec || hasPrefixCacheTier) && mtp != nil
         let hasDFlash = isSingleStreamDFlashSlot
             && (useSpec || hasPrefixCacheTier) && dflash != nil && dflashPrefixMarker != nil
         let fullBytes = estimateAttentionKVBytes(tokenCount: promptCount, hasMTP: hasMTP)
             + estimateRecurrentCheckpointBytes(tokenCount: promptCount, hasMTP: hasMTP, hasDFlash: hasDFlash)
         let recBytes = estimateRecurrentCheckpointBytes(tokenCount: promptCount, hasMTP: hasMTP, hasDFlash: hasDFlash)
-        let warmCanHoldFull = prefixCacheWarmStore?.canHold(bytes: fullBytes) == true
-        let ssdCanHoldFull = prefixCacheSSDByteLimit > 0 && prefixCacheDirectory != nil
-            && fullBytes <= prefixCacheSSDByteLimit && prefixCacheWarmStore?.hasSharedBase != true
-        let activeTierBudget = max(warmCanHoldFull ? (prefixCacheWarmStore?.byteLimit ?? 0) : 0,
-                                   ssdCanHoldFull ? prefixCacheSSDByteLimit : 0)
-        let explicitAndBranch = QWTwoTierPrefixCache.computeRetainPoints(
+        return Self.planRetainPoints(
             explicitRetainLength: explicitRetainLength,
             matchedTokens: matchedTokens,
-            firstVisualTokenOffset: firstVis,
+            firstVisualTokenOffset: firstVisualTokenOffset,
             promptCount: promptCount,
             sharedBranchPrefixLength: prefixCacheWarmStore?.sharedBranchPrefixLength(for: cacheHistory),
-            periodicCheckpointInterval: 0,
-            includeTrailingAutoRetain: prefixCacheWarmStore?.hasSharedBase == true
-        ).filter { $0 >= 128 && $0 < promptCount && $0 > matchedTokens }
-        let periodicList = Self.planSparsePeriodicCheckpoints(
-            matchedTokens: matchedTokens, firstVis: firstVis, promptCount: promptCount,
-            fullBytes: fullBytes, recurrentBytes: recBytes, activeTierBudget: activeTierBudget
-        )
-        let explicitSet = Set(explicitAndBranch)
-        var periodicOnly = Set(periodicList.filter { pt in
-            !explicitSet.contains(pt) && !explicitAndBranch.contains(where: { abs($0 - pt) < 2048 })
-        })
-        if let nearTail = Self.planNearTailRecurrentCheckpoint(
-            matchedTokens: matchedTokens, firstVis: firstVis, promptCount: promptCount,
-            existingPoints: Array(explicitSet.union(periodicOnly)),
-            fullBytes: fullBytes, recurrentBytes: recBytes, activeTierBudget: activeTierBudget
-        ) {
-            periodicOnly.insert(nearTail)
-        }
-        let merged = Array(explicitSet.union(periodicOnly)).sorted()
-        return FNRetainPlan(
-            points: merged,
-            periodicPoints: periodicOnly,
-            canHoldFullDescendant: warmCanHoldFull || ssdCanHoldFull
+            includeTrailingAutoRetain: prefixCacheWarmStore?.hasSharedBase == true,
+            fullBytes: fullBytes,
+            recurrentBytes: recBytes,
+            warmCanHoldFull: prefixCacheWarmStore?.canHold(bytes: fullBytes) == true,
+            warmByteLimit: prefixCacheWarmStore?.byteLimit ?? 0,
+            ssdByteLimit: prefixCacheSSDByteLimit,
+            hasCacheDir: prefixCacheDirectory != nil
         )
     }
 
     /// Rebuilds QSA and MTP `lsaClusters` across `0..<count` after KV restoration or in-place tail truncation.
     func rebuildLSAClustersIfNeeded(count: Int, includeMTP: Bool) throws {
-        guard count >= 512 else { return }
-        let hasTrunkClusters = layerRecords.contains { $0.attnState?.lsaClusters != nil }
-        let hasMTPClusters = includeMTP && (mtp?.attnState1.lsaClusters != nil)
-        guard hasTrunkClusters || hasMTPClusters, let (cb, enc) = arena.hal.begin() else { return }
+        var needsLegacyWard = false
+        for rec in layerRecords {
+            if let clusters = rec.attnState?.lsaClusters {
+                if clusters.isEmeans { clusters.resetWatermark() }
+                else { needsLegacyWard = true }
+            }
+        }
+        if includeMTP, let clusters = mtp?.attnState1.lsaClusters {
+            if clusters.isEmeans { clusters.resetWatermark() }
+            else { needsLegacyWard = true }
+        }
+        guard needsLegacyWard, count >= 512, let (cb, enc) = arena.hal.begin() else { return }
         var encEnded = false
         defer { if !encEnded { enc.endEncoding() } }
         for rec in layerRecords {
-            if let a = rec.attnState, let clusters = a.lsaClusters {
+            if let a = rec.attnState, let clusters = a.lsaClusters, !clusters.isEmeans {
                 try QWQSAEncoders.encodeLSAClusterRange(
                     enc, hal: arena.hal, pooled: a.pooled, clusters: clusters,
-                    pos0: 0, count: count, indexDim: rec.attn?.indexHeadDim ?? 128
+                    pos0: 0, count: count, indexDim: rec.attn?.indexHeadDim ?? 128,
+                    polarRmsByteOff: a.pooledPolarRmsByteOff
                 )
             }
         }
-        if includeMTP, let mtp = self.mtp, let clusters = mtp.attnState1.lsaClusters {
+        if includeMTP, let mtp = self.mtp, let clusters = mtp.attnState1.lsaClusters, !clusters.isEmeans {
             let idxDim = layerRecords.compactMap { $0.attn?.indexHeadDim }.first ?? 128
             try QWQSAEncoders.encodeLSAClusterRange(
                 enc, hal: arena.hal, pooled: mtp.attnState1.pooled, clusters: clusters,
-                pos0: 0, count: count, indexDim: idxDim
+                pos0: 0, count: count, indexDim: idxDim,
+                polarRmsByteOff: mtp.attnState1.pooledPolarRmsByteOff
+            )
+        }
+        encEnded = true
+        arena.hal.end(cb, enc)
+        cb.waitUntilCompleted()
+        if let err = cb.error { throw err }
+    }
+
+    /// Rebuilds Separate-K/V Page-256 `GQA-FMSA-2` multipoles across `0..<count` after `.qwcache` restore.
+    func rebuildMZFMultipolesIfNeeded(
+        count: Int, includeMTP: Bool, inPlaceKV: Bool, hasMTPSeed: Bool
+    ) throws {
+        guard mzfMode.usesFMSA2 else { return }
+        if !inPlaceKV {
+            for rec in layerRecords { rec.attnState?.multipoleState?.resetActiveSlot() }
+            if includeMTP { mtp?.attnState1.multipoleState?.resetActiveSlot() }
+        }
+        let trunkTarget = max(0, count) >> 8
+        let mtpCount = hasMTPSeed ? max(0, count - 1) : max(0, count)
+        let mtpTarget = mtpCount >> 8
+        let needsTrunk = trunkTarget > 0 && layerRecords.contains {
+            ($0.attnState?.multipoleState?.builtPages ?? trunkTarget) < trunkTarget
+        }
+        let needsMTP = includeMTP && mtpTarget > 0
+            && ((mtp?.attnState1.multipoleState?.builtPages ?? mtpTarget) < mtpTarget)
+        guard needsTrunk || needsMTP, let (cb, enc) = arena.hal.begin() else { return }
+        var encEnded = false
+        defer { if !encEnded { enc.endEncoding() } }
+        if needsTrunk {
+            for rec in layerRecords {
+                if let a = rec.attnState, let m = rec.attn {
+                    try QWQSAEncoders.encodeStateUpdateMultipoles(
+                        enc, hal: arena.hal, state: a, kvHeads: m.kvHeads, pos0: 0, count: count
+                    )
+                }
+            }
+        }
+        if needsMTP, let mtp = self.mtp, case .attention(let m) = mtp.layer.mixer {
+            try QWQSAEncoders.encodeStateUpdateMultipoles(
+                enc, hal: arena.hal, state: mtp.attnState1, kvHeads: m.kvHeads, pos0: 0, count: mtpCount
             )
         }
         encEnded = true
@@ -423,13 +562,33 @@ extension QWHyperStreamRuntime {
         sourceTokens M: Int, copyTokens N: Int, includePartialPoolBlock: Bool
     ) {
         var off = sourceStartOff
-        let kvBytes = L.kvRowStride * N, metaBytes = L.metaRowStride * N, idxBytes = L.idxRowStride * N
+        let kvBytes = L.kvRowStride * N, metaBytes = L.metaRowStride * N
         arena.cpuPointer(of: a.k).copyMemory(from: srcPtr.advanced(by: off), byteCount: kvBytes); off += L.kvRowStride * M
         arena.cpuPointer(of: a.v).copyMemory(from: srcPtr.advanced(by: off), byteCount: kvBytes); off += L.kvRowStride * M
         if L.metaRowStride > 0 {
             arena.cpuPointer(of: a.kMeta).copyMemory(from: srcPtr.advanced(by: off), byteCount: metaBytes); off += L.metaRowStride * M
             arena.cpuPointer(of: a.vMeta).copyMemory(from: srcPtr.advanced(by: off), byteCount: metaBytes); off += L.metaRowStride * M
         }
+        if L.isMZFPolar {
+            let nib = L.polarNibbleBytes
+            let maxB = max(1, L.polarRmsByteOff / max(1, nib))
+            let copyBlocks = min(maxB, includePartialPoolBlock ? ((N + 3) / 4) : (N / 4))
+            let poolDst = arena.cpuPointer(of: a.pooled)
+            if copyBlocks > 0 {
+                poolDst.copyMemory(from: srcPtr.advanced(by: off), byteCount: copyBlocks * nib)
+            }
+            off += ((M + 3) / 4) * nib
+            if copyBlocks > 0 && L.polarRmsByteOff + copyBlocks * 2 <= L.pooledBufferBytes {
+                poolDst.advanced(by: L.polarRmsByteOff)
+                    .copyMemory(from: srcPtr.advanced(by: off), byteCount: copyBlocks * 2)
+            }
+            off += ((M + 3) / 4) * 2
+            if M == N {
+                _ = a.restoreTrailingIndexKRows(arena: arena, from: srcPtr.advanced(by: off), tokenCount: N)
+            }
+            return
+        }
+        let idxBytes = L.idxRowStride * N
         if L.idxRowStride > 0 {
             arena.cpuPointer(of: a.indexK).copyMemory(from: srcPtr.advanced(by: off), byteCount: idxBytes); off += L.idxRowStride * M
         }
@@ -438,6 +597,26 @@ extension QWHyperStreamRuntime {
         if poolBytes > 0 {
             arena.cpuPointer(of: a.pooled).copyMemory(from: srcPtr.advanced(by: off), byteCount: poolBytes)
         }
+    }
+
+    private func restorePolarTailBlockAndRing(
+        into a: FNGPUAttnDecodeState, layout L: FNAttnKVLayout,
+        nibblesSrc: UnsafeRawPointer, rmsSrc: UnsafeRawPointer,
+        trailingIdxSrc: UnsafeRawPointer, tokenCount N: Int, copyPoolBlock: Bool
+    ) {
+        guard N > 0 else { return }
+        if copyPoolBlock {
+            let nib = L.polarNibbleBytes
+            let lastBlock = (N - 1) / 4
+            let poolDst = arena.cpuPointer(of: a.pooled)
+            if (lastBlock + 1) * nib <= L.polarRmsByteOff {
+                poolDst.advanced(by: lastBlock * nib).copyMemory(from: nibblesSrc, byteCount: nib)
+            }
+            if L.polarRmsByteOff + (lastBlock + 1) * 2 <= L.pooledBufferBytes {
+                poolDst.advanced(by: L.polarRmsByteOff + lastBlock * 2).copyMemory(from: rmsSrc, byteCount: 2)
+            }
+        }
+        _ = a.restoreTrailingIndexKRows(arena: arena, from: trailingIdxSrc, tokenCount: N)
     }
 
     private func copyRestoredAttentionLayer(
@@ -458,7 +637,15 @@ extension QWHyperStreamRuntime {
                     includePartialPoolBlock: false
                 )
             }
-            if L.poolBlockStride > 0 && N > 0 && N % 4 != 0 {
+            if L.isMZFPolar {
+                restorePolarTailBlockAndRing(
+                    into: a, layout: L,
+                    nibblesSrc: basePtr.advanced(by: srcOff),
+                    rmsSrc: basePtr.advanced(by: srcOff + L.polarNibbleBytes),
+                    trailingIdxSrc: basePtr.advanced(by: srcOff + L.poolBlockStride),
+                    tokenCount: N, copyPoolBlock: N % 4 != 0
+                )
+            } else if L.poolBlockStride > 0 && N > 0 && N % 4 != 0 {
                 let lastBlock = (N - 1) / 4
                 if (lastBlock + 1) * L.poolBlockStride <= L.pooledBufferBytes {
                     arena.cpuPointer(of: a.pooled).advanced(by: lastBlock * L.poolBlockStride)
@@ -472,6 +659,19 @@ extension QWHyperStreamRuntime {
             copySlicedKVPrefix(
                 into: a, layout: L, from: basePtr, sourceStartOff: srcOff,
                 sourceTokens: N, copyTokens: N, includePartialPoolBlock: true
+            )
+        } else if L.isMZFPolar && N > 0 {
+            let nib = L.polarNibbleBytes
+            let maxBlocks = max(1, L.polarRmsByteOff / max(1, nib))
+            let totalBlocks = min(maxBlocks, (N + 3) / 4)
+            let lastBlock = (N - 1) / 4
+            let pooledStartOff = srcOff + 2 * (L.kvRowStride * N) + 2 * (L.metaRowStride * N)
+            restorePolarTailBlockAndRing(
+                into: a, layout: L,
+                nibblesSrc: basePtr.advanced(by: pooledStartOff + lastBlock * nib),
+                rmsSrc: basePtr.advanced(by: pooledStartOff + totalBlocks * nib + lastBlock * 2),
+                trailingIdxSrc: basePtr.advanced(by: pooledStartOff + totalBlocks * L.poolBlockStride),
+                tokenCount: N, copyPoolBlock: N % 4 != 0
             )
         } else if L.poolBlockStride > 0 && N > 0 && N % 4 != 0 {
             let lastBlock = (N - 1) / 4
@@ -504,11 +704,22 @@ extension QWHyperStreamRuntime {
                 }
             }
             let lastRow = N - 1
+            a.multipoleState?.clampRollback(pos0: lastRow)
             arena.cpuPointer(of: a.k).advanced(by: lastRow * L.kvRowStride).copyMemory(from: base.advanced(by: mOff), byteCount: L.kvRowStride); mOff += L.kvRowStride
             arena.cpuPointer(of: a.v).advanced(by: lastRow * L.kvRowStride).copyMemory(from: base.advanced(by: mOff), byteCount: L.kvRowStride); mOff += L.kvRowStride
             if L.metaRowStride > 0 {
                 arena.cpuPointer(of: a.kMeta).advanced(by: lastRow * L.metaRowStride).copyMemory(from: base.advanced(by: mOff), byteCount: L.metaRowStride); mOff += L.metaRowStride
                 arena.cpuPointer(of: a.vMeta).advanced(by: lastRow * L.metaRowStride).copyMemory(from: base.advanced(by: mOff), byteCount: L.metaRowStride); mOff += L.metaRowStride
+            }
+            if L.isMZFPolar {
+                restorePolarTailBlockAndRing(
+                    into: a, layout: L,
+                    nibblesSrc: base.advanced(by: mOff),
+                    rmsSrc: base.advanced(by: mOff + L.polarNibbleBytes),
+                    trailingIdxSrc: base.advanced(by: mOff + L.poolBlockStride),
+                    tokenCount: N, copyPoolBlock: true
+                )
+                return
             }
             if L.idxRowStride > 0 {
                 arena.cpuPointer(of: a.indexK).advanced(by: lastRow * L.idxRowStride).copyMemory(from: base.advanced(by: mOff), byteCount: L.idxRowStride); mOff += L.idxRowStride
@@ -528,12 +739,27 @@ extension QWHyperStreamRuntime {
         }
         guard N > 0 else { return }
         let lastRow = N - 1
+        a.multipoleState?.clampRollback(pos0: lastRow)
         let kvBytes = L.kvRowStride * N, metaBytes = L.metaRowStride * N, idxBytes = L.idxRowStride * N
         arena.cpuPointer(of: a.k).advanced(by: lastRow * L.kvRowStride).copyMemory(from: base.advanced(by: mOff + lastRow * L.kvRowStride), byteCount: L.kvRowStride); mOff += kvBytes
         arena.cpuPointer(of: a.v).advanced(by: lastRow * L.kvRowStride).copyMemory(from: base.advanced(by: mOff + lastRow * L.kvRowStride), byteCount: L.kvRowStride); mOff += kvBytes
         if metaBytes > 0 {
             arena.cpuPointer(of: a.kMeta).advanced(by: lastRow * L.metaRowStride).copyMemory(from: base.advanced(by: mOff + lastRow * L.metaRowStride), byteCount: L.metaRowStride); mOff += metaBytes
             arena.cpuPointer(of: a.vMeta).advanced(by: lastRow * L.metaRowStride).copyMemory(from: base.advanced(by: mOff + lastRow * L.metaRowStride), byteCount: L.metaRowStride); mOff += metaBytes
+        }
+        if L.isMZFPolar {
+            let nib = L.polarNibbleBytes
+            let maxBlocks = max(1, L.polarRmsByteOff / max(1, nib))
+            let totalBlocks = min(maxBlocks, (N + 3) / 4)
+            let lastBlock = lastRow / 4
+            restorePolarTailBlockAndRing(
+                into: a, layout: L,
+                nibblesSrc: base.advanced(by: mOff + lastBlock * nib),
+                rmsSrc: base.advanced(by: mOff + totalBlocks * nib + lastBlock * 2),
+                trailingIdxSrc: base.advanced(by: mOff + totalBlocks * L.poolBlockStride),
+                tokenCount: N, copyPoolBlock: true
+            )
+            return
         }
         if L.idxRowStride > 0 {
             arena.cpuPointer(of: a.indexK).advanced(by: lastRow * L.idxRowStride).copyMemory(from: base.advanced(by: mOff + lastRow * L.idxRowStride), byteCount: L.idxRowStride); mOff += idxBytes

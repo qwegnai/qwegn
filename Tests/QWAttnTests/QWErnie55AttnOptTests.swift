@@ -244,7 +244,8 @@ final class QWErnie55AttnOptTests: XCTestCase {
                            topK: UInt32(topK), windowTokens: UInt32(window),
                            listStride: UInt32(listStride), kvMode: kvMode,
                            ropeDim: UInt32(ropeDim), qRopeOffset: UInt32(qRopeOffset),
-                           qFullStride: UInt32(qFullStride), hasSink: UInt32(1), softmaxScale: Float(0.0))
+                           qFullStride: UInt32(qFullStride), hasSink: UInt32(1), softmaxScale: Float(0.0),
+                           kPeRingMask: UInt32(0))
             guard let (cb1, e1) = hal.begin() else { throw XCTSkip("no cmdbuf") }
             e1.setComputePipelineState(psoMMA)
             qAbs.bind(e1, index: 0); kv.k.pool.bindTo(e1, index: 1); kv.v.pool.bindTo(e1, index: 2)
@@ -761,23 +762,19 @@ final class QWErnie55AttnOptTests: XCTestCase {
             return QWTensorValue(region: QWMRegion(buffer: buf, base: 0, length: bytes), offset: 0, shape: QWTensorShape([count], .f16))
         }
         let zIn = makeBuf(T * oGroups * groupIn, seed: 0xD01), qGate = makeBuf(T * outCols, seed: 0xD02)
-        let zgRef = makeBuf(T * outCols, seed: nil), zgNAX = makeBuf(T * outCols, seed: nil)
+        let zgRef = makeBuf(T * outCols, seed: nil), zgNAX = makeBuf(T * outCols, seed: nil), runPerf = ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1"
         var best: [String: Double] = [:]
         for (lbl, inc, bits, group) in [("AQ8", 0, 8, 32), ("HQ4", 1, 4, 32)] {
             let woW = Self.packTestWeights(hal: hal, inc: inc, bits: bits, group: group, rows: outCols, cols: groupIn, seed: 0xD03 + UInt64(bits))
-            var wP: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32) = (
-                UInt32(T), UInt32(oGroups), UInt32(oRank), UInt32(groupIn), UInt32(outCols), 0, UInt32(bits), UInt32(group), UInt32(inc))
+            var wP: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32) = (UInt32(T), UInt32(oGroups), UInt32(oRank), UInt32(groupIn), UInt32(outCols), 0, UInt32(bits), UInt32(group), UInt32(inc))
             func launch(_ pso: any MTLComputePipelineState, dst: QWTensorValue, grid: MTLSize) throws -> Double {
                 guard let (cb, e) = hal.begin() else { throw XCTSkip("no cmdbuf") }
-                e.setComputePipelineState(pso)
-                zIn.bind(e, index: 0); woW.bind(e, index: 1); qGate.bind(e, index: 2); dst.bind(e, index: 3)
+                e.setComputePipelineState(pso); zIn.bind(e, index: 0); woW.bind(e, index: 1); qGate.bind(e, index: 2); dst.bind(e, index: 3)
                 withUnsafeBytes(of: &wP) { (r: UnsafeRawBufferPointer) in e.setBytes(r.baseAddress!, length: r.count, index: 4) }
-                e.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-                hal.end(cb, e); cb.waitUntilCompleted(); XCTAssertNil(cb.error)
+                e.dispatchThreadgroups(grid, threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)); hal.end(cb, e); cb.waitUntilCompleted(); XCTAssertNil(cb.error)
                 return (cb.gpuEndTime - cb.gpuStartTime) * 1000.0
             }
-            let gMMA = MTLSize(width: oGroups, height: (T + 31) / 32, depth: oRank / 128)
-            let gNAX = MTLSize(width: oRank / 64, height: (T + 63) / 64, depth: oGroups)
+            let gMMA = MTLSize(width: oGroups, height: (T + 31) / 32, depth: oRank / 128), gNAX = MTLSize(width: oRank / 64, height: (T + 63) / 64, depth: oGroups)
             _ = try launch(pMMA, dst: zgRef, grid: gMMA); _ = try launch(pNAX, dst: zgNAX, grid: gNAX)
             let pA = zgRef.region.pointer.assumingMemoryBound(to: UInt16.self), pB = zgNAX.region.pointer.assumingMemoryBound(to: UInt16.self)
             var maxDiff: Float = 0, i = 0, lim = T * outCols
@@ -791,10 +788,12 @@ final class QWErnie55AttnOptTests: XCTestCase {
                 i += 1
             }
             XCTAssertLessThan(maxDiff, 5e-3, "T=4087 wo_a \(lbl) parity diff=\(maxDiff)")
-            var minMs = Double.greatestFiniteMagnitude
-            for iter in 0..<3 { let ms = try launch(pNAX, dst: zgNAX, grid: gNAX); if iter >= 1 { minMs = min(minMs, ms) } }
-            best[lbl] = minMs
+            if runPerf {
+                var minMs = Double.greatestFiniteMagnitude
+                for iter in 0..<3 { let ms = try launch(pNAX, dst: zgNAX, grid: gNAX); if iter >= 1 { minMs = min(minMs, ms) } }
+                best[lbl] = minMs
+            }
         }
-        print(String(format: "[QWErnie55AttnOptTests] T=4087 wo_a minGPU: AQ8=%.3f ms vs HQ4=%.3f ms", best["AQ8"]!, best["HQ4"]!))
+        if runPerf { print(String(format: "[QWErnie55AttnOptTests] T=4087 wo_a minGPU: AQ8=%.3f ms vs HQ4=%.3f ms", best["AQ8"]!, best["HQ4"]!)) }
     }
 }

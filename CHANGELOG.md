@@ -12,7 +12,59 @@ Merges to `master` record changes under `[Unreleased]` without touching
 release-preparation commit, which renames `[Unreleased]` to the new
 `[X.Y.Z] - YYYY-MM-DD` heading.
 
-## [Unreleased]
+## [0.58.0] - 2026-12-31
+
+Qwegn v0.58.0 ships `MZF-KV` across all `25` causal families, dynamic `LSA` rooflines, and packed speculative batches. It also adds `OCC-4B`, effort-gated rank-1 adapters, zero-idle server vision, and one-command `Hugging Face` pulls.
+
+### Model Improvements (`v0.57.1` -> `v0.58.0`, M5 Max Quiet GPU)
+
+| Model | Workload | Gain vs `v0.57.1` | `v0.58.0` Result & KV Impact |
+| :--- | :--- | :--- | :--- |
+| **`Qwen3.8-27B`** | `B=2` packed spec · `DSpine-b16` · `56K` cache | **`+224%`** `x2` · **`+27.5%`** `DSpine` · **`15×`** TTFT | `172.5 tok/s` `x2` · `197.3` `7K` · `99.7%` hit · `1M` NIAH |
+| **`GigaChat4-37B-A4B`** | `64K` `MLA-DSA` prefill · `48K` decode | **`3.15×`** `64K` prefill · **`+13.4%`** `48K` | `3,918 tok/s` `64K` · `-37.7%` KV RAM |
+| **`Muse-Glimmer-1.5-30B`** | `1M`-cap `LSA` · `B=2..8` · `d=7` `VerifyNAX` | **`+93.1%`** `1M`-cap · **`+48.1%`** batch · **`+42.5%`** auto | `53.8–78.8 tok/s` `1M`-cap · `+22.0%` `66K` stoch |
+| **`DeepSeek-V4.1-Flash`** | Cold-MoE prefill · `HCA` indexer | **`1.82×`** cold prefill · **`+27.9%`** `HCA` | `454.1 tok/s` prefill · `-33.0%` KV RAM |
+| **`Hy4.1-flash`** | `DFly2.1` decode · `MLA-DSA` prefill | **`+53.2%`** decode · **`+10.9%`** prefill | `35.67 tok/s` · `-84.5%` KV RAM |
+| **`Inkling-2-Mini`** | `1M`-cap `4K` · stochastic `DSpark` · code | **`+38.4%`** `1M`-cap · **`+18.4%`** stoch | `96.4 tok/s` · `294/294` API · `97.3%` cap |
+| **`NemoChonk-Nano-95B`** | `sMQA` prefill · `f16` & `MTP` decode | **`+24.9%`** prefill · **`+12.8%`** `f16` · **`+12.3%`** `MTP` | `-36.0%` KV RAM · `16/16` needles |
+| **`Qwen4-35B-A3B-QAT-v2`** | `DSpine` · `196K` prefill · `48K` `MTP` | **`+18.0%`** `DSpine` · **`+15.6%`** `196K` · **`+10.1%`** `48K` | `134.6 tok/s` `48K` · `-33.3%` KV RAM |
+| **`Qwen3.8-Flash-Next`** | `4K`/`18K` auto-spec · `48K` `QSA` prefill | **`+10.4%`** `4K` · **`+4.1%`** `18K` · **`+3.2%`** `48K` | `8.37×` `256d` `QSA` NAX · `-94.9%` sidecar RAM |
+| **`ERNIE-5.5-Flash`** | Auto `DSpark` · `AQ`/`HQ8` `GEMV` | **`+17.2%`** auto · **`+6.25%`** `DSpark` | `5.52×` `FlashIndexer` · `-53%` to `-82%` spills |
+
+### Speed Gains
+
+- **Near-tail prefix cache (`14×`–`21×` warm TTFT, `99.7%` hit):** Retain `64`-aligned `-192` anchors and coalesce lineage snapshots across `Standard`, `Inkling-2`, and `WideResidual`.
+- **AGX `metal-tt` cache (`10.9×` `make lint`):** Cache per-module `metal-tt` stats (`164s -> 15s`) and run GPU parity suites on four workers.
+- **`256d` `QSA` `Polar-LM4` (`8.37×` NAX, `1.20×` MMA):** Accelerate `256d` `QSA` block scores and cut sidecar RAM by `94.9%` (`32.5 B/tok`).
+- **`8`-head `FlashIndexer` (`5.52×` `mla.score_select`):** Score `Polar-LM4` keys in two passes and use direct `2 KiB` `SHVQ3` NAX LUTs (`+3.5%` `16K` prefill).
+- **`B=2..8` packed spec (`+224%` `27B` `x2`, `+76.4%` `DF2`, `+48.1%` `Glimmer`):** Pack `B × R <= 16` rows into `Tile16` via Beta-Geometric selection.
+- **`GigaChat4` `MLA-DSA` (`3.15×` `64K` prefill, `+13.4%` `48K`):** Enable `ZonoCone-8` NAX, `Polar-LM4` (`-37.7%` KV), `8`-TG `Top-K`, and `1×` SLC flat scan (`3,918 tok/s`).
+- **`Muse-Glimmer` `1M`-cap `LSA` (`+93.1%` decode, `+11.8%` prefill):** Scale `LSA` budgets via smooth `B(N)` and a physics-grounded roofline crossover (`53.8–78.8 tok/s`).
+- **`DeepSeek-V4.1` cold-MoE prefill (`1.82×` prefill, `+27.9%` HCA):** Select `2,048`-row cold chunks, add `4`-SG wide `mHC` norms, and add `Polar-LM4` `HCA` (`454.1 tok/s`, `-33.0%` KV).
+- **`Hy4.1-flash` `DFly2.1` (`+53.2%` decode, `-84.5%` KV):** Add `Polar-LM4` `MLA-DSA`, Split-K `DFly2.1`, and `16`-split `SWA` `MLA` (`35.67 tok/s`, `+10.9%` prefill).
+- **Unified auto-speculation (`+42.5%` `Muse-Glimmer`, `+20.2%` `Qwen3.8-27B`, `+17.2%` `ERNIE-5.5`):** Auto-select dense `DFlash-2`, bundled `DSpark`, and heavy-MoE `DFlash-2` with safe UMA step-down.
+- **`Inkling-2-Mini` `DSpark` & `SinkRel` (`+38.4%` `1M`-cap `4K`, `+18.4%` stochastic):** Vectorize `DSpark` split-KV, bucket `SinkRel` spans, and enable GPU stochastic verify (`96.4 tok/s`).
+- **`DSpine-b16` & `hd256`/`T=4..8` `VerifyNAX` (`+27.5%` `27B`, `+24.0%` `Glimmer d=7`):** Unlock `isFlatDense16`, `hd256` dense `VerifyNAX` (`T >= 5`), and sparse `VerifyNAX` (`T >= 4`).
+- **`NemoChonk-Nano-95B` `sMQA` (`+24.9%` prefill, `+12.8%` `f16` decode):** Add `Polar-LM4` `sMQA` (`-36.0%` KV), vectorize `WideResidual` norms, and seed `GatedRMSNorm` `MTP`.
+- **Stochastic `DFlash-2` overlap (`+22.0%` `Glimmer` `66K`, `+8.6%` `27B` `4K`):** Skip duplicate argmax, overlap stream commits, and read `8,192`-bit threadgroup Bloom masks.
+- **`Qwen4-35B-A3B-QAT-v2` (`+18.0%` `DSpine`, `+15.6%` `196K` prefill, `+10.1%` `48K` `MTP`):** Add `16K` `indexK` rings (`-33.3%` KV), `Polar-LM4` NAX, `1`-CB fusion, and saturation-gated `FMSA-2`.
+- **`ERNIE-5.5` & `FC 250` NAX (`+6.25%` `DSpark`, `-53%` to `-82%` spills):** Add `1×` `AQ`/`HQ8` GEMV, inline `MultiMax` argmax, and `FC 250` NAX.
+
+### Added
+
+- **Universal `25/25` causal-family `MZF-KV` (`--mzf-mode`):** Expose `QWMZFPolicy` (`auto`, `polar_nax`, `full`, `off`) across CLI, WebUI, and `Qwegn.app` with `0 B`-spill `M1`–`M4` `MMA` parity.
+- **Dynamic `LSA` & unified sparse roofline:** Replace static thresholds with smooth `B(N)` budgets and physics-grounded `QWLSAConfig+Roofline` and `QWIndexerCoarseRoofline` crossovers.
+- **`occ-ai/OCC-4B` model support:** Add template-default `<think>` control, packer `chat_template` sync, and rotated `F16` `MTP` head support.
+- **Inline effort-gated rank-1 adapters:** Add `qwg_rank1_add_f16`, `QWP1` `rank1_adapter` provenance, cache-salt isolation, `--adapter-scale`, and `attach_rank1_adapter.py`.
+- **On-demand `QWServer` vision (`0 B` idle):** Load VLM towers per multimodal turn with LRU eviction, HTTP `507` guards, and `vision_available`/`vision_resident` metadata.
+- **One-command `qwg run` auto-pull & `--stats-format`:** Auto-pull absent `org/repo` packs in `qwg run`/`repl`, resume `.part` blobs, and format stats as `text`, `json`, or `markdown`.
+- **`WideResidual` `"QWGWRC01"` standalone `.qwcache`:** Add disk `.qwcache` write and mount support for `WideResidual` with `(kvModeRaw, mzfPolar)` isolation.
+
+### Minor Fixes and Improvements
+
+- **Runtime, memory & multi-chip fixes:** Cut HyperStream prefill scratch (`-1.65 GiB`), fix packed-scratch eviction and `M1`–`M4` sparse verify, and align `Inkling-2` admission and GPU turns.
+- **Cache, drafter & WebUI polish:** Protect near-tail cache ancestors, allow Cold SSD beside Memory Packs, auto-sync `mtpDrafts`, polish full-bleed WebUI settings, and break `<think>` loops.
+- **Build, ABI & test matrices:** Use POSIX `0o600` journals, pass Xcode `26.6` ABI and `250 ms` checks, and add `6`-chip and `M=2..8` parity tests.
 
 ## [0.57.1] - 2026-12-26
 

@@ -17,12 +17,12 @@ run_gate() {
   fi
 }
 
-echo "== build (swift + metallib)"
+echo "== build (swift + tests + metallib)"
 QW_METALLIB_PRIMARY_ONLY=0 ./Scripts/build_metallib.sh > "$CI_TMP_DIR/metallib.log" 2>&1 &
 METALLIB_PID=$!
 
 set +e
-swift build > "$CI_TMP_DIR/build.log" 2>&1
+swift build --build-tests > "$CI_TMP_DIR/build.log" 2>&1
 bstatus=$?
 set -e
 if [ "$bstatus" -ne 0 ]; then
@@ -80,7 +80,7 @@ fi
 
 echo "== test (parallel host/CPU/UI suites)"
 set +e
-swift test --parallel \
+swift test --skip-build --parallel \
   --filter QWCoreTests \
   --filter QWQuantTests \
   --filter QWTokenTests \
@@ -101,17 +101,18 @@ tail -5 "$CI_TMP_DIR/test_parallel.log"
 if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
   echo "skipping bare-metal Metal & golden suites on GitHub Actions CI"
 else
-  echo "== test (serial GPU/Metal suites)"
+  GPU_WORKERS="${QW_GPU_TEST_WORKERS:-4}"
+  echo "== test (bounded-parallel GPU/Metal parity suites, workers=${GPU_WORKERS})"
   set +e
-  swift test --no-parallel \
-    --filter QWAllocTests \
+  swift test --skip-build --parallel --num-workers "$GPU_WORKERS" \
+    --skip QWMemorySemanticVaultTests \
+    --skip testVaultV2RecallLazyDiskLoadingPerformance \
     --filter QWAttnTests \
     --filter QWEngineTests \
     --filter QWFlashNextMetalTests \
     --filter QWFlashNextTests \
     --filter QWGDNTests \
     --filter QWGEMMTests \
-    --filter QWHALTests \
     --filter QWHeadTests \
     --filter QWKVTests \
     --filter QWLoadTests \
@@ -120,12 +121,25 @@ else
     --filter QWMTPTests \
     --filter QWNormTests \
     --filter QWRopeTests \
-    --filter QWStateTests \
+    > "$CI_TMP_DIR/test_gpu_parallel.log" 2>&1
+  tstatus=$?
+  set -e
+  if [ "$tstatus" -ne 0 ]; then
+    echo "FAIL: swift test (bounded-parallel GPU) exit $tstatus"
+    cat "$CI_TMP_DIR/test_gpu_parallel.log"
+    exit "$tstatus"
+  fi
+  tail -5 "$CI_TMP_DIR/test_gpu_parallel.log"
+
+  echo "== test (serial GPU fault/arena/latency isolation tail)"
+  set +e
+  swift test --skip-build --no-parallel \
+    --filter "QWHALTests|QWAllocTests|QWStateTests|QWMemorySemanticVaultTests|testVaultV2RecallLazyDiskLoadingPerformance" \
     > "$CI_TMP_DIR/test_serial.log" 2>&1
   tstatus=$?
   set -e
   if [ "$tstatus" -ne 0 ]; then
-    echo "FAIL: swift test (serial GPU) exit $tstatus"
+    echo "FAIL: swift test (serial GPU tail) exit $tstatus"
     cat "$CI_TMP_DIR/test_serial.log"
     exit "$tstatus"
   fi
@@ -137,17 +151,17 @@ echo "== cli smoke"
 ./.build/debug/qwg inspect Tests/QWQuantTests/fixtures/selfpack.qwp --dequant w_test --out "$CI_TMP_DIR/ci_dq.npy" | grep -q wrote || { echo "FAIL: dequant smoke"; exit 1; }
 
 echo "== phase 2: release builds & ABI gates"
+set +e
+swift build -c release > "$CI_TMP_DIR/all_release.log" 2>&1
+bstatus=$?
+set -e
+if [ "$bstatus" -ne 0 ]; then
+  echo "FAIL: swift build -c release exit $bstatus"
+  cat "$CI_TMP_DIR/all_release.log"
+  exit "$bstatus"
+fi
+tail -1 "$CI_TMP_DIR/all_release.log"
 for prod in qwg-bench-kernels qwg qwg-menu qwg-smc-helper; do
-  set +e
-  swift build -c release --product "$prod" > "$CI_TMP_DIR/${prod}_release.log" 2>&1
-  bstatus=$?
-  set -e
-  if [ "$bstatus" -ne 0 ]; then
-    echo "FAIL: swift build $prod release exit $bstatus"
-    cat "$CI_TMP_DIR/${prod}_release.log"
-    exit "$bstatus"
-  fi
-  tail -1 "$CI_TMP_DIR/${prod}_release.log"
   python3 Scripts/check_swifterror_abi.py "./.build/release/$prod" || { echo "FAIL: swifterror ABI gate ($prod)"; exit 1; }
 done
 

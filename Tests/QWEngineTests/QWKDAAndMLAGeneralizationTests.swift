@@ -331,8 +331,17 @@ final class QWKDAAndMLAGeneralizationTests: XCTestCase {
             XCTAssertNil(cbP.error)
 
             let kPeTail = op.layers[0].kPeCache!
-            let kPeSnap = readF16(kPeTail.slice(byteOffset: 3040 * op.ropeDim * 2, count: op.ropeDim, dtype: .f16),
+            let kPeSnap: [Float]
+            if op.mzfMode.usesPolarSidecars {
+                let basePtr = op.region.pointer.advanced(by: kPeTail.offset)
+                let i8Ptr = basePtr.advanced(by: 3040 * op.ropeDim).assumingMemoryBound(to: Int8.self)
+                let scBits = basePtr.advanced(by: op.layers[0].kPePolarScaleByteOff + 3040 * 2).assumingMemoryBound(to: UInt16.self)[0]
+                let sc = Float(Float16(bitPattern: scBits))
+                kPeSnap = (0..<op.ropeDim).map { Float(i8Ptr[$0]) * sc }
+            } else {
+                kPeSnap = readF16(kPeTail.slice(byteOffset: 3040 * op.ropeDim * 2, count: op.ropeDim, dtype: .f16),
                                   count: op.ropeDim)
+            }
 
             let decodeOut = tv(makeF16Buf(hal.device, [Float](repeating: 0, count: geo.qHeads * geo.vHeadDim)),
                                geo.qHeads * geo.vHeadDim, .f16)

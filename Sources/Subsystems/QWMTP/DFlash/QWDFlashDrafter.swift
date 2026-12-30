@@ -696,7 +696,7 @@ public final class QWDFlashDrafter: @unchecked Sendable {
     public func readDraftTop1Probabilities(count: Int, into out: inout [Float]) {
         out.removeAll(keepingCapacity: true)
         let topK = max(1, min(16, config.selectorTopK))
-        let softcap = config.finalLogitSoftcapping
+        let softcap = effectiveRefineSoftcap
         if let bs = dspineScratch {
             let maxRows = min(bs.refineTable.shape.elementCount / 256, candidatesOut.shape.elementCount / 16)
             let n = min(max(0, count), min(maxRows, draftTokensOut.shape.elementCount))
@@ -725,7 +725,8 @@ public final class QWDFlashDrafter: @unchecked Sendable {
                         QWMoECostDraftPolicy.top1ProbabilityFromTopKLogits(
                             tBase.advanced(by: (r * 16 + senderIdx) * 16),
                             count: validCount,
-                            softcap: softcap
+                            softcap: softcap,
+                            logitScale: config.logitOutputMultiplier
                         )
                     )
                     let emitted = dBase[r]
@@ -746,13 +747,14 @@ public final class QWDFlashDrafter: @unchecked Sendable {
         let base = buf.contents()
             .advanced(by: unaryOut.region.base + unaryOut.offset)
             .assumingMemoryBound(to: Float.self)
+        let unarySoftcap: Float = (config.selectorSoftcapMode == .none) ? 0.0 : softcap
         withExtendedLifetime(buf) {
             for r in 0..<n {
                 out.append(
                     QWMoECostDraftPolicy.top1ProbabilityFromTopKLogits(
                         base.advanced(by: r * 16),
                         count: topK,
-                        softcap: softcap
+                        softcap: unarySoftcap
                     )
                 )
             }

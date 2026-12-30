@@ -12,6 +12,7 @@ public final class QWAsyncColdWriteController: @unchecked Sendable {
     private let lock = NSLock()
     private var inFlightCount = 0
     private var inFlightBytes = 0
+    private var inFlightTokenCounts: [Int: Int] = [:]
     private var closed = false
 
     public init() {}
@@ -31,7 +32,16 @@ public final class QWAsyncColdWriteController: @unchecked Sendable {
         group.wait()
     }
 
-    public func reserve(bytes: Int) -> Bool {
+    public func hasInFlightWrite(longerThan minExclusive: Int, upTo maxInclusive: Int) -> Bool {
+        lock.withLock {
+            for (tokCount, count) in inFlightTokenCounts where count > 0 {
+                if tokCount > minExclusive && tokCount <= maxInclusive { return true }
+            }
+            return false
+        }
+    }
+
+    public func reserve(bytes: Int, tokenCount: Int = 0) -> Bool {
         lock.withLock {
             guard !closed, bytes >= 0,
                   inFlightCount < Self.maxInFlightCount,
@@ -40,22 +50,29 @@ public final class QWAsyncColdWriteController: @unchecked Sendable {
             }
             inFlightCount += 1
             inFlightBytes += bytes
+            if tokenCount > 0 {
+                inFlightTokenCounts[tokenCount, default: 0] += 1
+            }
             group.enter()
             return true
         }
     }
 
-    public func cancelReservation(bytes: Int) {
+    public func cancelReservation(bytes: Int, tokenCount: Int = 0) {
         lock.withLock {
             inFlightCount -= 1
             inFlightBytes -= bytes
+            if tokenCount > 0, let cur = inFlightTokenCounts[tokenCount] {
+                if cur <= 1 { inFlightTokenCounts.removeValue(forKey: tokenCount) }
+                else { inFlightTokenCounts[tokenCount] = cur - 1 }
+            }
         }
         group.leave()
     }
 
-    public func submitReserved(bytes: Int, work: @escaping @Sendable () -> Void) {
+    public func submitReserved(bytes: Int, tokenCount: Int = 0, work: @escaping @Sendable () -> Void) {
         queue.async { [self] in
-            defer { cancelReservation(bytes: bytes) }
+            defer { cancelReservation(bytes: bytes, tokenCount: tokenCount) }
             work()
         }
     }
@@ -315,6 +332,7 @@ public enum QWTwoTierPrefixCache {
         rootHash: UInt64,
         history: [Int64],
         isSharedBase: Bool,
+        allowSameTurnTailBase: Bool = true,
         matchesPrefix: (Key, Int) -> Bool
     ) -> Bool {
         let slot: Int? = isSharedBase ? nil : store.resolveSlot(
@@ -322,7 +340,8 @@ public enum QWTwoTierPrefixCache {
         )
         if let slot, tokenCount >= store.rootPrefixTokenCount {
             store.prepareSlotForStore(
-                slot: slot, history: history, incomingBytes: charge, isPrefixEntry: matchesPrefix
+                slot: slot, history: history, incomingBytes: charge,
+                allowSameTurnTailBase: allowSameTurnTailBase, isPrefixEntry: matchesPrefix
             )
         }
         return store.store(
@@ -338,14 +357,16 @@ public enum QWTwoTierPrefixCache {
         )
     }
 
+    /// Allows non-shared-base entries to spill to Cold SSD even when a shared Memory Pack is pinned in Warm RAM.
     public static func shouldSpillToCold(
         isSharedBase: Bool,
-        warmHasSharedBase: Bool,
+        warmHasSharedBase: Bool = false,
         ssdByteLimit: Int,
         entryBytes: Int,
         maxSpillBytes: Int
     ) -> Bool {
-        !isSharedBase && !warmHasSharedBase
+        _ = warmHasSharedBase
+        return !isSharedBase
             && ssdByteLimit > 0
             && entryBytes >= 0
             && entryBytes <= ssdByteLimit
@@ -354,6 +375,18 @@ public enum QWTwoTierPrefixCache {
 
     public static func incrementalCharge(fullBytes: Int, sharedBaseBytes: Int) -> Int {
         max(0, fullBytes - max(0, sharedBaseBytes))
+    }
+
+    /// Planned intermediate retain offsets split into persistent branch/near-tail anchors and
+    /// ephemeral mid-prefill periodic checkpoints (coalesced once the full prompt finishes).
+    public struct RetainPlan: Sendable, Equatable {
+        public let points: [Int]
+        public let periodicPoints: Set<Int>
+
+        public init(points: [Int], periodicPoints: Set<Int>) {
+            self.points = points
+            self.periodicPoints = periodicPoints
+        }
     }
 
     /// Computes a `minStride`-aligned periodic checkpoint stride bounded to at most `maxCheckpoints` per prompt.
@@ -365,6 +398,110 @@ public enum QWTwoTierPrefixCache {
         guard uncachedTokens > 0, maxCheckpoints > 0, minStride > 0 else { return minStride }
         let raw = max(minStride, uncachedTokens / maxCheckpoints)
         return ((raw + minStride - 1) / minStride) * minStride
+    }
+
+    /// Computes a warm-budget-aware periodic stride (`0` when warm RAM cannot hold `fullBytes + 2 * stateBytes`
+    /// or `uncachedTokens < 8192`), capping periodic snapshots to `<= 30%` of `warmByteLimit`.
+    public static func budgetedPeriodicInterval(
+        uncachedTokens: Int,
+        stateBytes: Int,
+        fullBytes: Int,
+        warmByteLimit: Int,
+        maxCheckpoints: Int = 4,
+        minStride: Int = 4096
+    ) -> Int {
+        guard uncachedTokens >= 8192, warmByteLimit > 0, stateBytes > 0,
+              warmByteLimit >= fullBytes + 2 * stateBytes else {
+            return 0
+        }
+        let maxByBudget = max(1, min(maxCheckpoints, (warmByteLimit * 3 / 10) / max(1, stateBytes)))
+        return boundedPeriodicInterval(
+            uncachedTokens: uncachedTokens,
+            maxCheckpoints: maxByBudget,
+            minStride: minStride
+        )
+    }
+
+    /// Plans one 64-aligned near-tail checkpoint (`~192..255` tokens before `firstVis`) so shared-document
+    /// follow-up queries with a different trailing instruction avoid re-prefilling long unchanged prefixes.
+    public static func planNearTailCheckpoint(
+        matchedTokens: Int,
+        firstVisualTokenOffset: Int,
+        promptCount: Int,
+        existingPoints: [Int]
+    ) -> Int? {
+        let firstVis = min(promptCount, max(0, firstVisualTokenOffset))
+        guard firstVis >= 1024, firstVis - matchedTokens >= 512 else { return nil }
+        let tailLow = firstVis - 384
+        let tailHigh = firstVis - 128
+        if existingPoints.contains(where: { $0 >= tailLow && $0 <= tailHigh }) { return nil }
+        let anchor = ((firstVis - 192) / 64) * 64
+        guard anchor >= 128, anchor > matchedTokens + 64, anchor <= tailHigh, anchor < promptCount else {
+            return nil
+        }
+        return anchor
+    }
+
+    /// Computes intermediate prompt retain points and tags ephemeral mid-prefill periodic checkpoints
+    /// separately from persistent branch/wave/near-tail anchors so completed prompts can coalesce them.
+    public static func planRetainPoints(
+        explicitRetainLength: Int?,
+        matchedTokens: Int,
+        firstVisualTokenOffset: Int,
+        promptCount: Int,
+        sharedBranchPrefixLength: Int?,
+        commonWavePrefixLength: Int? = nil,
+        periodicCheckpointInterval: Int = 0,
+        includeTrailingAutoRetain: Bool = true,
+        includeNearTailCheckpoint: Bool = false
+    ) -> RetainPlan {
+        let baseAnchors = computeRetainPoints(
+            explicitRetainLength: explicitRetainLength,
+            matchedTokens: matchedTokens,
+            firstVisualTokenOffset: firstVisualTokenOffset,
+            promptCount: promptCount,
+            sharedBranchPrefixLength: sharedBranchPrefixLength,
+            commonWavePrefixLength: commonWavePrefixLength,
+            periodicCheckpointInterval: 0,
+            includeTrailingAutoRetain: includeTrailingAutoRetain
+        )
+        let firstVis = min(promptCount, max(0, firstVisualTokenOffset))
+        var mergedSet = Set(baseAnchors)
+        var periodicSet: Set<Int> = []
+        if periodicCheckpointInterval > 0 {
+            let periodicCeiling = firstVis - 128
+            var pos = ((matchedTokens / periodicCheckpointInterval) + 1) * periodicCheckpointInterval
+            while pos <= periodicCeiling {
+                if pos > matchedTokens && pos < promptCount && !mergedSet.contains(pos) {
+                    mergedSet.insert(pos)
+                    periodicSet.insert(pos)
+                }
+                pos += periodicCheckpointInterval
+            }
+        }
+        if includeNearTailCheckpoint && firstVis == promptCount && firstVis >= 1024 {
+            let tailLow = firstVis - 384
+            let tailHigh = firstVis - 128
+            if !baseAnchors.contains(where: { $0 >= tailLow && $0 <= tailHigh }) {
+                if let promoted = periodicSet.filter({ $0 >= tailLow && $0 <= tailHigh }).max() {
+                    periodicSet.remove(promoted)
+                } else if let nearTail = planNearTailCheckpoint(
+                    matchedTokens: matchedTokens,
+                    firstVisualTokenOffset: firstVis,
+                    promptCount: promptCount,
+                    existingPoints: baseAnchors
+                ) {
+                    mergedSet.insert(nearTail)
+                    periodicSet.remove(nearTail)
+                }
+            }
+            let persistent = mergedSet.subtracting(periodicSet)
+            if !persistent.contains(where: { $0 >= firstVis - 512 && $0 <= firstVis - 64 }),
+               let fallback = periodicSet.filter({ $0 <= firstVis - 64 }).max() {
+                periodicSet.remove(fallback)
+            }
+        }
+        return RetainPlan(points: mergedSet.sorted(), periodicPoints: periodicSet)
     }
 
     /// Computes intermediate prompt prefix checkpoints before visual spans, periodic intervals, and branch forks.

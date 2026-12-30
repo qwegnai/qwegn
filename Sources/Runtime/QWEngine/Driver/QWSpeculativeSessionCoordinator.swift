@@ -20,6 +20,11 @@ final class QWSpeculativeSessionCoordinator: @unchecked Sendable {
 
     private let _mtpDraftProposals = Atomic<Int>(0)
     private let _mtpDraftAccepted = Atomic<Int>(0)
+    private let turnStatsLock = NSLock()
+    private var _lastTurnSpeculativeSummary: String?
+    private var _lastTurnDraftAccepted: Int = 0
+    private var _lastTurnDraftProposals: Int = 0
+    private var _hasRecordedTurn: Bool = false
 
     var mtpDraftProposals: Int {
         get { _mtpDraftProposals.load(ordering: .acquiring) }
@@ -29,6 +34,32 @@ final class QWSpeculativeSessionCoordinator: @unchecked Sendable {
     var mtpDraftAccepted: Int {
         get { _mtpDraftAccepted.load(ordering: .acquiring) }
         set { _mtpDraftAccepted.store(newValue, ordering: .releasing) }
+    }
+
+    var lastTurnSpeculativeSummary: String? {
+        turnStatsLock.withLock { _lastTurnSpeculativeSummary }
+    }
+
+    var lastTurnDraftCounts: (accepted: Int, proposals: Int, recorded: Bool) {
+        turnStatsLock.withLock { (_lastTurnDraftAccepted, _lastTurnDraftProposals, _hasRecordedTurn) }
+    }
+
+    func resetLastTurnSpeculative() {
+        turnStatsLock.withLock {
+            _lastTurnSpeculativeSummary = nil
+            _lastTurnDraftAccepted = 0
+            _lastTurnDraftProposals = 0
+            _hasRecordedTurn = false
+        }
+    }
+
+    func recordLastTurnSpeculative(accepted: Int, proposals: Int, summary: String?) {
+        turnStatsLock.withLock {
+            _lastTurnDraftAccepted = accepted
+            _lastTurnDraftProposals = proposals
+            _lastTurnSpeculativeSummary = summary
+            _hasRecordedTurn = true
+        }
     }
 
     func beginRoundPreparation(collectAdaptiveEntropy: Bool) {

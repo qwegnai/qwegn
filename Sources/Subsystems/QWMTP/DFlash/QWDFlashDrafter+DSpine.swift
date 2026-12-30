@@ -245,7 +245,8 @@ extension QWDFlashDrafter {
         let H = config.hiddenSize
         let I = config.intermediateSize
         if (config.swigluLimit > 0 && draftLogits.bytes >= rows * 2 * I * 2)
-            || (supportsSimdgroupGemm && rows >= 4 && canUseNAXGateUpScratch(rows: rows, h: H, i: I)) {
+            || (supportsSimdgroupGemm && rows >= (hal.caps.isMetal4TensorCapable ? 4 : 9)
+                && canUseNAXGateUpScratch(rows: rows, h: H, i: I)) {
             let guScratch = QWTensorValue(region: draftLogits.region, offset: draftLogits.offset,
                                           shape: QWTensorShape([rows * 2 * I], .f16))
             try encodeQ4Matmul(enc, weight: weight, input: input, output: guScratch, rows: rows)
@@ -288,8 +289,12 @@ extension QWDFlashDrafter {
         var seedLo: UInt32
         var philoxBaseLo: UInt32
         var philoxBaseHi: UInt32
-        var pad0: UInt32
-        var pad1: UInt32
+        var logitScale: Float
+        var softcap: Float
+    }
+
+    var effectiveRefineSoftcap: Float {
+        config.selectorSoftcapMode == .none ? 0.0 : config.finalLogitSoftcapping
     }
 
     func encodeDSpineRefinementTail(
@@ -366,6 +371,9 @@ extension QWDFlashDrafter {
             hTensor.bind(enc, index: 0)
             bs.refineNorm.bind(enc, index: 1)
         case .q4g(let hw):
+            if hw.isSWAR {
+                throw QWDFlashError.state("DSpine refinement does not support SWAR LM head")
+            }
             if hw.isInt8NAX {
                 headMode = 0x2000_0000 | UInt32(hw.bits) | (UInt32(hw.groupSize) << 8)
                 let directBias: Bool? = (hw.isRotated != hal.weightBasis.rotatesActivations) ? hw.isRotated : nil
@@ -427,7 +435,8 @@ extension QWDFlashDrafter {
                 seedLo: UInt32(truncatingIfNeeded: sel.seed),
                 philoxBaseLo: UInt32(truncatingIfNeeded: sel.philoxOffsetBase),
                 philoxBaseHi: UInt32(truncatingIfNeeded: sel.philoxOffsetBase >> 32),
-                pad0: 0, pad1: 0
+                logitScale: config.logitOutputMultiplier,
+                softcap: effectiveRefineSoftcap
             )
             enc.setComputePipelineState(dspinePSO.psoRefineChainStochastic)
             bs.refineTable.bind(enc, index: 0)
@@ -483,6 +492,8 @@ extension QWDFlashDrafter {
         var senderIdx = 0
         var drafts: [Int] = []
         var proposals: [QWMTPGumbelProposal] = []
+        let effScale = Double(config.logitOutputMultiplier)
+        let effCap = Double(effectiveRefineSoftcap)
         for pos in 0..<D {
             let scored: [(id: Int, score: Double)] = withExtendedLifetime((tBuf, cBuf)) {
                 var out: [(id: Int, score: Double)] = []
@@ -491,7 +502,12 @@ extension QWDFlashDrafter {
                 for k in 0..<topK {
                     let cand = Int(cPtr[pos * 16 + k])
                     guard (0..<scoreVocab).contains(cand), cand != 0x7fff_ffff else { continue }
-                    out.append((cand, Double(tablePtr[rowBase + k])))
+                    var score = Double(tablePtr[rowBase + k])
+                    guard score.isFinite else { continue }
+                    if effScale != 1.0 { score *= effScale }
+                    if effCap > 0 { score = effCap * tanh(max(-15.0, min(15.0, score / effCap))) }
+                    guard score.isFinite else { continue }
+                    out.append((cand, score))
                 }
                 return out
             }

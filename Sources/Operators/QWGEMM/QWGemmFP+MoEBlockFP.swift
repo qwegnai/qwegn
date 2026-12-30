@@ -171,6 +171,9 @@ extension QWGemmFP {
         guard hal.caps.supportsSimdgroupMMA else {
             throw QWGemmError.badShape("qwg_moe_nax_gemm_bf16 requires Apple7+ simdgroup or Metal 4 NAX support")
         }
+        guard !clampedReLU2 else {
+            throw QWGemmError.badShape("encodeMoENaxBF16 does not support clampedReLU2")
+        }
         if useNAX {
             precondition(inDtype == .bf16, "BF16 NAX MoE requires .bf16 input activation")
         }

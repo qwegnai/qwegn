@@ -701,4 +701,72 @@ final class QWInkling2WavefrontBatchTests: XCTestCase {
         XCTAssertEqual(try job1.wait().tokens, shortExpected1)
         XCTAssertEqual(try job2.wait().tokens, shortExpected2)
     }
+
+    func testWavefrontSequentialSpeculationGate() {
+        let greedyReq = QWGenerationRequest(prompt: [1, 2, 3, 4], maxNew: 128, sampling: .greedy)
+        let longReq = QWGenerationRequest(prompt: [1, 2, 3, 4], maxNew: 1024, sampling: .greedy)
+        let unseededStoch = QWGenerationRequest(
+            prompt: [1, 2, 3, 4], maxNew: 128,
+            sampling: QWSamplerConfig(temperature: 0.7, topK: 40, topP: 0.9, seed: 1, hasExplicitSeed: false)
+        )
+        let seededStoch = QWGenerationRequest(
+            prompt: [1, 2, 3, 4], maxNew: 128,
+            sampling: QWSamplerConfig(temperature: 0.7, topK: 40, topP: 0.9, seed: 1, hasExplicitSeed: true)
+        )
+        // MoE Inkling-2 geometry: parallel Wavefront B>=2 beats B=1 round-robin speculation.
+        let moeSelector = QWBatchExecutionModeSelector(geometry: QWBatchRooflineGeometry(
+            sharedTrunkBytes: 2.0e9, numExperts: 64, expertsPerTok: 6, perExpertBytes: 220e6,
+            drafterStepBytes: 600e6, lmHeadBytes: 400e6, vocabSize: 131_072, numLayers: 48,
+            dramBandwidthBps: 585e9, drafterKind: .blockDiffusion, maxDrafts: 7
+        ))
+        XCTAssertFalse(QWInkling2Runtime.shouldPreferSequentialSpeculation(
+            activeMtpDrafts: 7, request: greedyReq, effectiveMaxNew: 128, hasDFlash: true, hasDSpark: false,
+            expectedWaveSize: 2, selector: moeSelector
+        ))
+        XCTAssertFalse(QWInkling2Runtime.shouldPreferSequentialSpeculation(
+            activeMtpDrafts: 7, request: unseededStoch, effectiveMaxNew: 128, hasDFlash: true, hasDSpark: false,
+            expectedWaveSize: 4, selector: moeSelector
+        ))
+        // High-accept dense geometry at B=2 where B=1 DFlash beats B=2 non-spec Wavefront selects sequential spec.
+        let denseSelector = QWBatchExecutionModeSelector(geometry: QWBatchRooflineGeometry(
+            sharedTrunkBytes: 16.0e9, numExperts: 0, expertsPerTok: 0, perExpertBytes: 0,
+            drafterStepBytes: 400e6, lmHeadBytes: 400e6, vocabSize: 131_072, numLayers: 48,
+            dramBandwidthBps: 585e9, drafterKind: .blockDiffusion, maxDrafts: 7
+        ))
+        XCTAssertTrue(QWInkling2Runtime.shouldPreferSequentialSpeculation(
+            activeMtpDrafts: 7, request: greedyReq, effectiveMaxNew: 128, hasDFlash: true, hasDSpark: false,
+            expectedWaveSize: 2, selector: denseSelector
+        ))
+        // Seeded stochastic, long generations, and disabled MTP stay Wavefront-eligible regardless of selector.
+        XCTAssertFalse(QWInkling2Runtime.shouldPreferSequentialSpeculation(
+            activeMtpDrafts: 7, request: seededStoch, effectiveMaxNew: 128, hasDFlash: true, hasDSpark: false,
+            expectedWaveSize: 2, selector: denseSelector
+        ))
+        XCTAssertFalse(QWInkling2Runtime.shouldPreferSequentialSpeculation(
+            activeMtpDrafts: 7, request: longReq, effectiveMaxNew: 1024, hasDFlash: true, hasDSpark: false,
+            expectedWaveSize: 2, selector: denseSelector
+        ))
+        XCTAssertFalse(QWInkling2Runtime.shouldPreferSequentialSpeculation(
+            activeMtpDrafts: 0, request: greedyReq, effectiveMaxNew: 128, hasDFlash: true, hasDSpark: true,
+            expectedWaveSize: 2, selector: denseSelector
+        ))
+        XCTAssertTrue(QWInkling2Runtime.shouldPreferSequentialSpeculation(
+            activeMtpDrafts: 4, request: greedyReq, effectiveMaxNew: 128, hasDFlash: false, hasDSpark: true,
+            expectedWaveSize: 2, selector: denseSelector
+        ))
+        // Unseeded stochastic DSpark is supported by GPU stochastic verify (`runFlexibleSpeculativeDecode`);
+        // dense geometry prefers sequential spec while MoE stays on parallel Wavefront.
+        XCTAssertTrue(QWInkling2Runtime.shouldPreferSequentialSpeculation(
+            activeMtpDrafts: 4, request: unseededStoch, effectiveMaxNew: 128, hasDFlash: false, hasDSpark: true,
+            expectedWaveSize: 2, selector: denseSelector
+        ))
+        XCTAssertFalse(QWInkling2Runtime.shouldPreferSequentialSpeculation(
+            activeMtpDrafts: 4, request: unseededStoch, effectiveMaxNew: 128, hasDFlash: false, hasDSpark: true,
+            expectedWaveSize: 2, selector: moeSelector
+        ))
+        XCTAssertFalse(QWInkling2Runtime.shouldPreferSequentialSpeculation(
+            activeMtpDrafts: 4, request: seededStoch, effectiveMaxNew: 128, hasDFlash: false, hasDSpark: true,
+            expectedWaveSize: 2, selector: denseSelector
+        ))
+    }
 }

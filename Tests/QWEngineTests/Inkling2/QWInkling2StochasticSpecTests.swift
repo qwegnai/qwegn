@@ -242,4 +242,78 @@ final class QWInkling2StochasticSpecTests: XCTestCase {
         XCTAssertEqual(dsparkDriver.margin, 0.0)
         XCTAssertNil(dsparkDriver.minProb)
     }
+
+    func testDSparkAdaptivePolicyDeterministicBackoffAndReprobe() throws {
+        let cfgObj: [String: Any] = [
+            "model_type": "inkling2_loop",
+            "eos_token_id": 2,
+            "text_config": [
+                "model_type": "inkling2_loop_text",
+                "hidden_size": 2304,
+                "vocab_size": 200_058,
+                "intermediate_size": 6912,
+                "moe_intermediate_size": 1152,
+                "num_hidden_layers": 24,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "model_max_length": 1_048_576,
+                "rms_norm_eps": 1e-6,
+                "local_layer_ids": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22],
+                "sliding_window_size": 1024,
+                "sconv_kernel_size": 4,
+                "n_layers_per_attn_res_block": 3,
+                "n_routed_experts": 128,
+                "num_experts_per_tok": 8,
+                "loop_config": ["core_start": 6, "core_end": 18, "num_passes": 3, "gate_rank": 64],
+            ] as [String: Any],
+        ]
+        let geo = QWModelGeometry(
+            descriptor: try QWModelDescriptor.decode(configJSON: try JSONSerialization.data(withJSONObject: cfgObj))
+        )
+        let basePolicy = QWMoECostDraftPolicy(
+            geometry: geo, effectiveLayerVisits: 48,
+            denseBits: 4.5, expertBits: 2.85, headBits: 4.5,
+            draftOverheadBytes: 550_000_000.0, denseMaxPairRows: 16, headMaxPairRows: 16,
+            envDisabled: false, fixedWindow: false
+        )
+        // k == 0 pays 0 draftOverheadBytes, so low-survival prose picks 0 while high-survival code picks 3.
+        XCTAssertEqual(basePolicy.optimalDraftCount(draftProbs: [0.40, 0.40, 0.40], minDrafts: 0), 0)
+        XCTAssertEqual(basePolicy.optimalDraftCount(draftProbs: [0.75, 0.75, 0.75], minDrafts: 0), 3)
+
+        var ctrl = QWInkling2Runtime.Ink2DSparkAdaptivePolicy(costPolicy: basePolicy)
+        XCTAssertEqual(ctrl.nextDraftCount(maxDrafts: 3), 3)
+        // Single unlucky miss does NOT trigger cooldown (stays active at d = 2).
+        ctrl.observeRound(verifiedDrafts: 3, accepted: 0, maxDrafts: 3)
+        XCTAssertFalse(ctrl.isCoolingDown)
+        XCTAssertEqual(ctrl.nextDraftCount(maxDrafts: 3), 2)
+        // Second consecutive low-survival round enters 16-step serial cooldown.
+        ctrl.observeRound(verifiedDrafts: 2, accepted: 0, maxDrafts: 3)
+        XCTAssertTrue(ctrl.isCoolingDown)
+        XCTAssertEqual(ctrl.cooldownStepsRemaining, 16)
+        XCTAssertEqual(ctrl.nextDraftCount(maxDrafts: 3), 0)
+
+        for _ in 0..<16 { ctrl.consumeCooldownStep() }
+        XCTAssertFalse(ctrl.isCoolingDown)
+        XCTAssertTrue(ctrl.lastRoundWasReprobe)
+        XCTAssertEqual(ctrl.nextDraftCount(maxDrafts: 3), 3)
+        // Failed re-probe immediately re-enters 16-step cooldown in 1 round.
+        ctrl.observeRound(verifiedDrafts: 3, accepted: 0, maxDrafts: 3)
+        XCTAssertTrue(ctrl.isCoolingDown)
+        // PLD hit clears cooldown immediately.
+        ctrl.clearCooldownForPLD()
+        XCTAssertFalse(ctrl.isCoolingDown)
+
+        // Fixed-window disables backoff completely.
+        let fixedPolicy = QWMoECostDraftPolicy(
+            geometry: geo, effectiveLayerVisits: 48,
+            denseBits: 4.5, expertBits: 2.85, headBits: 4.5,
+            draftOverheadBytes: 550_000_000.0, envDisabled: false, fixedWindow: true
+        )
+        var fixedCtrl = QWInkling2Runtime.Ink2DSparkAdaptivePolicy(costPolicy: fixedPolicy)
+        fixedCtrl.observeRound(verifiedDrafts: 3, accepted: 0, maxDrafts: 3)
+        fixedCtrl.observeRound(verifiedDrafts: 3, accepted: 0, maxDrafts: 3)
+        XCTAssertFalse(fixedCtrl.isCoolingDown)
+        XCTAssertEqual(fixedCtrl.nextDraftCount(maxDrafts: 3), 3)
+    }
 }

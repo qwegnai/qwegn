@@ -489,13 +489,14 @@ final class QWDFlashDiscoveryTests: XCTestCase {
         XCTAssertEqual(fnVarStale.dflashDraftPackPath, dfn.path)
         XCTAssertEqual(fnVarStale.mtpBackend, "variational")
 
-        // Heal unsupported primary model selection cleanly back to variational with empty path.
+        // Heal unsupported primary model selection cleanly back to recommended non-external speculation.
         var llamaStale = QWServerSettings(modelPackPath: llamaPrimary.path, modelName: "Llama-3-8B")
         llamaStale.mtpBackend = "dflash2"
         llamaStale.mtpDrafts = 7
         llamaStale.dflashDraftPackPath = d27.path
         XCTAssertTrue(llamaStale.reconcileStaleDrafterSelection(for: llamaDesc, drafters: drafters))
-        XCTAssertEqual(llamaStale.mtpBackend, "variational")
+        XCTAssertEqual(llamaStale.mtpBackend, "standard")
+        XCTAssertEqual(llamaStale.mtpDraftStrategy, "ngram")
         XCTAssertEqual(llamaStale.dflashDraftPackPath, "")
 
         // Verify QWSettingsManager.effectiveSettings heals stale profile without disturbing strict validation.

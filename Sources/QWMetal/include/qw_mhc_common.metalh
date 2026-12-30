@@ -315,3 +315,141 @@ inline void qwg_mhc_branch_norm(device const float* sBase, device const half* no
         }
     }
 }
+
+// Learned C->1 stream contraction (hc_head) with optional fused RMSNorm + H_32 rotation.
+// Reads mhcStream read-only so NextN/ECHO layers can consume the uncontracted multi-stream residual.
+template <uint C>
+inline void qwg_mhc_exit_head_f16_impl(device const float* mhcStream,
+                                       device const float* headW,
+                                       device const float* headB,
+                                       device const half*  normGamma,
+                                       device half*        outNorm,
+                                       device float*       outRot32,
+                                       uint                hidden,
+                                       float               eps,
+                                       float               preScale,
+                                       uint                flags,
+                                       uint                tg,
+                                       uint                sg,
+                                       uint                lane,
+                                       threadgroup float*  partSS,
+                                       threadgroup float*  partDots,
+                                       threadgroup float*  sPre) {
+    const uint tid = sg * 32u + lane;
+    const uint width = C * hidden;
+    const uint width4 = width >> 2u;
+    device const float* sBase = mhcStream + (size_t)tg * width;
+
+    float ss = 0.0f;
+    float acc[C];
+    #pragma unroll
+    for (uint c = 0u; c < C; ++c) acc[c] = 0.0f;
+    device const float4* sr4 = (device const float4*)sBase;
+    for (uint k4 = tid; k4 < width4; k4 += 256u) {
+        const float4 v = sr4[k4];
+        ss += dot(v, v);
+        #pragma unroll
+        for (uint c = 0u; c < C; ++c) {
+            device const float4* wr4 = (device const float4*)(headW + (size_t)c * width);
+            acc[c] += dot(v, wr4[k4]);
+        }
+    }
+    ss = simd_sum(ss);
+    #pragma unroll
+    for (uint c = 0u; c < C; ++c) acc[c] = simd_sum(acc[c]);
+    if (lane == 0u) {
+        partSS[sg] = ss;
+        #pragma unroll
+        for (uint c = 0u; c < C; ++c) partDots[sg * C + c] = acc[c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float totSS = 0.0f;
+        float tot[C];
+        #pragma unroll
+        for (uint c = 0u; c < C; ++c) tot[c] = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            totSS += partSS[i];
+            #pragma unroll
+            for (uint c = 0u; c < C; ++c) tot[c] += partDots[i * C + c];
+        }
+        const float rstd = rsqrt(totSS / float(width) + eps);
+        const float hcEps = (C == 4u) ? QW_FC_MHC_HC_EPS : 0.0f;
+        #pragma unroll
+        for (uint c = 0u; c < C; ++c) {
+            const float lPre = tot[c] * rstd + headB[c];
+            sPre[c] = (1.0f / (1.0f + exp(-lPre))) * preScale + hcEps;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool applyNorm = (flags & 1u) != 0u;
+    const bool writeRot32 = (flags & 2u) != 0u;
+    float pre[C];
+    #pragma unroll
+    for (uint c = 0u; c < C; ++c) pre[c] = sPre[c];
+    device half* dst16 = outNorm + (size_t)tg * hidden;
+    device float* dst32 = outRot32 + (size_t)tg * hidden;
+    if (!applyNorm) {
+        for (uint h = tid; h < hidden; h += 256u) {
+            float bv = 0.0f;
+            #pragma unroll
+            for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
+            dst16[h] = half(bv);
+            if (writeRot32) dst32[h] = bv;
+        }
+        return;
+    }
+
+    float bss = 0.0f;
+    float regB[16];
+    const bool cached = hidden <= 4096u;
+    if (cached) {
+        #pragma unroll
+        for (uint it = 0u; it < 16u; ++it) {
+            const uint h = it * 256u + tid;
+            float bv = 0.0f;
+            if (h < hidden) {
+                #pragma unroll
+                for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
+                bss = fma(bv, bv, bss);
+            }
+            regB[it] = bv;
+        }
+    } else {
+        for (uint h = tid; h < hidden; h += 256u) {
+            float bv = 0.0f;
+            #pragma unroll
+            for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
+            bss = fma(bv, bv, bss);
+        }
+    }
+    bss = simd_sum(bss);
+    if (lane == 0u) partSS[sg] = bss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float totBSS = 0.0f;
+    for (uint i = 0u; i < 8u; ++i) totBSS += partSS[i];
+    const float rstdOut = rsqrt(totBSS / float(hidden) + eps);
+    if (cached) {
+        #pragma unroll
+        for (uint it = 0u; it < 16u; ++it) {
+            if (it * 256u >= hidden) break;
+            const uint h = it * 256u + tid;
+            float v = qwg_fwht32_lane_f32(regB[it] * rstdOut * (1.0f + (h < hidden ? float(normGamma[h]) : 0.0f)), lane);
+            if (h < hidden) { dst16[h] = half(v); if (writeRot32) dst32[h] = v; }
+        }
+    } else {
+        const uint lim = (hidden + 255u) & ~255u;
+        for (uint b0 = 0u; b0 < lim; b0 += 256u) {
+            const uint h = b0 + tid;
+            float bv = 0.0f;
+            if (h < hidden) {
+                #pragma unroll
+                for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
+            }
+            float v = qwg_fwht32_lane_f32(bv * rstdOut * (1.0f + (h < hidden ? float(normGamma[h]) : 0.0f)), lane);
+            if (h < hidden) { dst16[h] = half(v); if (writeRot32) dst32[h] = v; }
+        }
+    }
+}

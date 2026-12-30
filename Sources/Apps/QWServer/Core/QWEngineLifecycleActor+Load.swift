@@ -131,6 +131,11 @@ extension QWEngineLifecycleActor {
             self.sourceSummary = sourceSummary
         }
 
+        /// True only when `--no-load-vision` explicitly disabled vision on the CLI.
+        public var visionDisabledExplicitly: Bool {
+            !loadVision && sourceSummary["loadVision"] == "cli (--no-load-vision)"
+        }
+
         /// The pack's own name — what is really there, whatever the user
         /// chose to call it.
         public var packName: String {
@@ -167,6 +172,8 @@ extension QWEngineLifecycleActor {
                 mtpQuadraticSeeding: mtpQuadraticSeeding,
                 adaptiveDepth: mtpAdaptiveDepth,
                 entropyThreshold: mtpAdaptiveEntropyThreshold,
+                dflashDraftPackPath: dflashDraftPackPath,
+                dflashSelectorTopK: dflashSelectorTopK,
                 dsparkConfidenceSchedule: dsparkConfidenceSchedule
             )
         }
@@ -312,8 +319,11 @@ extension QWEngineLifecycleActor {
         logger.log(.info, Self.denseNaxSelectionLogMessage(
             temperature: config.temperature, topP: config.topP, topK: config.topK,
             paramsSource: Self.samplingParamsSourceLabel(config.sourceSummary)))
-        logger.log(.info, String(format: "Model (%@) loaded in %.2f seconds.",
-                                 modelBackend.descriptor.architectureDisplayName, loadSec))
+        let reqMZF = config.lsaConfig.mzfMode
+        let effMZF = modelBackend.resolvedMZFMode
+        let mzfLabel = reqMZF == effMZF ? effMZF.rawValue : "\(reqMZF.rawValue)->\(effMZF.rawValue)"
+        logger.log(.info, String(format: "Model (%@) loaded in %.2f seconds (mzf_mode=%@).",
+                                 modelBackend.descriptor.architectureDisplayName, loadSec, mzfLabel))
         if let lt = modelBackend.loadTiming {
             logger.log(.info, lt.summaryLine)
         }
@@ -347,6 +357,109 @@ extension QWEngineLifecycleActor {
     ) {
         self.onImplicitPrimaryLoaded = onImplicitPrimaryLoaded
         self.onImplicitDecisionLoaded = onImplicitDecisionLoaded
+    }
+
+    public static let defaultIdleWarmPrefixTTLSeconds: TimeInterval = 25 * 60
+    private static let idleWarmSweepPollNanoseconds: UInt64 = 60_000_000_000
+
+    static func resolvedIdleWarmPrefixTTLSeconds(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> TimeInterval? {
+        if let raw = environment["QW_WARM_CACHE_IDLE_TTL_SEC"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let parsed = Double(raw) {
+            return parsed > 0 ? parsed : nil
+        }
+        return defaultIdleWarmPrefixTTLSeconds
+    }
+
+    func armIdleWarmSweepTaskIfNeeded() {
+        idleWarmSweepTask?.cancel()
+        guard Self.resolvedIdleWarmPrefixTTLSeconds() != nil else {
+            idleWarmSweepTask = nil
+            return
+        }
+        idleWarmSweepTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: Self.idleWarmSweepPollNanoseconds)
+                guard !Task.isCancelled, let self else { break }
+                _ = await self.sweepIdleWarmPrefixes()
+            }
+        }
+    }
+
+    /// Sweeps idle non-shared-base Warm-RAM prefix entries older than `idleTTL` (spilling to Cold SSD when active).
+    @discardableResult
+    public func sweepIdleWarmPrefixes(
+        now: Date = Date(),
+        idleTTL: TimeInterval? = nil,
+        requireColdTier: Bool = true
+    ) -> Int {
+        guard inFlightRequests == 0, !modelTransitionActive,
+              case .loaded(let loaded) = state else { return 0 }
+        guard let ttl = idleTTL ?? Self.resolvedIdleWarmPrefixTTLSeconds(), ttl > 0 else { return 0 }
+        let beforeCache = loaded.modelBackend.prefixCache
+        if requireColdTier && (beforeCache.ssdLimitBytes ?? 0) <= 0 {
+            return 0
+        }
+        let cutoff = now.addingTimeInterval(-ttl)
+        let evicted = loaded.modelBackend.evictIdleWarmPrefixes(olderThan: cutoff)
+        if evicted > 0 {
+            let afterCache = loaded.modelBackend.prefixCache
+            QWEngineTelemetryRegistry.shared.updateCacheUsage(
+                warmBytes: afterCache.warmBytes,
+                warmLimit: afterCache.isConfigured ? (afterCache.warmLimitBytes ?? 0) : 0,
+                ssdBytes: afterCache.ssdBytes,
+                ssdLimit: afterCache.isConfigured ? (afterCache.ssdLimitBytes ?? 0) : 0
+            )
+        }
+        return evicted
+    }
+
+    /// Lets go of the resident model and reports the measured memory that came back.
+    public func unloadExplicit(waitForInFlight: Bool = true) async throws -> Double? {
+        guard waitForInFlight else {
+            return try await unloadModel(waitForInFlight: false, forReconfigure: false)
+        }
+        return try await withExclusiveTransition {
+            try await self.unloadModel(waitForInFlight: true, forReconfigure: false)
+        }
+    }
+
+    func unloadModel(waitForInFlight: Bool = true, forReconfigure: Bool = false) async throws -> Double? {
+        if !forReconfigure {
+            userUnloadSequence &+= 1
+        }
+        tokenPrefixCache.clear()
+        memoryDeltaCache.invalidate()
+        switch state {
+        case .unloaded:
+            return nil
+        case .loading(let task, let generation):
+            _ = try? await task.value
+            loadGeneration &+= 1
+            switch state {
+            case .loaded:
+                return try await unloadModel(waitForInFlight: waitForInFlight, forReconfigure: forReconfigure)
+            case .failed:
+                finishLoadWaiters(for: generation, result: .failure(QWEngineError.unloading))
+                return nil
+            default:
+                transition(to: .unloaded)
+                finishLoadWaiters(for: generation, result: .failure(QWEngineError.unloading))
+                return nil
+            }
+        case .unloading:
+            throw QWEngineError.unloading
+        case .failed:
+            return nil
+        case .loaded:
+            if waitForInFlight {
+                await waitForInFlightRequests()
+            }
+        }
+        return await releaseResidentModel()
     }
 
     // handleChatCompletion and incremental wire encoding live in QWEngineLifecycleActor+Chat.swift.

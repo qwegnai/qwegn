@@ -14,6 +14,18 @@ static inline float qw_head_softcap(float v, float cap, float logitScale = 1.0f)
     return !(cap > 0.0f) ? scaled : (precise::tanh(clamp(scaled / cap, -15.0f, 15.0f)) * cap);
 }
 
+static inline float qw_head_apply_multimax(float x, constant float* params) {
+    const float r0 = max(params[0] - x, 0.0f);
+    const float r1 = max(x - params[1], 0.0f);
+    const float r2 = max(params[2] - x, 0.0f);
+    const float r3 = max(x - params[3], 0.0f);
+    return x
+        + params[4] * r0
+        + params[5] * r1
+        + params[6] * (r2 * r2)
+        + params[7] * (r3 * r3);
+}
+
 static inline float qw_head_dot4_fma(float4 a, float4 b, float acc) {
     return fma(a.w, b.w, fma(a.z, b.z, fma(a.y, b.y, fma(a.x, b.x, acc))));
 }
@@ -229,7 +241,8 @@ static inline void qw_head_publish_argmax(
         uint row0, uint realN, uint nTG, float softcap,
         device uint* keysHi, device uint* keysLo,
         threadgroup uint* sh, threadgroup uint* sl,
-        uint tg, uint ti, uint tptg, uint mRows = M) {
+        uint tg, uint ti, uint tptg, uint mRows = M,
+        constant float* mmParams = nullptr) {
     const uint simd_id = ti >> 5u;
     const uint lane = ti & 31u;
     const uint simdPerTG = min(8u, max(1u, tptg >> 5u));
@@ -246,10 +259,14 @@ static inline void qw_head_publish_argmax(
                     const uint row = row0 + r;
                     if (row < realN) {
                         const float raw = vals[r][m];
-                        const bool isNonFinite = (as_type<uint>(raw) & 0x7F800000u) == 0x7F800000u;
+                        float cal = qw_head_softcap(raw, softcap);
+                        if (QW_HAS_SOFTCAP && mmParams != nullptr) {
+                            cal = qw_head_apply_multimax(cal, mmParams);
+                        }
+                        const bool isNonFinite = (as_type<uint>(cal) & 0x7F800000u) == 0x7F800000u;
                         const uint kh = isNonFinite
                             ? 0xFFFFFFFFu
-                            : qw_sortable_f32_u32(qw_head_softcap(raw, softcap));
+                            : qw_sortable_f32_u32(cal);
                         const uint kl = isNonFinite ? 0u : ~row;
                         if (r == 0u || kh > bh || (kh == bh && kl > bl)) {
                             bh = kh;
@@ -285,7 +302,8 @@ static inline void qw_head_bf16_argmax_body(
         device const ushort* W, device const ushort* x,
         device uint* keysHi, device uint* keysLo,
         threadgroup uint* sh, threadgroup uint* sl,
-        uint N, uint K, float softcap, uint tg, uint ti, uint tptg) {
+        uint N, uint K, float softcap, uint tg, uint ti, uint tptg,
+        constant float* mmParams = nullptr) {
     const uint realN = DYN_M ? (N & 0x00FFFFFFu) : (N & 0x3FFFFFFFu);
     const uint mRows = DYN_M ? min(M, (N >> 24u) & 0x1Fu) : M;
     const uint simdPerTG = max(1u, tptg >> 5u);
@@ -305,7 +323,7 @@ static inline void qw_head_bf16_argmax_body(
         }
     }
     qw_head_publish_argmax<M, ROWS>(active, vals, row0, realN, nTG, softcap,
-                                    keysHi, keysLo, sh, sl, tg, ti, tptg, mRows);
+                                    keysHi, keysLo, sh, sl, tg, ti, tptg, mRows, mmParams);
 }
 
 template<uint M, uint ROWS>
@@ -445,7 +463,8 @@ static inline void qw_head_f16_argmax_body(
         device const half* W, device const half* x,
         device uint* keysHi, device uint* keysLo,
         threadgroup uint* sh, threadgroup uint* sl,
-        uint N, uint K, float softcap, uint tg, uint ti, uint tptg) {
+        uint N, uint K, float softcap, uint tg, uint ti, uint tptg,
+        constant float* mmParams = nullptr) {
     const uint realN = DYN_M ? (N & 0x00FFFFFFu) : (N & 0x3FFFFFFFu);
     const uint mRows = DYN_M ? min(M, (N >> 24u) & 0x1Fu) : M;
     const uint simdPerTG = max(1u, tptg >> 5u);
@@ -461,7 +480,7 @@ static inline void qw_head_f16_argmax_body(
         qw_head_f16_dot_rows<M, ROWS>(W, x, row0, realN, K, lane, vals, mRows);
     }
     qw_head_publish_argmax<M, ROWS>(active, vals, row0, realN, nTG, softcap,
-                                    keysHi, keysLo, sh, sl, tg, ti, tptg, mRows);
+                                    keysHi, keysLo, sh, sl, tg, ti, tptg, mRows, mmParams);
 }
 
 template<uint M, uint ROWS = 2u, bool DYN_M = false>
@@ -469,7 +488,8 @@ static inline void qw_head_q4g_argmax_body(
         device const Block_HQ4_G32* blocks, device const half* x,
         device uint* keysHi, device uint* keysLo,
         threadgroup uint* sh, threadgroup uint* sl,
-        uint N, uint K, float softcap, uint tg, uint ti, uint tptg) {
+        uint N, uint K, float softcap, uint tg, uint ti, uint tptg,
+        constant float* mmParams = nullptr) {
     const uint realN = DYN_M ? (N & 0x00FFFFFFu) : (N & 0x3FFFFFFFu);
     const uint mRows = DYN_M ? min(M, (N >> 24u) & 0x1Fu) : M;
     const uint simdPerTG = max(1u, tptg >> 5u);
@@ -495,7 +515,7 @@ static inline void qw_head_q4g_argmax_body(
         }
     }
     qw_head_publish_argmax<M, ROWS>(active, vals, row0, realN, nTG, softcap,
-                                    keysHi, keysLo, sh, sl, tg, ti, tptg, mRows);
+                                    keysHi, keysLo, sh, sl, tg, ti, tptg, mRows, mmParams);
 }
 
 #define QW_HEAD_BF16_ENTRY(M, ROWS) \
@@ -521,12 +541,14 @@ kernel void qwg_head_bf16_argmax_m##M( \
         constant uint& N [[buffer(4)]], \
         constant uint& K [[buffer(5)]], \
         constant float& softcap [[buffer(6)]], \
+        constant float* mmParams [[buffer(8), function_constant(QW_FC_HAS_SOFTCAP)]], \
         uint tg [[threadgroup_position_in_grid]], \
         uint ti [[thread_index_in_threadgroup]], \
         uint tptg [[threads_per_threadgroup]]) { \
     threadgroup uint sh[8 * M]; \
     threadgroup uint sl[8 * M]; \
-    qw_head_bf16_argmax_body<M, ROWS>(W, x, keysHi, keysLo, sh, sl, N, K, softcap, tg, ti, tptg); \
+    qw_head_bf16_argmax_body<M, ROWS>(W, x, keysHi, keysLo, sh, sl, N, K, softcap, tg, ti, tptg, \
+                                      QW_HAS_SOFTCAP ? mmParams : nullptr); \
 }
 
 #define QW_HEAD_F16_ARGMAX_ENTRY(M, ROWS) \
@@ -538,12 +560,14 @@ kernel void qwg_head_f16_argmax_m##M( \
         constant uint& N [[buffer(4)]], \
         constant uint& K [[buffer(5)]], \
         constant float& softcap [[buffer(6)]], \
+        constant float* mmParams [[buffer(8), function_constant(QW_FC_HAS_SOFTCAP)]], \
         uint tg [[threadgroup_position_in_grid]], \
         uint ti [[thread_index_in_threadgroup]], \
         uint tptg [[threads_per_threadgroup]]) { \
     threadgroup uint sh[8 * M]; \
     threadgroup uint sl[8 * M]; \
-    qw_head_f16_argmax_body<M, ROWS>(W, x, keysHi, keysLo, sh, sl, N, K, softcap, tg, ti, tptg); \
+    qw_head_f16_argmax_body<M, ROWS>(W, x, keysHi, keysLo, sh, sl, N, K, softcap, tg, ti, tptg, \
+                                     QW_HAS_SOFTCAP ? mmParams : nullptr); \
 }
 
 #define QW_HEAD_Q4G_ARGMAX_ENTRY(M) \
@@ -555,12 +579,14 @@ kernel void qwg_head_q4g_argmax_m##M( \
         constant uint& N [[buffer(4)]], \
         constant uint& K [[buffer(5)]], \
         constant float& softcap [[buffer(6)]], \
+        constant float* mmParams [[buffer(8), function_constant(QW_FC_HAS_SOFTCAP)]], \
         uint tg [[threadgroup_position_in_grid]], \
         uint ti [[thread_index_in_threadgroup]], \
         uint tptg [[threads_per_threadgroup]]) { \
     threadgroup uint sh[8 * M]; \
     threadgroup uint sl[8 * M]; \
-    qw_head_q4g_argmax_body<M>(blocks, x, keysHi, keysLo, sh, sl, N, K, softcap, tg, ti, tptg); \
+    qw_head_q4g_argmax_body<M>(blocks, x, keysHi, keysLo, sh, sl, N, K, softcap, tg, ti, tptg, \
+                               QW_HAS_SOFTCAP ? mmParams : nullptr); \
 }
 
 QW_HEAD_BF16_ENTRY(1, 4u)
@@ -620,12 +646,14 @@ kernel void qwg_head_bf16_argmax_m16(
         constant uint& N [[buffer(4)]],
         constant uint& K [[buffer(5)]],
         constant float& softcap [[buffer(6)]],
+        constant float* mmParams [[buffer(8), function_constant(QW_FC_HAS_SOFTCAP)]],
         uint tg [[threadgroup_position_in_grid]],
         uint ti [[thread_index_in_threadgroup]],
         uint tptg [[threads_per_threadgroup]]) {
     threadgroup uint sh[8 * 16];
     threadgroup uint sl[8 * 16];
-    qw_head_bf16_argmax_body<16u, 2u, true>(W, x, keysHi, keysLo, sh, sl, N, K, softcap, tg, ti, tptg);
+    qw_head_bf16_argmax_body<16u, 2u, true>(W, x, keysHi, keysLo, sh, sl, N, K, softcap, tg, ti, tptg,
+                                            QW_HAS_SOFTCAP ? mmParams : nullptr);
 }
 
 kernel void qwg_head_f16_argmax_m16(
@@ -636,12 +664,14 @@ kernel void qwg_head_f16_argmax_m16(
         constant uint& N [[buffer(4)]],
         constant uint& K [[buffer(5)]],
         constant float& softcap [[buffer(6)]],
+        constant float* mmParams [[buffer(8), function_constant(QW_FC_HAS_SOFTCAP)]],
         uint tg [[threadgroup_position_in_grid]],
         uint ti [[thread_index_in_threadgroup]],
         uint tptg [[threads_per_threadgroup]]) {
     threadgroup uint sh[8 * 16];
     threadgroup uint sl[8 * 16];
-    qw_head_f16_argmax_body<16u, 2u, true>(W, x, keysHi, keysLo, sh, sl, N, K, softcap, tg, ti, tptg);
+    qw_head_f16_argmax_body<16u, 2u, true>(W, x, keysHi, keysLo, sh, sl, N, K, softcap, tg, ti, tptg,
+                                           QW_HAS_SOFTCAP ? mmParams : nullptr);
 }
 
 kernel void qwg_head_q4g_argmax_m16(
@@ -652,12 +682,14 @@ kernel void qwg_head_q4g_argmax_m16(
         constant uint& N [[buffer(4)]],
         constant uint& K [[buffer(5)]],
         constant float& softcap [[buffer(6)]],
+        constant float* mmParams [[buffer(8), function_constant(QW_FC_HAS_SOFTCAP)]],
         uint tg [[threadgroup_position_in_grid]],
         uint ti [[thread_index_in_threadgroup]],
         uint tptg [[threads_per_threadgroup]]) {
     threadgroup uint sh[8 * 16];
     threadgroup uint sl[8 * 16];
-    qw_head_q4g_argmax_body<16u, 1u, true>(blocks, x, keysHi, keysLo, sh, sl, N, K, softcap, tg, ti, tptg);
+    qw_head_q4g_argmax_body<16u, 1u, true>(blocks, x, keysHi, keysLo, sh, sl, N, K, softcap, tg, ti, tptg,
+                                           QW_HAS_SOFTCAP ? mmParams : nullptr);
 }
 
 static inline void qw_head_argmax_batched_fin_body(

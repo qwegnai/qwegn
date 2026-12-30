@@ -71,6 +71,7 @@ public final class QWEngineDriver: @unchecked Sendable {
     var activeConstraint: (constraint: any QWTokenConstraint, sampler: QWSampler)? = nil
     var activeVisualSpans: [QWVisualSpan] = []
     var activeCacheSalt: String? = nil
+    var activeRank1AdapterScale: Float = 0.0
     public var mtpRelaxedMinProb: Double = QWSpeculativeParameters.defaultRelaxedMinProb {
         didSet { _trunkExecutor?.setRelaxedMinProb(mtpRelaxedMinProb) }
     }
@@ -172,8 +173,12 @@ public final class QWEngineDriver: @unchecked Sendable {
     /// backend's numerical identity: a Standard and a Lightening run are
     /// never admitted to each other's cached prefixes, even while the L1
     static func prefixPolicyKey(backend: QWMTPBackend, drafts: Int,
-                                mode: GDNPrefillMode, cacheSalt: String? = nil) -> String {
-        let base = drafts > 0 ? "\(backend.rawValue)+\(mode.rawValue)" : mode.rawValue
+                                mode: GDNPrefillMode, cacheSalt: String? = nil,
+                                mzfPolarSidecars: Bool = false) -> String {
+        var base = drafts > 0 ? "\(backend.rawValue)+\(mode.rawValue)" : mode.rawValue
+        if mzfPolarSidecars {
+            base += "+mzf_polar"
+        }
         if let salt = cacheSalt?.trimmingCharacters(in: .whitespacesAndNewlines), !salt.isEmpty {
             return "\(base)|salt=\(salt)"
         }
@@ -274,6 +279,7 @@ public final class QWEngineDriver: @unchecked Sendable {
                 lsaConfig: lsaConfig, ropeYarnFactor: ropeYarnFactor, mtpDrafts: mtpDrafts,
                 mtpBackend: mtpBackend, dflashDraftPackPath: dflashDraftPackPath,
                 dflashSelectorTopK: dflashSelectorTopK,
+                residentExpertsPerLayer: residentExpertsPerLayer ?? resolvedTuning.residentExpertsPerLayer,
                 prefixCacheDirectory: prefixCacheDirectory ?? prefixCacheConfig?.cacheDirectory,
                 prefixCacheSSDByteLimit: prefixCacheConfig?.ssdByteLimit ?? 0,
                 mtpRelaxedMinProb: mtpRelaxedMinProb
@@ -310,12 +316,15 @@ public final class QWEngineDriver: @unchecked Sendable {
         let tLoad0 = ContinuousClock.now
         let resolvedSessions = maxConcurrentSessions ?? prefixCacheConfig?.maxConcurrentSessions
         let resolvedSlotCount = Self.gdnSlotCount(requestedSessions: resolvedSessions)
+        let subSampledMZF = lsaConfig.hasExplicitBudgetOverride
+            && lsaConfig.alignedBudget < QWLSAConfig.defaultBudget
         let startup = try Self.prepareContainersAndGeometry(
             packPath: packPath, maxTokens: maxTokens, ropeRows: ropeRows, kvMode: kvMode,
             prefillChunkSize: prefillChunkSize, mtpDrafts: mtpDrafts,
             residentExpertsPerLayer: residentExpertsPerLayer, osReserveGiB: osReserveGiB,
-            cfg: cfg, baseTuning: tuning, requestedSessions: resolvedSessions)
-        let resolvedCfg = startup.cfg
+            cfg: cfg, baseTuning: tuning, requestedSessions: resolvedSessions,
+            lsaConfig: lsaConfig, mzfMode: lsaConfig.mzfMode, subSampledBudget: subSampledMZF)
+        let resolvedCfg = startup.cfg, lsaConfig = startup.effectiveLSAConfig
         let chunkRows = startup.prefillChunkSize
         let geometry = startup.geometry
         let prelimHal = startup.hal
@@ -383,13 +392,16 @@ public final class QWEngineDriver: @unchecked Sendable {
             hal: prelimHal, scanBackend: .hybrid, solveBackend: .scalar,
             normSigmoid: gdnNormSig, gateScale: gdnGateSc, enabled: !gdnL.isEmpty)
 
+        let modelBudget = geometry.indexerBudget > 0 ? geometry.indexerBudget : QWLSAConfig.defaultBudget
+        let exactSubSampled = lsaConfig.budget != QWLSAConfig.defaultBudget && lsaConfig.alignedBudget < modelBudget
         let budget = try Self.planArenaAndBudget(
             geometry: geometry, hal: prelimHal, weightFormat: startup.weightFormat,
             weightFormatDeclineReason: startup.weightFormatDeclineReason, tuning: startup.tuning,
             osReserveGiB: startup.osReserveGiB, prefillChunkSize: chunkRows, maxTokens: maxTokens,
             ropeRows: ropeRows, kvMode: kvMode, attnLayerCount: attnL.count, gdnLayerCount: gdnL.count,
             cfg: resolvedCfg, mtpDrafts: startup.mtpDrafts, mtpWeightDrafts: startup.mtpWeightDrafts,
-            requestedSessions: resolvedSessions, pack: startup.pack)
+            requestedSessions: resolvedSessions, pack: startup.pack,
+            lsaConfig: lsaConfig, mzfMode: lsaConfig.mzfMode, subSampledBudget: exactSubSampled)
         self.capacityPlan = budget.capacityPlan
         self.capacityLogMessage = budget.capacityLogMessage
         let arenaVal = budget.arena
@@ -494,7 +506,7 @@ public final class QWEngineDriver: @unchecked Sendable {
         let dflash: QWDFlashDrafter? = (resolvedCfg.mtpBackend == .dflash2 && startup.mtpDrafts > 0)
             ? try QWDFlashDrafter(geometry: geometry, hal: prelimHal, packPath: resolvedCfg.dflashDraftPackPath,
                                   drafts: startup.mtpDrafts, selectorTopK: resolvedCfg.dflashSelectorTopK,
-                                  sessionSlotCount: min(4, resolvedSlotCount),
+                                  sessionSlotCount: Self.dflashSlotCount(requestedSessions: resolvedSessions),
                                   preopenedPack: earlyPlan.preparedDFlash.pack,
                                   preloadedConfig: earlyPlan.preparedDFlash.config) : nil
         let dspark: QWDSparkDrafter? = (resolvedCfg.mtpBackend == .dspark && startup.mtpDrafts > 0)
@@ -514,10 +526,11 @@ public final class QWEngineDriver: @unchecked Sendable {
             mtpDrafts: startup.mtpDrafts, dflashDrafter: dflash, dsparkDrafter: dspark,
             dflyDrafter: dfly, slotCount: resolvedSlotCount)
 
+        let attnSW = attnL.map { geometry.virtualLayerSlidingWindow($0) }
         let lsaOp = try QWLSAOperator.makeIfEnabled(
             hal: prelimHal, geometry: geometry, lsaConfig: lsaConfig, packPath: packPath,
             pack: startup.pack, safetensors: stContainer, attnLayers: attnL,
-            maxContext: budget.effectiveMaxTokens, maxPrefillChunk: chunkRows)
+            maxContext: budget.effectiveMaxTokens, maxPrefillChunk: chunkRows, layerSlidingWindows: attnSW)
         self.lsaConfig = lsaOp?.config ?? lsaConfig
         let mlaCfg = geometry.mlaConfig
         let mlaYarnOverride = Self.resolveMLAYaRNOverride(
@@ -545,10 +558,10 @@ public final class QWEngineDriver: @unchecked Sendable {
                     ? (decoder.layers[p].attn?.mla?.layerQHeads ?? (mlaCfg?.qHeads ?? geometry.qHeads))
                     : (mlaCfg?.qHeads ?? geometry.qHeads)
             },
-            layerSlidingWindows: attnL.map { geometry.virtualLayerSlidingWindow($0) })
+            layerSlidingWindows: attnSW)
         let mbsaOp = try QWMBSAAttnOperator.makeIfEnabled(
             hal: prelimHal, geometry: geometry, attnLayers: attnL,
-            kvMode: kvMode, maxContext: budget.effectiveMaxTokens, maxPrefillChunk: chunkRows)
+            kvMode: kvMode, maxContext: budget.effectiveMaxTokens, maxPrefillChunk: chunkRows, mzfMode: lsaConfig.mzfMode)
         let hcaOp = try QWHCAAttnOperator.makeIfEnabled(
             hal: prelimHal, geometry: geometry, hcaLayers: hcaL,
             maxContext: budget.effectiveMaxTokens, maxPrefillChunk: chunkRows,
@@ -653,7 +666,7 @@ public final class QWEngineDriver: @unchecked Sendable {
         }
         if tuning.coldEvents, !Self.decodeProfileEnabled, !QWMoEChain.coldTimingProxy,
            hasDynamicMoECache, coldEvents == nil {
-            coldEvents = ColdEventPipeline(device: prelimHal.device)
+            coldEvents = ColdEventPipeline(device: prelimHal.device, promoCapacity: max(64, 8 * max(1, geometry.expertsPerTok)))
         }
         let tRes0 = ContinuousClock.now
         prelimHal.adoptPendingResidency()
@@ -753,35 +766,20 @@ public final class QWEngineDriver: @unchecked Sendable {
     }
 
     init(streamingBox box: StreamingHostBox) {
-        self.geometry = box.geometry
-        self.weightFormat = box.weightFormat
-        self.weightFormatDeclineReason = nil
-        self.hal = box.hal
-        self.hasVisionWeights = false
-        self.ropeRows = box.ropeRows
-        self.standardState = box.standardState
-        self.layerKernels = box.layerKernels
-        self.mtpAdaptiveDepth = false
-        self.mtpAdaptiveEntropyThreshold = 0
-        self.mtpRelaxedMargin = 0
-        self.mtpDraftStrategy = "hybrid"
-        self.mtpQuadraticSeeding = false
-        self.mtpVerifyHeadQ4 = false
-        self.mtpStageProfiling = false
-        self.mtpVerificationProfiling = false
-        self.mtpDrafts = 0
-        self.tuning = .default
-        self.kvMode = box.kvMode
-        self.rawKVMode = String(describing: box.kvMode)
-        self.capacityPlan = box.capacityPlan
-        self.capacityLogMessage = "layer-major streaming host"
-        self.mtpBackend = .standard
-        self.prefillScratchEviction = .auto
-        self.prefillChunkSize = box.prefillChunkSize
-        self.lsaConfig = QWLSAConfig(mode: .off)
-        self.plan = box.plan
-        self.admission.totalSlots = 1
-        self.admission.freeSlots = [box.gdnSlot]
+        self.geometry = box.geometry; self.weightFormat = box.weightFormat
+        self.weightFormatDeclineReason = nil; self.hal = box.hal
+        self.hasVisionWeights = false; self.ropeRows = box.ropeRows
+        self.standardState = box.standardState; self.layerKernels = box.layerKernels
+        self.mtpAdaptiveDepth = false; self.mtpAdaptiveEntropyThreshold = 0
+        self.mtpRelaxedMargin = 0; self.mtpDraftStrategy = "hybrid"
+        self.mtpQuadraticSeeding = false; self.mtpVerifyHeadQ4 = false
+        self.mtpStageProfiling = false; self.mtpVerificationProfiling = false
+        self.mtpDrafts = 0; self.tuning = .default; self.kvMode = box.kvMode
+        self.rawKVMode = String(describing: box.kvMode); self.capacityPlan = box.capacityPlan
+        self.capacityLogMessage = "layer-major streaming host"; self.mtpBackend = .standard
+        self.prefillScratchEviction = .auto; self.prefillChunkSize = box.prefillChunkSize
+        self.lsaConfig = QWLSAConfig(mode: .off); self.plan = box.plan
+        self.admission.totalSlots = 1; self.admission.freeSlots = [box.gdnSlot]
         self._trunkExecutor = nil
         self._trunkExecutor = QWStandardTrunkExecutor(driver: self)
     }

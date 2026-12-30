@@ -66,6 +66,7 @@ public struct ChatCompletionRequest: Codable, Sendable {
     public let cacheSalt: String?
     public let cachePrompt: Bool?
     public let store: Bool?
+    public let adapterScale: Float?
     public var httpHeaders: [String: String]? = nil
     public var lateExtensionTools: [QWJson]? = nil
 
@@ -92,6 +93,7 @@ public struct ChatCompletionRequest: Codable, Sendable {
         case promptCacheKey = "prompt_cache_key"
         case cacheSalt = "cache_salt"
         case cachePrompt = "cache_prompt"
+        case adapterScale = "adapter_scale"
     }
 
     public init(
@@ -129,6 +131,7 @@ public struct ChatCompletionRequest: Codable, Sendable {
         cacheSalt: String? = nil,
         cachePrompt: Bool? = nil,
         store: Bool? = nil,
+        adapterScale: Float? = nil,
         httpHeaders: [String: String]? = nil,
         lateExtensionTools: [QWJson]? = nil
     ) {
@@ -166,6 +169,7 @@ public struct ChatCompletionRequest: Codable, Sendable {
         self.cacheSalt = cacheSalt
         self.cachePrompt = cachePrompt
         self.store = store
+        self.adapterScale = adapterScale
         self.httpHeaders = httpHeaders
         self.lateExtensionTools = lateExtensionTools
     }
@@ -204,6 +208,7 @@ public struct ChatCompletionRequest: Codable, Sendable {
         self.cacheSalt = try container.decodeIfPresent(String.self, forKey: .cacheSalt)
         self.cachePrompt = try container.decodeIfPresent(Bool.self, forKey: .cachePrompt)
         self.store = try container.decodeIfPresent(Bool.self, forKey: .store)
+        self.adapterScale = try container.decodeIfPresent(Float.self, forKey: .adapterScale)
         self.metadata = try QWSchemaMetadataCoercion.decodeOptionalMetadata(from: container, forKey: .metadata)
         self.stop = try QWSchemaMetadataCoercion.decodeOptionalStop(from: container, forKey: .stop)
     }
@@ -244,6 +249,7 @@ public struct ChatCompletionRequest: Codable, Sendable {
         try container.encodeIfPresent(cacheSalt, forKey: .cacheSalt)
         try container.encodeIfPresent(cachePrompt, forKey: .cachePrompt)
         try container.encodeIfPresent(store, forKey: .store)
+        try container.encodeIfPresent(adapterScale, forKey: .adapterScale)
     }
 
     public func validateMetadata() throws {

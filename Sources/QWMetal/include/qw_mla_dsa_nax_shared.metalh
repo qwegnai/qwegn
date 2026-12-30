@@ -121,15 +121,17 @@ METAL_FUNC void qw_mla_dsa_nax_shared_attend(
         }
     }
 
-    const bool hasRopeSlice = (p.ropeDim > 0u) && (sg_d * 32u < p.ropeDim);
+    const uint ropeDim = qw_mla_dsa_rope_dim(p);
+    const uint kPePolarOff = qw_mla_dsa_kpe_polar_scale_off(p);
+    const bool hasRopeSlice = (ropeDim > 0u) && (sg_d * 32u < ropeDim);
     mla_hfrag qrf[2] = {mla_hfrag(0.0h), mla_hfrag(0.0h)};
     if (hasRopeSlice) {
         device const half* qr0 = mlaQFull + (size_t)t * p.qFullStride + p.qRopeOffset
-                                 + (size_t)(h0 + uint(sm)) * p.ropeDim + sg_d * 32u + uint(sn);
+                                 + (size_t)(h0 + uint(sm)) * ropeDim + sg_d * 32u + uint(sn);
         STEEL_PRAGMA_UNROLL
         for (short i = 0; i < 2; i++) {
-            const half4 v0 = *(device const half4*)(qr0 + (size_t)i * 8u * p.ropeDim);
-            const half4 v1 = *(device const half4*)(qr0 + (size_t)i * 8u * p.ropeDim + 16);
+            const half4 v0 = *(device const half4*)(qr0 + (size_t)i * 8u * ropeDim);
+            const half4 v1 = *(device const half4*)(qr0 + (size_t)i * 8u * ropeDim + 16);
             STEEL_PRAGMA_UNROLL
             for (short j = 0; j < 4; j++) {
                 qrf[0][i * 4 + j] = v0[j];
@@ -143,7 +145,7 @@ METAL_FUNC void qw_mla_dsa_nax_shared_attend(
     for (short d = 0; d < 8; d++) oacc[d] = mla_ffrag(0.0f);
     float mrow[2] = {-1e30f, -1e30f};
     float lrow[2] = {0.0f, 0.0f};
-    if (p.hasSink != 0u) {
+    if (qw_mla_dsa_has_sink(p)) {
         STEEL_PRAGMA_UNROLL
         for (short i = 0; i < 2; i++) {
             const float sk = attnSink[h0 + uint(sm + i * 8)] * 1.4426950408889634f;
@@ -177,14 +179,14 @@ METAL_FUNC void qw_mla_dsa_nax_shared_attend(
         if (s0 > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
 
         mla_ffrag s = mla_ffrag(0.0f);
-        if (p.ropeDim > 0u) {
-            if (rCol < p.ropeDim) {
+        if (ropeDim > 0u) {
+            if (rCol < ropeDim) {
                 STEEL_PRAGMA_UNROLL
                 for (uint pass = 0u; pass < nPasses; ++pass) {
                     const uint kRow = pass * kRowsPerPass + rowOff;
                     const uint kpIdx = (p.kPeRingMask != 0u) ? (tokJ[pass] & p.kPeRingMask) : tokJ[pass];
                     *(threadgroup half4*)(tgMem.shKpe + kRow * MLA_DSA_SH_RPAD + rCol) = validSlot[pass]
-                        ? *(device const half4*)(kPeCache + (size_t)kpIdx * p.ropeDim + rCol)
+                        ? qw_mla_dsa_load_kpe_half4(kPeCache, kpIdx, ropeDim, rCol, kPePolarOff)
                         : half4(0.0h);
                 }
             }
@@ -317,10 +319,14 @@ METAL_FUNC void qw_mla_dsa_nax_shared_attend(
         }
     }
 
+    const uint nearMLOff = qw_mla_dsa_near_ml_byte_off(p);
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < 2; i++) {
         const float inv = (lrow[i] > 0.0f) ? (1.0f / lrow[i]) : 0.0f;
         const size_t rowIdx = (size_t)t * p.qHeads + h0 + uint(sm + i * 8);
+        if (nearMLOff != 0u && sg_d == 0u && sn == 0) {
+            ((device float2*)((device uchar*)uLatOut + nearMLOff))[rowIdx] = float2(mrow[i], lrow[i]);
+        }
         device half* dst = uLatOut + rowIdx * MLA_NAX_RANK + sg_d * MLA_NAX_DSG + uint(sn);
         STEEL_PRAGMA_UNROLL
         for (short d = 0; d < 8; d++) {

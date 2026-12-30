@@ -158,27 +158,65 @@ final class QWSlotPinnedLRUStoreReconfigureTests: XCTestCase {
         XCTAssertEqual(observedOutsideLock, ["a", "c", "b"])
     }
 
-    func testMakeRoomPreservesBranchCheckpointsWhenFullSlotEvictionIsRequired() {
+    func testMakeRoomEvictsBranchCheckpointsIncrementallyBeforeActiveSlots() {
         let store = QWSlotPinnedLRUStore<String, Int>(byteLimit: 3880, entryLimit: 32, maxSlots: 4, rootPrefixTokenCount: 4)
         XCTAssertTrue(store.store(key: "slot0", value: 1, charge: 1450, tokenCount: 97_487, slot: 0, history: Array(0..<10)))
         for idx in 1...5 {
             XCTAssertTrue(store.store(
-                key: "anchor-\(idx)", value: 10 + idx, charge: 11, tokenCount: 20_000 * idx,
+                key: "anchor-\(idx)", value: 10 + idx, charge: 74, tokenCount: 20_000 * idx,
                 slot: nil, isBranchCheckpoint: true
             ))
         }
         XCTAssertTrue(store.store(key: "slot1", value: 2, charge: 1450, tokenCount: 97_501, slot: 1, history: Array(100..<110)))
-        XCTAssertEqual(store.chargedBytes, 2955)
+        XCTAssertEqual(store.chargedBytes, 3270)
 
-        // Incoming 1450 needs 525 bytes; all 5 anchors total 55 bytes, so Pass 1b skips them and Pass 2 evicts slot0.
+        // Incoming 1450 needs 840 bytes; Pass 2 incrementally evicts all 5 stale branch checkpoints (370 B)
+        // before Pass 3 evicts slot0, leaving zero stale branch clutter alongside surviving slot1 and slot2.
         XCTAssertTrue(store.store(key: "slot2", value: 3, charge: 1450, tokenCount: 97_511, slot: 2, history: Array(200..<210)))
         XCTAssertFalse(store.contains("slot0"))
         XCTAssertTrue(store.contains("slot1"))
         XCTAssertTrue(store.contains("slot2"))
         for idx in 1...5 {
-            XCTAssertTrue(store.contains("anchor-\(idx)"), "branch anchor-\(idx) must survive stale full-slot eviction")
+            XCTAssertFalse(store.contains("anchor-\(idx)"), "stale branch anchor-\(idx) must evict before active slots")
         }
-        XCTAssertEqual(store.chargedBytes, 2955)
+        XCTAssertEqual(store.chargedBytes, 2900)
+    }
+
+    func testMakeRoomIncrementalBranchEvictionSavesLargeActiveSlotWhenPairedWithShortSlot() {
+        // Reproduces qwg.log:L461885: stale 74-unit branches + short slot cover deficit so large active slot survives.
+        let store = QWSlotPinnedLRUStore<String, Int>(byteLimit: 4096, entryLimit: 32, maxSlots: 4, rootPrefixTokenCount: 4)
+        XCTAssertTrue(store.store(key: "shared", value: 0, charge: 813, tokenCount: 32_723, isSharedBase: true))
+        XCTAssertTrue(store.store(key: "s3-large", value: 1, charge: 2459, tokenCount: 105_600, slot: 0, history: Array(0..<10)))
+        XCTAssertTrue(store.store(key: "s4-short", value: 2, charge: 300, tokenCount: 512, slot: 1, history: Array(50..<60)))
+        for idx in 1...5 {
+            XCTAssertTrue(store.store(
+                key: "branch-\(idx)", value: 10 + idx, charge: 74, tokenCount: 10_000 * idx,
+                slot: nil, isBranchCheckpoint: true
+            ))
+        }
+        XCTAssertEqual(store.chargedBytes, 3942)
+
+        // Incoming 600 needs 446 (> 370 branch bytes). Incremental Pass 2 evicts all 5 branches (370),
+        // then Pass 3 evicts only s4-short (300), preserving s3-large (2459) and shared base (813).
+        XCTAssertTrue(store.store(key: "s2-new", value: 3, charge: 600, tokenCount: 20_000, slot: 2, history: Array(200..<210)))
+        XCTAssertTrue(store.contains("shared"))
+        XCTAssertTrue(store.contains("s3-large"))
+        XCTAssertTrue(store.contains("s2-new"))
+        XCTAssertFalse(store.contains("s4-short"))
+        for idx in 1...5 {
+            XCTAssertFalse(store.contains("branch-\(idx)"))
+        }
+
+        // Unslotted (slot: nil) stores must also prefer evicting a newer short (<1024 tok) slot over an older large slot.
+        let unslottedStore = QWSlotPinnedLRUStore<String, Int>(byteLimit: 3600, entryLimit: 32, maxSlots: 4, rootPrefixTokenCount: 4)
+        XCTAssertTrue(unslottedStore.store(key: "shared", value: 0, charge: 800, tokenCount: 32_723, isSharedBase: true))
+        XCTAssertTrue(unslottedStore.store(key: "slot0-large", value: 1, charge: 2400, tokenCount: 105_600, slot: 0, history: Array(0..<10)))
+        XCTAssertTrue(unslottedStore.store(key: "slot1-short", value: 2, charge: 300, tokenCount: 512, slot: 1, history: Array(50..<60)))
+        XCTAssertTrue(unslottedStore.store(key: "mid-ckpt", value: 3, charge: 250, tokenCount: 40_000, slot: nil, isBranchCheckpoint: true))
+        XCTAssertTrue(unslottedStore.contains("shared"))
+        XCTAssertTrue(unslottedStore.contains("slot0-large"), "unslotted store must prefer evicting short slot over older large slot")
+        XCTAssertFalse(unslottedStore.contains("slot1-short"))
+        XCTAssertTrue(unslottedStore.contains("mid-ckpt"))
     }
 
     func testMakeRoomEvictsBranchCheckpointsWhenTheyAloneSatisfyDeficit() {
@@ -192,7 +230,7 @@ final class QWSlotPinnedLRUStoreReconfigureTests: XCTestCase {
         }
         XCTAssertTrue(store.store(key: "slot1", value: 2, charge: 1450, tokenCount: 97_501, slot: 1, history: Array(100..<110)))
 
-        // Incoming 20 bytes needs 5 bytes (<= 55 branch bytes): Pass 1b evicts 1 oldest anchor, keeping both full slots.
+        // Incoming 20 bytes needs 5 bytes (<= 55 branch bytes): Pass 2 evicts 1 oldest anchor, keeping both full slots.
         XCTAssertTrue(store.store(key: "anchor-6", value: 16, charge: 20, tokenCount: 97_472, slot: nil, isBranchCheckpoint: true))
         XCTAssertTrue(store.contains("slot0"))
         XCTAssertTrue(store.contains("slot1"))
@@ -202,7 +240,7 @@ final class QWSlotPinnedLRUStoreReconfigureTests: XCTestCase {
         }
     }
 
-    func testMakeRoomEvictsBranchCheckpointsInPass3WhenBothSlotsAndBranchesNeeded() {
+    func testMakeRoomEvictsAllBranchCheckpointsThenBothSlotsWhenIncomingNeedsFullBudget() {
         let store = QWSlotPinnedLRUStore<String, Int>(byteLimit: 3000, entryLimit: 32, maxSlots: 4, rootPrefixTokenCount: 4)
         XCTAssertTrue(store.store(key: "slot0", value: 1, charge: 1450, tokenCount: 97_487, slot: 0, history: Array(0..<10)))
         for idx in 1...5 {
@@ -213,39 +251,35 @@ final class QWSlotPinnedLRUStoreReconfigureTests: XCTestCase {
         }
         XCTAssertTrue(store.store(key: "slot1", value: 2, charge: 1450, tokenCount: 97_501, slot: 1, history: Array(100..<110)))
 
-        // Incoming 2960 needs both full slots plus 2 oldest anchors (leaving 3 newest anchors + 2960 = 2993 <= 3000).
+        // Incoming 2960 needs 2915 bytes: Pass 2 clears all 5 anchors (55 B), Pass 3 clears both full slots.
         XCTAssertTrue(store.store(key: "huge", value: 9, charge: 2960, tokenCount: 120_000, slot: 2, history: Array(300..<310)))
         XCTAssertFalse(store.contains("slot0"))
         XCTAssertFalse(store.contains("slot1"))
-        XCTAssertFalse(store.contains("anchor-1"))
-        XCTAssertFalse(store.contains("anchor-2"))
-        XCTAssertTrue(store.contains("anchor-3"))
-        XCTAssertTrue(store.contains("anchor-4"))
-        XCTAssertTrue(store.contains("anchor-5"))
+        for idx in 1...5 {
+            XCTAssertFalse(store.contains("anchor-\(idx)"))
+        }
         XCTAssertTrue(store.contains("huge"))
-        XCTAssertEqual(store.chargedBytes, 2993)
+        XCTAssertEqual(store.chargedBytes, 2960)
     }
 
-    func testReconfigurePreservesBranchCheckpointsAndEvictOldestProtectsActiveSlots() {
+    func testReconfigureEvictsBranchCheckpointsBeforeActiveSlotsAndEvictOldestProtectsActiveSlots() {
         let store = QWSlotPinnedLRUStore<String, Int>(byteLimit: 3000, entryLimit: 16, maxSlots: 4, rootPrefixTokenCount: 4)
         XCTAssertTrue(store.store(key: "slot0", value: 1, charge: 1450, tokenCount: 90_000, slot: 0, history: Array(0..<10)))
         XCTAssertTrue(store.store(key: "anchor-1", value: 2, charge: 11, tokenCount: 24_000, slot: nil, isBranchCheckpoint: true))
         XCTAssertTrue(store.store(key: "anchor-2", value: 3, charge: 11, tokenCount: 48_000, slot: nil, isBranchCheckpoint: true))
         XCTAssertTrue(store.store(key: "slot1", value: 4, charge: 1450, tokenCount: 95_000, slot: 1, history: Array(50..<60)))
 
-        // Shrinking to 1600 needs 1322 bytes (> 22 branch bytes): evicts slot0, keeps slot1 and both anchors.
+        // Shrinking to 1600 needs 1322 bytes: Pass 2 evicts anchor-1..2 first, Pass 3 evicts slot0, keeping slot1.
         store.reconfigure(byteLimit: 1600)
+        XCTAssertFalse(store.contains("anchor-1"))
+        XCTAssertFalse(store.contains("anchor-2"))
         XCTAssertFalse(store.contains("slot0"))
         XCTAssertTrue(store.contains("slot1"))
-        XCTAssertTrue(store.contains("anchor-1"))
-        XCTAssertTrue(store.contains("anchor-2"))
 
-        // Single-entry evictOldest (used by Radix KV page pressure) evicts unpinned entries before active slots.
+        // Adding fresh branch anchors and calling evictOldest still evicts unpinned anchors ahead of active slots.
+        XCTAssertTrue(store.store(key: "anchor-3", value: 5, charge: 11, tokenCount: 30_000, slot: nil, isBranchCheckpoint: true))
         XCTAssertTrue(store.evictOldest())
-        XCTAssertFalse(store.contains("anchor-1"))
-        XCTAssertTrue(store.contains("slot1"))
-        XCTAssertTrue(store.evictOldest())
-        XCTAssertFalse(store.contains("anchor-2"))
+        XCTAssertFalse(store.contains("anchor-3"))
         XCTAssertTrue(store.contains("slot1"))
         XCTAssertTrue(store.evictOldest())
         XCTAssertFalse(store.contains("slot1"))
@@ -375,6 +409,114 @@ final class QWSlotPinnedLRUStoreReconfigureTests: XCTestCase {
             XCTAssertTrue(branchStore.store(key: k, value: idx, charge: 500, tokenCount: h.count, slot: slot, rootHash: root, history: h))
         }
         XCTAssertEqual(branchSlots, [0, 1, 2, 3])
+    }
+
+    func testPrepareSlotForStoreForgetsSupersededFullKVAndRetainsCompactBaseLeavingPeerUntouched() {
+        let mb = 1_048_576
+        let store = QWSlotPinnedLRUStore<String, Int>(
+            byteLimit: 6_144 * mb, entryLimit: 32, maxSlots: 4, rootPrefixTokenCount: 4
+        )
+        var histByKey: [String: [Int64]] = [:]
+        func matches(_ hist: [Int64]) -> (String, Int) -> Bool {
+            { key, count in
+                guard let stored = histByKey[key], stored.count >= count else { return false }
+                return hist.starts(with: stored.prefix(count))
+            }
+        }
+
+        // Peer session A holds 3.5 GB on slot 0.
+        let peerHist: [Int64] = [10, 11, 12, 13, 14, 15]
+        histByKey["peer-175k"] = peerHist
+        XCTAssertTrue(store.store(
+            key: "peer-175k", value: 1, charge: 3_523 * mb, tokenCount: 175_127,
+            slot: 0, rootHash: 0xAA, history: peerHist
+        ))
+
+        // Session B stores 119,929 tok (2.4 GB) then 121,207 tok (2.45 GB) on slot 1.
+        let b1Hist: [Int64] = [20, 21, 22, 23, 24, 25]
+        let b2Hist: [Int64] = [20, 21, 22, 23, 24, 25, 26, 27]
+        let sB1 = store.resolveSlot(rootHash: 0xBB, history: b1Hist, isContinuationOf: matches(b1Hist))
+        XCTAssertEqual(sB1, 1)
+        store.prepareSlotForStore(slot: sB1, history: b1Hist, incomingBytes: 2_426 * mb, isPrefixEntry: matches(b1Hist))
+        histByKey["b-119k"] = b1Hist
+        XCTAssertTrue(store.store(
+            key: "b-119k", value: 2, charge: 2_426 * mb, tokenCount: 119_929,
+            slot: sB1, rootHash: 0xBB, history: b1Hist
+        ))
+
+        let sB2 = store.resolveSlot(rootHash: 0xBB, history: b2Hist, isContinuationOf: matches(b2Hist))
+        XCTAssertEqual(sB2, 1)
+        store.prepareSlotForStore(slot: sB2, history: b2Hist, incomingBytes: 2_451 * mb, isPrefixEntry: matches(b2Hist))
+        XCTAssertFalse(store.contains("b-119k"), "Superseded full-KV entry must be forgotten immediately")
+        histByKey["b-121k"] = b2Hist
+        XCTAssertTrue(store.store(
+            key: "b-121k", value: 3, charge: 2_451 * mb, tokenCount: 121_207,
+            slot: sB2, rootHash: 0xBB, history: b2Hist
+        ))
+        XCTAssertTrue(store.contains("peer-175k"), "3.5 GB peer session must survive without self-duplication eviction")
+        XCTAssertEqual(store.chargedBytes, (3_523 + 2_451) * mb)
+        XCTAssertEqual(store.evictions, 0)
+
+        // Compact 65 MB checkpoint on slot 2 IS retained as keepBaseKey across a 2.45 GB full-KV store when room allows.
+        let compactStore = QWSlotPinnedLRUStore<String, Int>(
+            byteLimit: 6_144 * mb, entryLimit: 32, maxSlots: 4, rootPrefixTokenCount: 4
+        )
+        let c1Hist: [Int64] = [30, 31, 32, 33, 34]
+        let c2Hist: [Int64] = [30, 31, 32, 33, 34, 35, 36]
+        histByKey["c-ckpt-65mb"] = c1Hist
+        XCTAssertTrue(compactStore.store(
+            key: "c-ckpt-65mb", value: 10, charge: 65 * mb, tokenCount: c1Hist.count,
+            slot: 0, rootHash: 0xCC, history: c1Hist
+        ))
+        compactStore.prepareSlotForStore(slot: 0, history: c2Hist, incomingBytes: 2_451 * mb, isPrefixEntry: matches(c2Hist))
+        histByKey["c-full-2451mb"] = c2Hist
+        XCTAssertTrue(compactStore.store(
+            key: "c-full-2451mb", value: 11, charge: 2_451 * mb, tokenCount: c2Hist.count,
+            slot: 0, rootHash: 0xCC, history: c2Hist
+        ))
+        XCTAssertTrue(compactStore.contains("c-ckpt-65mb"))
+        XCTAssertTrue(compactStore.contains("c-full-2451mb"))
+        XCTAssertEqual(compactStore.chargedBytes, (65 + 2_451) * mb)
+    }
+
+    func testEvictIdleEntriesUsesInjectedClockSpillsUntouchedAndPreservesTouchedAndSharedBases() {
+        final class TestClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: Date
+            init(_ start: Date) { self.current = start }
+            var now: Date { lock.withLock { current } }
+            func advance(seconds: TimeInterval) { lock.withLock { current = current.addingTimeInterval(seconds) } }
+        }
+
+        let clock = TestClock(Date(timeIntervalSince1970: 1_000_000))
+        let store = QWSlotPinnedLRUStore<String, Int>(
+            byteLimit: 4096, entryLimit: 16, maxSlots: 4, rootPrefixTokenCount: 4,
+            nowProvider: { clock.now }
+        )
+        var spilled: [(String, Int)] = []
+        store.onEvict = { key, entry in
+            spilled.append((key, entry.charge))
+        }
+
+        XCTAssertTrue(store.store(key: "shared-pack", value: 0, charge: 500, tokenCount: 8, isSharedBase: true))
+        XCTAssertTrue(store.store(key: "stale-slot0", value: 1, charge: 800, tokenCount: 16, slot: 0, history: Array(0..<16)))
+        XCTAssertTrue(store.store(key: "active-slot1", value: 2, charge: 900, tokenCount: 20, slot: 1, history: Array(10..<30)))
+
+        clock.advance(seconds: 1_200)
+        // Touch active-slot1 at t + 20m so its lastTouchedAt refreshes.
+        XCTAssertNotNil(store.value(for: "active-slot1", touchOnHit: true))
+
+        clock.advance(seconds: 600)
+        // At t + 30m, evict entries idle >= 25m (cutoff = t + 5m -> 1_000_300).
+        let cutoff = clock.now.addingTimeInterval(-1_500)
+        let evictedCount = store.evictIdleEntries(olderThan: cutoff)
+        XCTAssertEqual(evictedCount, 1)
+        XCTAssertEqual(spilled.map(\.0), ["stale-slot0"])
+        XCTAssertEqual(spilled.map(\.1), [800])
+        XCTAssertFalse(store.contains("stale-slot0"))
+        XCTAssertTrue(store.contains("active-slot1"))
+        XCTAssertTrue(store.contains("shared-pack"))
+        XCTAssertEqual(store.chargedBytes, 1_400)
     }
 }
 

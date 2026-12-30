@@ -162,6 +162,7 @@ final class QWErnie55AttnOptPhase5gTests: XCTestCase {
         let outRef = Self.makeF16Buf(hal, count: T * outCols, seed: nil)
         let outMode = Self.makeF16Buf(hal, count: T * outCols, seed: nil)
         let grid = MTLSize(width: oRank / 64, height: (T + 63) / 64, depth: oGroups)
+        let runPerf = ProcessInfo.processInfo.environment["QW_PERF_GATE"] == "1"
         var modeBest: [String: Double] = [:], genBest: [String: Double] = [:]
         for (lbl, kName, inc, bits, grp) in specs {
             let pMode = try hal.pipeline(kName)
@@ -180,14 +181,18 @@ final class QWErnie55AttnOptPhase5gTests: XCTestCase {
             }
             _ = try run(pGen, dst: outRef); _ = try run(pMode, dst: outMode)
             XCTAssertLessThan(Self.maxAbsDiffF16(outRef, outMode, count: T * outCols), 1e-4, "T=4087 \(lbl) parity")
-            var bM = Double.greatestFiniteMagnitude, bG = Double.greatestFiniteMagnitude
-            for iter in 0..<7 {
-                let gMs = try run(pGen, dst: outRef), mMs = try run(pMode, dst: outMode)
-                if iter >= 2 { bG = min(bG, gMs); bM = min(bM, mMs) }
+            if runPerf {
+                var bM = Double.greatestFiniteMagnitude, bG = Double.greatestFiniteMagnitude
+                for iter in 0..<7 {
+                    let gMs = try run(pGen, dst: outRef), mMs = try run(pMode, dst: outMode)
+                    if iter >= 2 { bG = min(bG, gMs); bM = min(bM, mMs) }
+                }
+                modeBest[lbl] = bM; genBest[lbl] = bG
             }
-            modeBest[lbl] = bM; genBest[lbl] = bG
         }
-        print(String(format: "[QWErnie55AttnOptPhase5gTests] T=4087 wo_a minGPU: hq4=%.3f ms (gen=%.3f), aq8=%.3f ms (gen=%.3f), aq4=%.3f ms (gen=%.3f)",
-                     modeBest["hq4"]!, genBest["hq4"]!, modeBest["aq8"]!, genBest["aq8"]!, modeBest["aq4"]!, genBest["aq4"]!))
+        if runPerf {
+            print(String(format: "[QWErnie55AttnOptPhase5gTests] T=4087 wo_a minGPU: hq4=%.3f ms (gen=%.3f), aq8=%.3f ms (gen=%.3f), aq4=%.3f ms (gen=%.3f)",
+                         modeBest["hq4"]!, genBest["hq4"]!, modeBest["aq8"]!, genBest["aq8"]!, modeBest["aq4"]!, genBest["aq4"]!))
+        }
     }
 }

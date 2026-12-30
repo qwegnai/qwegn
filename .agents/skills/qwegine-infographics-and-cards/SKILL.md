@@ -1,9 +1,9 @@
 ---
 name: qwegine-infographics-and-cards
 description: >-
-  Use when generating or updating SVG/PNG benchmark or architecture infographics
-  in assets/ or ~/.qwg/models/*/media/, rasterizing Retina previews for visual
-  checks, verifying QWP1 container headers, or syncing Hugging Face model cards.
+  Use when generating images, banners, or SVG/PNG benchmark/architecture
+  infographics in assets/ or ~/.qwg/models/*/media/, rasterizing Retina previews
+  for visual checks, verifying QWP1 container headers, or syncing HF model cards.
 metadata:
   internal: "true"
 ---
@@ -15,7 +15,7 @@ Follow these five steps whenever creating or updating benchmark/architecture SVG
 ## Procedure
 
 1. **Apply Evergreen Infographic Layout & Machine Card:**
-   - Place the **Qwegn inference engine logo badge in the top-right corner** and include the exact **inference machine specification card** (`Apple M5 Max · Mac17,6 · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory · 585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+`).
+   - Place the **official Qwegn QWG Processor Mark** in the top-right logo badge (`Sources/Apps/QWServer/Resources/logo.svg`, `viewBox="0 0 600 600"`, 12 bus pins, 4 corner brackets, `#67c8ff` `W` wave, `#ffffff` `Q`+`G` on `#08090b` rounded tile — never a plain `"Q"` text glyph or AI-invented icon) and include the exact **inference machine specification card** (`Apple M5 Max · Mac17,6 · 18-Core CPU · 40-Core Apple10 NAX GPU · 128 GB Unified Memory · 585 GB/s DRAM · 950 GB/s SLC · macOS 26.2+`). For raster `image-generator` banners/images, pass a rasterized PNG of `Sources/Apps/QWServer/Resources/logo.svg` as a reference image (or composite the exact official mark cleanly).
    - Present **current canonical model and engine performance only** inside `assets/qwegn_*.svg` and `~/.qwg/models/*/media/`; record `before -> after` deltas, legacy pack baselines, and speedup multipliers in `CHANGELOG.md` and `docs/tuning.md`. Hold prompt harness, KV mode, speculation setting, and filled-context measurement constant across every point on an X-axis scaling curve (never splice short-prompt admission probes onto filled-context curves). Never use ephemeral branch labels (`Master`, `Cand`, `SLATE=MASTER`, `bit-exact to master`) inside committed `assets/qwegn_*.svg` — label permanent engine/architecture modes only (`Serial d=0`, `DFlash-2 + G=2 NAX`, `O(1) PLD`). In `docs/{benchmarks,lsa,tuning}.md`, report paired `baseline -> candidate` deltas symmetrically across *every* rung (including flat/negative phrasing-divergent open-ended rungs alongside `ms/rnd`), never only on winning rungs.
    - For whitepapers and architecture docs, cite only papers actually implemented in the engine, re-run numbers after architectural changes, and describe only the final architecture.
    - Never include internal host or operator paths (`/Users/...`, `/home/...`, `~/Developer/...`, or private harness directories) in `assets/*.svg`, `media/*.{svg,png}`, HTML dashboards, or model cards (`docs/open-source-standards.md` `S11`); cite public benchmark suite names (`EvalPlus`, `Inspect AI`, `lm-eval`, `Promptfoo`) instead, using `~/.qwg/models/<pack>` only in user-facing CLI examples.
@@ -38,7 +38,8 @@ Follow these five steps whenever creating or updating benchmark/architecture SVG
 5. **Sync Multi-Variant Hugging Face Repos Sequentially:**
    - Name quantized repos per `AGENTS.md` Law 35 (`<Model>-QWP_{4,8,3,2,15,1}` for uniform packs, `<Model>-QWP-Mixed[-Fast]` for mixed packs) and state exact plane formats/group sizes in `README.md`.
    - Create repos with `hf repos create <org>/<repo> --type model --public --exist-ok` and upload sequentially with `HF_HUB_DISABLE_PROGRESS_BARS=1 hf upload ... > out/hf_upload.log 2>&1` so HF Xet deduplicates shared chunks.
-   - Generate/upload matching `model.qlsa` via `qwg lsa-convert` when applicable, copy `media/*.{svg,png}` and `LICENSE`, sync `~/.qwg/models/<pack>/README.md` + repo docs (`README.md`, `CHANGELOG.md`, `docs/*.md`) without touching `~/.qwg/models/<pack>/assets/*`, and verify via `python3` JSON projection (`id`, `sha`, `last_modified`, `siblings[].rfilename`) over `hf models info <org>/<repo>` — never pipe raw `hf models info` to `grep`, because its single-line JSON embeds `chat_template_jinja` (`AGENTS.md` Law 24).
+   - On flat roots (`assets == release`), never edit `manifest.json` after rewriting `README.md` or adding `media/` (its SHA-256 is pinned in `model.qwp`'s footer provenance; `audit_release.py` skips root `README*`/`LICENSE*` and `media/`), confirm zero `assets/` directory and zero symlinks before upload, and use `hf upload <org>/<repo> <pack> . --include "README.md" --include "media/*"` for card/media-only refreshes.
+   - Generate/upload matching `model.qlsa` via `qwg lsa-convert` when applicable, copy `media/*.{svg,png}` and dereference upstream `LICENSE` (`cp -L` from HF cache), read the `LICENSE` terms before setting YAML frontmatter (`license: other`, `license_name`, `license_link: LICENSE` for custom/modified licenses — never assume `apache-2.0`), sync `~/.qwg/models/<pack>/README.md` + repo docs (`README.md`, `CHANGELOG.md`, `docs/*.md`) without touching `~/.qwg/models/<pack>/assets/*`, and verify via `python3` JSON projection (`id`, `sha`, `last_modified`, `siblings[].rfilename`) over `hf models info <org>/<repo>` — never pipe raw `hf models info` to `grep`, because its single-line JSON embeds `chat_template_jinja` (`AGENTS.md` Law 24).
 
 ## Error Recovery
 
@@ -55,3 +56,6 @@ Follow these five steps whenever creating or updating benchmark/architecture SVG
 | `hf models info` dumps raw `chat_template_jinja` into agent context (`Law 24`) | Parse `hf models info` with `python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["id"], d["sha"][:12], d["last_modified"], [s["rfilename"] for s in d["siblings"]])'` instead of grepping raw output. |
 | Monospace footer or machine-card line clips past the `904 px` card right edge | Shorten full-width `.mono` lines to `<= 112` chars (`10.2px`) and `x=118` machine-card sublines to `<= 100` chars (`10.6px`), then re-inspect the `2×` Retina PNG. |
 | Committed SVG contains ephemeral `Master` / `Cand` branch legends | Relabel curves/bars using permanent engine modes (`Serial d=0`, `DFlash-2 + G=2 NAX`, `O(1) PLD`, `e-means-4096`) and move `before -> after` deltas to `CHANGELOG.md` and `docs/tuning.md`. |
+| Infographic or generated image shows a generic `"Q"` box or AI-invented logo | Embed the exact vector paths from `Sources/Apps/QWServer/Resources/logo.svg` in SVGs, or pass a rasterized PNG of `logo.svg` (or composite it) for `image-generator` outputs (`Law 37`). |
+| HF model card uploads a broken `LICENSE` symlink or wrong `apache-2.0` frontmatter | Copy upstream `LICENSE` with `cp -L`, read its header, and set `license: other`, `license_name: <slug>`, `license_link: LICENSE` when modified or non-Apache. |
+| `L4: pack provenance assets_manifest_sha256 != manifest_sha` after editing `README.md` on a flat pack | Restore the original `manifest.json` (`audit_release.py` skips root `README*`/`LICENSE*` and `media/`; never rewrite `manifest.json` after packing). |

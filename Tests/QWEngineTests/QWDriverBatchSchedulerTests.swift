@@ -418,13 +418,14 @@ final class QWDriverBatchSchedulerTests: XCTestCase {
         let serial = try driver.generate(
             request: QWGenerationRequest(prompt: prompt, maxNew: 6, sampling: .greedy), onToken: nil)
 
-        // 1. Enabled speculation in DriverBatchDecode emits speculativeSummary ("rounds=...") and bit-exact tokens.
+        // 1. Enabled speculation in DriverBatchDecode emits speculativeSummary ("mtp=..., rounds=...") and bit-exact tokens.
         let specRes = try runViaBatchDriver(QWGenerationRequest(
             prompt: prompt, maxNew: 6, sampling: .greedy,
             speculative: QWSpeculativeParameters(enabled: true, mtpDrafts: 2)))
         XCTAssertEqual(specRes.tokens, serial.tokens)
-        XCTAssertTrue(specRes.speculativeSummary?.hasPrefix("rounds=") == true,
-                      "Expected speculative rounds summary, got \(String(describing: specRes.speculativeSummary))")
+        let specSummary = specRes.speculativeSummary ?? ""
+        XCTAssertTrue(specSummary.hasPrefix("mtp=") && specSummary.contains(", rounds="),
+                      "Expected labeled speculative rounds summary, got \(String(describing: specRes.speculativeSummary))")
 
         // 2. Per-request opt-out (`speculative.enabled == false`) runs single-step with nil summary.
         let optOutRes = try runViaBatchDriver(QWGenerationRequest(
@@ -467,7 +468,7 @@ final class QWDriverBatchSchedulerTests: XCTestCase {
         SyntheticPackFixtures.detVec(count, seedInit: seedInit, amp: amp, offset: offset)
     }
 
-    private static func buildSyntheticHybridPack(at rootDir: URL, includeMTP: Bool = false) throws {
+    static func buildSyntheticHybridPack(at rootDir: URL, includeMTP: Bool = false) throws {
         let h = 256, v = 256, inter = 256, qHeads = 4, kvHeads = 2, headDim = 64
         let gdnKHeads = 2, gdnVHeads = 4, gdnKDim = 128, gdnVDim = 128, convK = 4
         let mtpField = includeMTP ? "\"mtp_num_hidden_layers\": 1," : ""

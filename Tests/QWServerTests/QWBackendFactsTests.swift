@@ -70,7 +70,10 @@ final class QWBackendFactsTests: XCTestCase {
         let cases: [(name: String, entry: [String: Any]?, expected: String)] = [
             ("shvq3", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 3, "group": 64, "vq": "shvq1"]], "SHVQ3_G64"),
             ("w4a8", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 4, "group": 64, "vq": "w4a8"]], "W4A8_G64"),
+            ("hq4a8", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 4, "group": 64, "vq": "hq4a8"]], "HQ4A8_G64"),
             ("w8a8", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 8, "group": 128, "vq": "w8a8"]], "W8A8_G128"),
+            ("hq8a8", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 8, "group": 64, "vq": "hq8a8"]], "HQ8A8_G64"),
+            ("swar3", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 3, "group": 64, "vq": "swar1"]], "SWAR_W3_G64"),
             ("aq4", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 4, "group": 32, "vq": "aq"]], "AQ4_G32"),
             ("hq8", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 8, "group": 32]], "HQ8_G32"),
             ("hq4_explicit", ["shape": [151_936, 256], "hq4_off": 64, "hq": ["bits": 4, "group": 32]], "HQ4_G32"),
@@ -120,12 +123,21 @@ final class QWBackendFactsTests: XCTestCase {
             QWBackendFacts.headStorageLabel(engine: shvqEngine, packPath: shvqDir.path),
             "SHVQ4_G32 (native, GPU)"
         )
+        let mixedEngine = StubHeadEngine(weightFormat: "HQ4_G64", headFormat: "HQ8A8_G64")
+        XCTAssertEqual(
+            QWBackendFacts.headStorageLabel(engine: mixedEngine, packPath: shvqDir.path),
+            "HQ8A8_G64 (native, GPU)"
+        )
     }
 }
 
 private final class StubHeadEngine: QWInferenceEngine, @unchecked Sendable {
     let weightFormat: String?
-    init(weightFormat: String?) { self.weightFormat = weightFormat }
+    let headFormat: String?
+    init(weightFormat: String?, headFormat: String? = nil) {
+        self.weightFormat = weightFormat
+        self.headFormat = headFormat
+    }
 
     var capabilities: Set<QWKnobCapability> { [] }
     var hasPrefixCache: Bool { false }
@@ -134,7 +146,8 @@ private final class StubHeadEngine: QWInferenceEngine, @unchecked Sendable {
     var report: QWEngineReport {
         QWEngineReport(
             capacityLog: "", arenaBytes: 0, weightUsedBytes: 0,
-            weightReservedBytes: 0, contextCapacity: 128, weightFormat: weightFormat
+            weightReservedBytes: 0, contextCapacity: 128,
+            weightFormat: weightFormat, headFormat: headFormat
         )
     }
     var lastTurn: QWGenerationResult? { nil }

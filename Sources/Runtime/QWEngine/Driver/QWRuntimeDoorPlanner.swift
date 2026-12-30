@@ -146,7 +146,8 @@ public enum QWRuntimeDoorPlanner {
             specs.append(contentsOf: QWHCAAttnOperator.requiredPipelineSpecs(
                 halCaps: halCaps,
                 hasSub2SHVQ: profile.hasSub2SHVQ,
-                hasLearnedIndexer: geometry.hcaConfig?.hasLearnedIndexer == true
+                hasLearnedIndexer: geometry.hcaConfig?.hasLearnedIndexer == true,
+                effKVMode: geometry.hcaConfig.map { QWHCAAttnOperator.effectiveCompKVMode(hca: $0, requested: kvMode) }
             ))
         }
         if !hasMLA && !hasHCA {
@@ -167,7 +168,7 @@ public enum QWRuntimeDoorPlanner {
             ))
         }
         if hasLSA {
-            specs.append(contentsOf: QWLSAOperator.requiredPipelineSpecs())
+            specs.append(contentsOf: QWLSAOperator.requiredPipelineSpecs(halCaps: halCaps))
         }
 
         specs.append(contentsOf: QWKVCache.requiredPipelineSpecs())
@@ -193,6 +194,7 @@ public enum QWRuntimeDoorPlanner {
         if geometry.useSandwichNorm && !hasGatedNorm {
             specs.append(QWHalPipelineSpec(name: "qwg_post_rmsnorm_residual_add_f16"))
             specs.append(QWHalPipelineSpec(name: "qwg_post_rmsnorm_sandwich_residual_f16"))
+            specs.append(QWHalPipelineSpec(name: "qwg_post_rmsnorm_sandwich_residual_a8_f16"))
         }
         if geometry.useUnitEmbedNorm {
             specs.append(QWHalPipelineSpec(name: "qwg_rmsnorm_unit_f16"))
@@ -221,7 +223,8 @@ public enum QWRuntimeDoorPlanner {
             kind: profile.headKind.headPipelineKind(includeBF16F16Fallback: true),
             geometry: geometry,
             includeM16: needsMTP,
-            includeVariational: needsMTP && isVariationalMTP
+            includeVariational: needsMTP && isVariationalMTP,
+            useNAX: halCaps.isMetal4TensorCapable
         ))
 
         specs.append(contentsOf: QWMTPDraftEncoder.requiredPipelineSpecs(needsMTP: needsMTP))

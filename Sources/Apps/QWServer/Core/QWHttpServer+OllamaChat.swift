@@ -6,6 +6,7 @@ import Network
 import QWCore
 import QWEngine
 import QWToken
+import QWVision
 
 /// The facts a model carries on disk: the bytes it occupies and when
 /// those bytes changed. Everything the compatible endpoints publish
@@ -108,6 +109,10 @@ struct OllamaChatMessage: Codable {
 extension QWHttpServer {
 
     static func ollamaErrorStatus(for error: any Error) -> Int {
+        if let visErr = error as? QWVisionError,
+           case .insufficientMemoryForOnDemandVision = visErr {
+            return 507
+        }
         if error is QWMemoryWorkspaceAccessError { return 403 }
         if error is QWModelSwapRefusedError { return 409 }
         if error is QWMetadataValidationError
@@ -197,7 +202,12 @@ extension QWHttpServer {
         }
         let contextLen = descriptor?.maxPositionEmbeddings ?? params?.contextBudget ?? cfg.maxContext
         let packHasVision = (descriptor?.visDepth ?? 0) > 0 || descriptor?.visionTowerConfig != nil
-        let hasVision = isActiveModel && actor.isLoaded() ? (packHasVision && cfg.loadVision) : packHasVision
+        let hasVision: Bool
+        if isActiveModel && actor.isLoaded() {
+            hasVision = packHasVision && !cfg.visionDisabledExplicitly && (actor.isVisionEnabled() ?? true)
+        } else {
+            hasVision = packHasVision
+        }
         let supportsThinking: Bool
         if isActiveModel && actor.isLoaded() {
             supportsThinking = actor.supportsThinkingTags()

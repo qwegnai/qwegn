@@ -249,9 +249,9 @@ dialog#modal-switch-model { width: min(500px, 92vw); }
 
 .footer-bar {
   width: 100%;
-  max-width: 1320px;
-  margin: 0 auto;
-  padding: 8px 20px;
+  max-width: none;
+  margin: 0;
+  padding: 8px 16px;
   border-top: 1px solid var(--border);
   display: flex;
   justify-content: space-between;
@@ -260,6 +260,9 @@ dialog#modal-switch-model { width: min(500px, 92vw); }
   gap: 8px 18px;
   font-size: var(--text-meta);
   color: var(--ink-muted);
+}
+@media (max-width: 640px) {
+  .footer-bar { padding: 8px 12px; }
 }
 .footer-left, .footer-right { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
@@ -456,17 +459,27 @@ dialog#modal-switch-model { width: min(500px, 92vw); }
   white-space: nowrap;
 }
 .probe-markdown table.md-table tr:last-child td { border-bottom: 0; }
-.probe-markdown .md-thinking {
+.md-thinking {
   margin: 0 0 12px;
   padding: 8px 12px;
   border-radius: var(--radius-sm);
   background: rgba(255, 255, 255, 0.03);
   border: 1px solid var(--border);
 }
-.probe-markdown .md-thinking > summary {
+.md-thinking > summary {
   cursor: pointer;
   font-size: 11.5px;
   font-weight: 600;
+  color: var(--ink-secondary);
+  user-select: none;
+}
+.md-thinking pre {
+  margin: 8px 0 2px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
   color: var(--ink-secondary);
 }
 .probe-markdown .md-thinking-body {

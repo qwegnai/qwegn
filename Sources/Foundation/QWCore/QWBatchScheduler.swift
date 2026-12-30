@@ -158,20 +158,6 @@ public enum QWBatchPartitionSelection {
             && stopIDs.allSatisfy({ (0..<vocab).contains($0) })
     }
 
-    public static func shouldRunBatchedStep(
-        stepIndices: [Int],
-        activeCount: Int,
-        roundRobinIndex: Int,
-        canRunBatchedDecode: Bool,
-        hasSpeculative: Bool,
-        allowsSpeculativeBatch: Bool
-    ) -> Bool {
-        guard stepIndices.count >= 2, canRunBatchedDecode else { return false }
-        let mixed = stepIndices.count < activeCount
-        if mixed && !stepIndices.contains(roundRobinIndex) { return false }
-        return allowsSpeculativeBatch || !hasSpeculative
-    }
-
     public static func serialQuantum(
         canRunBatchedDecode: Bool,
         activeCount: Int,
@@ -211,6 +197,7 @@ public enum QWBatchPartitionSelection {
         slotCapacity: Int,
         slot0ActiveInBatchMode: Bool,
         slot0FitsInBatch: Bool,
+        canPromoteSlot0ToBatch: Bool = false,
         occupiedSlots: [Bool],
         pendingDemands: [SlotAdmissionDemand],
         margin: Int = 4
@@ -226,7 +213,9 @@ public enum QWBatchPartitionSelection {
         if currentActive == 0 && (totalCandidate == 1 || !firstFits) {
             return [SlotAdmissionAssignment(slot: 0, queueIndex: 0, inBatchMode: false)]
         }
-        let slot0CanBatch = occupiedSlots[0] ? (slot0ActiveInBatchMode && slot0FitsInBatch) : true
+        let slot0CanBatch = occupiedSlots[0]
+            ? ((slot0ActiveInBatchMode || canPromoteSlot0ToBatch) && slot0FitsInBatch)
+            : true
         guard slot0CanBatch else { return [] }
 
         var assignments: [SlotAdmissionAssignment] = []
@@ -421,6 +410,8 @@ public struct QWBatchSlotOutputState: Sendable {
     public var stepTokenCounts: [Int]
     public var speculativeRounds: Int
     public var speculativeRoundTokens: Int
+    public var speculativeAccepted: Int
+    public var speculativeProposals: Int
     public var stoppedToken: Int?
     public var finished: Bool
 
@@ -440,6 +431,8 @@ public struct QWBatchSlotOutputState: Sendable {
         self.stepTokenCounts = []
         self.speculativeRounds = 0
         self.speculativeRoundTokens = 0
+        self.speculativeAccepted = 0
+        self.speculativeProposals = 0
         self.stoppedToken = nil
         self.finished = false
     }
@@ -501,12 +494,16 @@ public struct QWBatchSlotOutputState: Sendable {
         maxNew: Int,
         stopped: Bool,
         stoppedToken: Int?,
-        onToken: ((Int) -> Bool)?
+        onToken: ((Int) -> Bool)?,
+        acceptedDelta: Int = 0,
+        proposalsDelta: Int = 0
     ) {
         stepMs.append(stepMsValue)
         stepTokenCounts.append(tokens.count)
         speculativeRounds += 1
         speculativeRoundTokens += tokens.count
+        speculativeAccepted += max(0, acceptedDelta)
+        speculativeProposals += max(0, proposalsDelta)
         generated.append(contentsOf: tokens)
         var cancelled = false
         for tok in tokens {
@@ -525,12 +522,25 @@ public struct QWBatchSlotOutputState: Sendable {
         decodeStartedAt.map { Date().timeIntervalSince($0) }
     }
 
-    public func speculativeSummary(enabled: Bool, proposals: Int, accepted: Int) -> String? {
+    public func speculativeSummary(
+        enabled: Bool,
+        proposals: Int = 0,
+        accepted: Int = 0,
+        label: String = "mtp"
+    ) -> String? {
         if speculativeRounds > 0 {
-            return String(format: "rounds=%d, mean=%.2f tok/rnd",
-                          speculativeRounds,
-                          Double(speculativeRoundTokens) / Double(speculativeRounds))
+            let mean = Double(speculativeRoundTokens) / Double(speculativeRounds)
+            if speculativeProposals > 0 {
+                return String(
+                    format: "%@=%d/%d, rounds=%d, mean=%.2f tok/rnd",
+                    label, speculativeAccepted, speculativeProposals, speculativeRounds, mean
+                )
+            }
+            return String(format: "rounds=%d, mean=%.2f tok/rnd", speculativeRounds, mean)
         }
-        return enabled ? String(format: "mtp=%d/%d", accepted, proposals) : nil
+        guard enabled else { return nil }
+        let effProp = speculativeProposals > 0 ? speculativeProposals : proposals
+        let effAcc = speculativeProposals > 0 ? speculativeAccepted : accepted
+        return effProp > 0 ? String(format: "%@=%d/%d", label, effAcc, effProp) : nil
     }
 }

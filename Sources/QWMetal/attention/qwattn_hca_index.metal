@@ -4,6 +4,7 @@
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include "../include/qw_mla_mzf.metalh"
 using namespace metal;
 
 struct HCAIdxPrepParams {
@@ -88,9 +89,31 @@ kernel void qwg_hca_idx_prep(
         indexW[(size_t)t * p.indexHeads + h] = (sgSum[0] + sgSum[1] + sgSum[2] + sgSum[3]) * p.weightScale;
     }
 
-    const uint halfRope = p.ropeDim >> 1u;
-    if (tid < halfRope) {
-        const uint nope = p.indexHeadDim - p.ropeDim;
+    const bool useHadamard = (p.ropeDim & 0x80000000u) != 0u;
+    const uint ropeDim = p.ropeDim & 0x7FFFFFFFu;
+    const uint halfRope = ropeDim >> 1u;
+    if (useHadamard && p.indexHeadDim == 128u) {
+        threadgroup float shQ[128];
+        device half* qRow = indexQ + ((size_t)t * p.indexHeads + h) * 128ul;
+        shQ[tid] = float(qRow[tid]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < halfRope) {
+            const uint base = 128u - ropeDim + 2u * tid;
+            const float even = shQ[base], odd = shQ[base + 1u];
+            const float ang = float(p.pos0 + t) * invFreq[tid];
+            const float c = cos(ang) * p.mscale, s = sin(ang) * p.mscale;
+            shQ[base] = even * c - odd * s;
+            shQ[base + 1u] = odd * c + even * s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const uint c4 = lane * 4u;
+            float4 v = float4(shQ[c4], shQ[c4 + 1u], shQ[c4 + 2u], shQ[c4 + 3u]);
+            v = qw_mzf_fwht128_ortho(v, lane);
+            *(device half4*)(qRow + c4) = half4(v);
+        }
+    } else if (tid < halfRope) {
+        const uint nope = p.indexHeadDim - ropeDim;
         device half* qh = indexQ + ((size_t)t * p.indexHeads + h) * p.indexHeadDim + nope + 2u * tid;
         const float even = float(qh[0]), odd = float(qh[1]);
         const float ang = float(p.pos0 + t) * invFreq[tid];

@@ -60,6 +60,27 @@ public final class FNGPUDecodeStack {
         pleTargets.isEmpty || gpuPLE?.hash != nil
     }
 
+    /// Aggregate cold-expert residency, staging slots, and smoothed live miss rate across MoE slots (`nil` when fully resident).
+    func activeColdResidencyStats() -> (residentExperts: Int?, stagingSlots: Int?, missRate: Double?) {
+        guard hasColdExperts else { return (nil, nil, nil) }
+        var minResident: Int? = nil
+        var minStaging: Int? = nil
+        var totalHits = 0
+        var totalMisses = 0
+        for slot in slots {
+            guard let st = slot.weights.moe?.coldStreamer, st.residentExperts < st.totalExperts else { continue }
+            minResident = minResident.map { min($0, st.residentExperts) } ?? st.residentExperts
+            minStaging = minStaging.map { min($0, st.stagingSlots) } ?? st.stagingSlots
+            if st.isDynamic {
+                totalHits += st.dynamicHits
+                totalMisses += st.dynamicMisses
+            }
+        }
+        let totalLookups = totalHits + totalMisses
+        let rate: Double? = totalLookups >= 16 ? Double(totalMisses) / Double(totalLookups) : nil
+        return (minResident, minStaging, rate)
+    }
+
     public init(arena: QWArena, ctx: FNGPUContext, slots: [Slot], hidden: Int, hc: Int,
                 rows: Int = 1, gpuPLETable: FNGPUPLETable? = nil) throws {
         self.arena = arena; self.ctx = ctx; self.slots = slots

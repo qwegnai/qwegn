@@ -390,7 +390,8 @@ final class QWEchoDraftEncoder: @unchecked Sendable {
             }
         } else {
             try driver.mlpSiluPairH16(enc, x: ln2, gs: driver.sc.gs, wQ4: layer.gu.view,
-                                      h16: mlpInter, fuseFwht32: layer.gu.view.isRotated)
+                                      h16: mlpInter, fuseFwht32: layer.gu.view.isRotated,
+                                      swigluClamp: geometry.routedSwiGLUClamp(layer: geometry.numLayers))
             enc.memoryBarrier(scope: .buffers)
             try driver.gemvH16T4(enc, n: h, k: layer.down.k, x: mlpInter, gs: driver.sc.gsI,
                                  wQ4: layer.down, y16: dn16)
@@ -410,20 +411,26 @@ final class QWEchoDraftEncoder: @unchecked Sendable {
 
         let logitsOut = logitsDestination ?? draftLogits
         let vocab = logitsOut.shape.elementCount
+        let softcap = geometry.finalLogitSoftcapping ?? 0.0
+        let logitScale = geometry.logitOutputMultiplier
         let needFullLogits = writeLogits || driver.multimaxParams != nil || !selectGreedy
         if !needFullLogits, driver.mtpDraftHead == nil, case .q4g(let headW) = driver.headStorage,
-           headW.isInt8NAX {
-            let nTG = QWGemmW4A8.headArgmaxSlots(
-                vocabN: vocab, rows: 1, useNAX: driver.hal.caps.isMetal4TensorCapable)
+           headW.isSWAR || headW.isInt8NAX {
+            let nTG = headW.isSWAR
+                ? QWGemmSWAR.headArgmaxSlots(vocabN: vocab, rows: 1, useNAX: driver.hal.caps.isMetal4TensorCapable)
+                : QWGemmW4A8.headArgmaxSlots(vocabN: vocab, rows: 1, useNAX: driver.hal.caps.isMetal4TensorCapable)
             let keyBytes = nTG * 4
             let keysHi = QWTensorValue(region: partials, offset: 0, shape: QWTensorShape([nTG], .i32))
             let keysLo = QWTensorValue(region: partials, offset: keyBytes, shape: QWTensorShape([nTG], .i32))
-            let slots = try QWGemmW4A8.encodeHeadStage1Argmax(
-                enc, hal: driver.hal, weight: headW, x: postNorm, y: nil,
-                keysHi: keysHi, keysLo: keysLo, dummyY: logitsOut,
-                rows: 1, vocabN: vocab,
-                logitScale: geometry.logitOutputMultiplier,
-                softcap: geometry.finalLogitSoftcapping ?? 0.0)
+            let slots = headW.isSWAR
+                ? try QWGemmSWAR.encodeHeadStage1Argmax(
+                    enc, hal: driver.hal, weight: headW, x: postNorm, y: nil,
+                    keysHi: keysHi, keysLo: keysLo, dummyY: logitsOut,
+                    rows: 1, vocabN: vocab, logitScale: logitScale, softcap: softcap)
+                : try QWGemmW4A8.encodeHeadStage1Argmax(
+                    enc, hal: driver.hal, weight: headW, x: postNorm, y: nil,
+                    keysHi: keysHi, keysLo: keysLo, dummyY: logitsOut,
+                    rows: 1, vocabN: vocab, logitScale: logitScale, softcap: softcap)
             var slots32 = UInt32(slots)
             enc.memoryBarrier(scope: .buffers)
             let psoArgmaxFin = try driver.hal.pipeline("qwg_head_argmax_fin")
@@ -437,7 +444,7 @@ final class QWEchoDraftEncoder: @unchecked Sendable {
             return
         }
         if !needFullLogits, driver.mtpDraftHead == nil, case .q4g(let headW) = driver.headStorage,
-           !headW.isIncumbentContainer {
+           !headW.isIncumbentContainer, softcap <= 0 {
             let nTG = (vocab + 31) / 32
             let keyBytes = nTG * 4
             let keysHi = QWTensorValue(region: partials, offset: 0, shape: QWTensorShape([nTG], .i32))
@@ -459,6 +466,11 @@ final class QWEchoDraftEncoder: @unchecked Sendable {
 
         if let draftHead = driver.mtpDraftHead {
             try draftHead.encode(enc, hal: driver.hal, x: postNorm, gs: gsHead, y: logitsOut)
+            if softcap > 0 || logitScale != 1.0 {
+                enc.memoryBarrier(scope: .buffers)
+                try QWHead.encodeSoftcapF32(enc, hal: driver.hal, logits: logitsOut,
+                                            count: vocab, softcap: softcap, logitScale: logitScale)
+            }
         } else {
             switch driver.headStorage {
             case .f16(let w):
@@ -467,17 +479,20 @@ final class QWEchoDraftEncoder: @unchecked Sendable {
                     enc.memoryBarrier(scope: .buffers)
                 }
                 try QWHead.encodeF16(enc, hal: driver.hal, w: w, x: postNorm,
-                                     y: logitsOut, geometry: geometry, N: vocab)
+                                     y: logitsOut, geometry: geometry, N: vocab,
+                                     softcap: softcap, logitScale: logitScale)
             case .bf16(let w):
                 if driver.hal.weightBasis.rotatesActivations {
                     try QWGemm.encodeFwht32(enc, hal: driver.hal, x: postNorm)
                     enc.memoryBarrier(scope: .buffers)
                 }
                 try QWHead.encodeBF16(enc, hal: driver.hal, w: w, x: postNorm,
-                                      y: logitsOut, geometry: geometry, N: vocab)
+                                      y: logitsOut, geometry: geometry, N: vocab,
+                                      softcap: softcap, logitScale: logitScale)
             case .q4g(let w):
                 try QWHead.encodeQ4g(enc, hal: driver.hal, weight: w,
-                                     x: postNorm, gs: gsHead, y: logitsOut)
+                                     x: postNorm, gs: gsHead, y: logitsOut,
+                                     softcap: softcap, logitScale: logitScale)
             }
         }
         if let mm = driver.multimaxParams {
@@ -553,6 +568,12 @@ final class QWEchoDraftEncoder: @unchecked Sendable {
             for step in 0..<drafts {
                 let embSlice = embedBuf.slice(byteOffset: 0, count: h, dtype: .f16)
                 try table.encode(enc, token: selector.token, destination: embSlice)
+                if geometry.useUnitEmbedNorm {
+                    enc.memoryBarrier(scope: .buffers)
+                    try QWNorm.encodeUnitRMSNorm(
+                        enc, hal: driver.hal, x: embSlice, out: embSlice,
+                        rows: 1, hidden: h, eps: geometry.rmsEps)
+                }
                 let inStream = step == 0 ? initialStream : ((step % 2 == 1) ? draftPing : draftPong)
                 let outStream = (step % 2 == 0) ? draftPing : draftPong
                 let isLast = (step + 1 == drafts)

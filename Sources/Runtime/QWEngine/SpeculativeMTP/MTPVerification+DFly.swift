@@ -93,6 +93,9 @@ extension QWEngineDriver {
         )
         let keep = Self.dflyAdaptiveDraftCount(confs: res.confidences, maxDrafts: res.drafts.count)
         let kept = Array(res.drafts.prefix(keep))
+        lastRoundUsedPLD = false
+        lastDraftedPairs = kept.count
+        mtpDraftProposals += kept.count
         return (kept, kept.count)
     }
 

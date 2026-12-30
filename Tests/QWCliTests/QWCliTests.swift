@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 @testable import QWCli
+import QWCore
 import QWQuant
 
 private extension QWCli.MultimodalInputOptions {
@@ -502,9 +503,31 @@ func admissionPlanReportErnie55() throws {
     let reportJSON = try QWCli.admissionPlanReport(configURL: cfgURL, contextTokens: 131_072, kvMode: "q4", scratchMB: 512, capGB: 128)
     let obj = try #require(JSONSerialization.jsonObject(with: Data(reportJSON.utf8)) as? [String: Any])
     #expect(obj["admit"] as? Bool == true)
+    #expect(obj["mzf_mode"] as? String == "auto")
+    #expect(obj["resolved_mzf_mode"] as? String == "off")
     let comps = try #require(obj["components"] as? [String: Any])
     #expect(comps["gdn_state_bytes"] as? Int == 0)
     #expect((comps["kv_bytes"] as? Int ?? 0) < (600 << 20))
+
+    func kvBytes(mzf: QWMZFMode, m5: Bool, mma: Bool, expectedResolved: String) throws -> Int {
+        let j = try QWCli.admissionPlanReport(
+            configURL: cfgURL, contextTokens: 131_072, kvMode: "q4", scratchMB: 512, capGB: 128,
+            mzfMode: mzf, isMetal4TensorCapable: m5, supportsSimdgroupMMA: mma
+        )
+        let d = try #require(JSONSerialization.jsonObject(with: Data(j.utf8)) as? [String: Any])
+        #expect(d["mzf_mode"] as? String == mzf.rawValue)
+        #expect(d["resolved_mzf_mode"] as? String == expectedResolved)
+        let c = try #require(d["components"] as? [String: Any])
+        return try #require(c["kv_bytes"] as? Int)
+    }
+    let kvM5Auto = try kvBytes(mzf: .auto, m5: true, mma: true, expectedResolved: "polar_nax")
+    let kvM5Off = try kvBytes(mzf: .off, m5: true, mma: true, expectedResolved: "off")
+    #expect(kvM5Auto < kvM5Off)
+    let kvM1Auto = try kvBytes(mzf: .auto, m5: false, mma: true, expectedResolved: "off")
+    let kvM1Polar = try kvBytes(mzf: .polarNAX, m5: false, mma: true, expectedResolved: "polar_nax")
+    #expect(kvM1Polar < kvM1Auto)
+    #expect(kvM1Auto == kvM5Off)
+    #expect(kvM1Polar == kvM5Auto)
 }
 
 @Test("pull checkpoint relative path guard blocks traversal and allows nested checkpoint assets")

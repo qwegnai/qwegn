@@ -289,7 +289,7 @@ public enum QWMoEOperator {
               coldGateUp == nil || coldGateUp!.containerKind == gateUp.containerKind else { return false }
         if gateUp.isSWAR { return hal.caps.supportsSimdgroupMMA }
         if gateUp.isInt8NAX { return hal.caps.isMetal4TensorCapable }
-        return hal.caps.supportsSimdgroupMMA && QWGemm.supportsMoEGateUpNaxSwiglu(gateUp)
+        return hal.caps.supportsSimdgroupMMA && QWGemm.supportsMoEGateUpNaxSwiglu(gateUp, useNAX: hal.caps.isMetal4TensorCapable)
     }
 
     static func canFuseMoEGateUpNaxSwiglu(hal: QWHal, weights w: Weights, intermediate I: Int) -> Bool {
@@ -483,6 +483,7 @@ public enum QWMoEOperator {
                 : nil
             let useFusedSh = Self.canFuseSharedSwiGLUNax(hal: hal, weights: w, shPrecast16: shGUPrecast16, shAct16: shAct16)
             let dnAcc16 = s.dnAcc.slice(byteOffset: 0, count: T * K * H, dtype: .f16)
+            if !concurrentBarriers, let nextEnc = profileStage?("moe.router") { enc = nextEnc }
             try QWGemm.encodeFnRouterGemm(enc, hal: hal, weight: w.router, x: xPlain, y: s.logits,
                                           rows: T, n: routerCols, k: H,
                                           shGateWeight: ISh > 0 ? w.sharedGateScalar : nil,
@@ -511,6 +512,7 @@ public enum QWMoEOperator {
                                         nGroup: w.nGroup,
                                         topkGroup: w.topkGroup, groupTopM: w.groupTopM)
             if !concurrentBarriers, let shGU = w.sharedGateUp, let shDown = w.sharedDown, ISh > 0 {
+                if let nextEnc = profileStage?("moe.shared") { enc = nextEnc }
                 if useFusedSh, let x16Sh = shGUPrecast16, let out16Sh = shAct16 {
                     try QWGemm.encodeDenseSwiGLUNax(enc, hal: hal, weight: shGU, x16: x16Sh, out16: out16Sh,
                                                     rows: T, intermediate: ISh, swigluClamp: w.sharedSwigluClamp)
@@ -546,6 +548,7 @@ public enum QWMoEOperator {
                 throw QWGemmError.badShape("moe grouped nax requires rotateEncoder for indirect dispatch")
             }
             let tilePlan = QWGemm.MoETilePlan(experts: E, pairs: T * K, gateUpRows: 2 * I, downRows: H)
+            if !concurrentBarriers, let nextEnc = profileStage?("moe.group_pairs") { enc = nextEnc }
             try QWGemm.encodeMoEGroupPairsF32(enc, hal: hal, ids: s.idx, expertOff: expOff,
                                               sortedPairIdx: sortedPair, sortedTok: sortedTok,
                                               experts: E, totalPairs: T * K, routes: K,
@@ -570,6 +573,7 @@ public enum QWMoEOperator {
                 try QWGemm.encodeCast(enc, hal: hal, x32: routedSrc, y16: naxX16, count: T * H)
                 enc.memoryBarrier(scope: .buffers)
             }
+            if !concurrentBarriers, let nextEnc = profileStage?("moe.experts_nax_gu") { enc = nextEnc }
             try Self.encodeRoutedNaxGateUpAndAct(
                 enc, hal: hal, weights: w, xe: activeXe16, expOff: expOff,
                 tileE: tileE, tileR: tileR, tileCount: tileCount,
@@ -584,6 +588,7 @@ public enum QWMoEOperator {
                                               maxTileWidth: shAct16 != nil ? s.maxTileWidth : 0,
                                               rows: T, x16Precast: shAct16, minNaxRows: 9)
             }
+            if !concurrentBarriers, let nextEnc = profileStage?("moe.experts_nax_down") { enc = nextEnc }
             if w.down.isSWAR {
                 try QWGemmSWAR.encodeMoEDown(enc, hal: hal, xHi: dnHi, bank: w.down,
                                              expertOff: expOff, tileE: tileE, tileR: tileR,
@@ -606,6 +611,7 @@ public enum QWMoEOperator {
         }
 
         // Rank-1 GEMV decode / verify path (T <= 8 or non-NAX shapes)
+        if !concurrentBarriers, let nextEnc = profileStage?("moe.router") { enc = nextEnc }
         if T <= 8, let decodeRouter = w.decodeRouterOverride {
             try decodeRouter(enc, hal, w.router, xPlain, s.logits, s.gate, T, routerCols, H)
         } else {
@@ -631,6 +637,7 @@ public enum QWMoEOperator {
         let fuseSh = smallShNaxAct16 == nil && ISh > 0 && ISh <= 4096 && (ISh % 8 == 0)
             && w.sharedGateUp != nil && s.guSh32 != nil && s.actSh32 != nil
         if let shGU = w.sharedGateUp, ISh > 0 {
+            if !concurrentBarriers, let nextEnc = profileStage?("moe.shared_gu") { enc = nextEnc }
             if let shAct16 = smallShNaxAct16, let xe16 = xe16ForNax {
                 let dstBase = (shGURot != precastIsRotated) ? (s.naxX16 ?? xe16) : xe16
                 let x16Sh = dstBase.shape.elementCount == T * H ? dstBase : dstBase.slice(byteOffset: 0, count: T * H, dtype: .f16)

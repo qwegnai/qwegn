@@ -9,6 +9,7 @@ enum QWMTPAdaptiveDepth {
         geometry: QWModelGeometry,
         trunkBits: Int = 4,
         expertBits: Int = 4,
+        headBits: Double? = nil,
         acceptRate: Double,
         maxDrafts: Int,
         expertOverlap: Double = 0.25
@@ -17,6 +18,7 @@ enum QWMTPAdaptiveDepth {
             geometry: geometry,
             trunkBits: trunkBits,
             expertBits: expertBits,
+            headBits: headBits,
             acceptRate: acceptRate,
             maxDrafts: maxDrafts,
             expertOverlap: expertOverlap

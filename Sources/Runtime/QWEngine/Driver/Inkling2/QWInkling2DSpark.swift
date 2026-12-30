@@ -179,7 +179,7 @@ final class QWInkling2DSpark: @unchecked Sendable {
     let totalBytes: Int
     let residentBuffers: [any MTLBuffer]
 
-    static let maxSplitKV = 16
+    static let maxSplitKV = 32
 
     init(
         hal: QWHal,
@@ -531,6 +531,17 @@ final class QWInkling2DSpark: @unchecked Sendable {
         let globalLayers = max(0, config.numLayers - localLayers)
         let globalCap = globalKVCapacity(for: capacity)
         return (localLayers * localCap + globalLayers * globalCap) * rowTotal
+    }
+
+    /// True per-round UMA weight bytes streamed during one DSpark ingest + draft proposal round.
+    func streamedProposalBytes(headStorage: QWHeadStorage, draftCount: Int) -> Double {
+        let vocab = Double(ink2.unpaddedVocabSize)
+        let gatheredEmbBytes = Double(ink2.unpaddedVocabSize * config.markovRank * 2)
+        let streamedWeights = max(0.0, Double(weightsBuf.length) - gatheredEmbBytes)
+        let headBytes = vocab * Double(config.hiddenSize) * (headStorage.bitsPerWeight / 8.0)
+        let markovBytes = Double(max(1, draftCount))
+            * Double(foldWBuf.length + foldBBuf.length + ink2.unpaddedVocabSize * 2)
+        return streamedWeights + headBytes + markovBytes
     }
 
     func reset() { ctxLen = 0 }

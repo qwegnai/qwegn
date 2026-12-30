@@ -8,6 +8,7 @@
 #include "../include/qw_fastmath_safe.metalh"
 #include "../include/qw_geometry_constants.metalh"
 #include "../include/qw_mla_indexer.metalh"
+#include "../include/qw_mzf_polar.metalh"
 using namespace metal;
 
 struct MLALatentPrepParams {
@@ -276,16 +277,19 @@ kernel void qwg_mla_gate_weights_proj(
 // 2. 4-Token Key-Pool Compression (learned APE + gate softmax pooling).
 // Grid: (numBlocks, 1, 1), Threadgroup: (128, 1, 1).
 kernel void qwg_mla_pool_keys(
-    device const half* kPending    [[buffer(0)]],
-    device const half* gatePending [[buffer(1)]],
-    device const half* ape         [[buffer(2)]],
-    device half*       pooledKeys  [[buffer(3)]],
-    constant uint&     startBlock  [[buffer(4)]],
-    constant uint&     numBlocks   [[buffer(5)]],
-    constant uint&     idxDim      [[buffer(6)]],
-    constant uint&     ringMask    [[buffer(7)]],
-    uint               tg          [[threadgroup_position_in_grid]],
-    uint               d           [[thread_index_in_threadgroup]]
+    device const half* kPending        [[buffer(0)]],
+    device const half* gatePending     [[buffer(1)]],
+    device const half* ape             [[buffer(2)]],
+    device half*       pooledKeys      [[buffer(3)]],
+    constant uint&     startBlock      [[buffer(4)]],
+    constant uint&     numBlocks       [[buffer(5)]],
+    constant uint&     idxDim          [[buffer(6)]],
+    constant uint&     ringMask        [[buffer(7)]],
+    constant uint&     polarRmsByteOff [[buffer(8)]],
+    uint               tg              [[threadgroup_position_in_grid]],
+    uint               d               [[thread_index_in_threadgroup]],
+    uint               sg              [[simdgroup_index_in_threadgroup]],
+    uint               lane            [[thread_index_in_simdgroup]]
 ) {
     if (tg >= numBlocks || d >= idxDim) return;
     const uint b = startBlock + tg;
@@ -318,7 +322,31 @@ kernel void qwg_mla_pool_keys(
 
     const float pooled = float(p0) * float(k0) + float(p1) * float(k1)
                        + float(p2) * float(k2) + float(p3) * float(k3);
-    pooledKeys[(size_t)b * idxDim + d] = half(pooled);
+    if (polarRmsByteOff != 0u && idxDim == 128u) {
+        threadgroup float shOut[128];
+        shOut[d] = pooled;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float4 v = float4(
+                shOut[lane * 4u + 0u], shOut[lane * 4u + 1u],
+                shOut[lane * 4u + 2u], shOut[lane * 4u + 3u]
+            );
+            v = qw_mzf_fwht128_ortho(v, lane);
+            const float sq = simd_sum(dot(v, v));
+            const float cleanSq = qw_is_finite_bits(sq) ? max(0.0f, sq) : 0.0f;
+            const half rmsH = half(max(sqrt(cleanSq * 0.0078125f), 6.103515625e-5f));
+            const float invRms = 1.0f / float(rmsH);
+            const uint q0 = qw_mzf_quant_lm4(qw_is_finite_bits(v.x) ? (v.x * invRms) : 0.0f);
+            const uint q1 = qw_mzf_quant_lm4(qw_is_finite_bits(v.y) ? (v.y * invRms) : 0.0f);
+            const uint q2 = qw_mzf_quant_lm4(qw_is_finite_bits(v.z) ? (v.z * invRms) : 0.0f);
+            const uint q3 = qw_mzf_quant_lm4(qw_is_finite_bits(v.w) ? (v.w * invRms) : 0.0f);
+            device uchar* dstBase = (device uchar*)pooledKeys;
+            *((device ushort*)(dstBase + (size_t)b * 64ul) + lane) = ushort((q0 | (q1 << 4u)) | ((q2 | (q3 << 4u)) << 8u));
+            if (lane == 0u) *((device half*)(dstBase + polarRmsByteOff) + b) = rmsH;
+        }
+    } else {
+        pooledKeys[(size_t)b * idxDim + d] = half(pooled);
+    }
 }
 
 // 3. Indexer Pool Scoring & Top-512 Selection.

@@ -160,7 +160,10 @@ public enum QWCli {
                                            contextTokens: Int,
                                            kvMode: String = "q4",
                                            scratchMB: Int,
-                                           capGB: Double?) throws -> String {
+                                           capGB: Double?,
+                                           mzfMode: QWMZFMode = .auto,
+                                           isMetal4TensorCapable: Bool = false,
+                                           supportsSimdgroupMMA: Bool = false) throws -> String {
         let kv: QWAdmissionDtype
         switch kvMode.lowercased() {
         case "f16": kv = .f16
@@ -179,8 +182,12 @@ public enum QWCli {
             contextTokens: contextTokens,
             kvDtype: kv,
             scratchPerSeq: scratchMB * 1_048_576,
-            workingSetCapBytes: Int(cap))
+            workingSetCapBytes: Int(cap),
+            mzfMode: mzfMode,
+            isMetal4TensorCapable: isMetal4TensorCapable,
+            supportsSimdgroupMMA: supportsSimdgroupMMA)
         var obj = plan.report()
+        obj["mzf_mode"] = mzfMode.rawValue
         obj["ram_bytes"] = ram ?? NSNull()
         switch plan.admit() {
         case .admitted(let headroom):

@@ -117,6 +117,7 @@ public struct QWMemoryManifest: Codable, Sendable, Equatable {
         public let kvMode: String
         public let lsaMode: String
         public let lsaSidecarDigest: String?
+        public let mzfPolar: Bool?
         public let tokenCount: Int
         public let cacheFileName: String
         public let cacheFileBytes: Int
@@ -128,6 +129,7 @@ public struct QWMemoryManifest: Codable, Sendable, Equatable {
             kvMode: String,
             lsaMode: String,
             lsaSidecarDigest: String? = nil,
+            mzfPolar: Bool? = nil,
             tokenCount: Int,
             cacheFileName: String,
             cacheFileBytes: Int,
@@ -138,6 +140,7 @@ public struct QWMemoryManifest: Codable, Sendable, Equatable {
             self.kvMode = kvMode
             self.lsaMode = lsaMode
             self.lsaSidecarDigest = lsaSidecarDigest
+            self.mzfPolar = mzfPolar
             self.tokenCount = tokenCount
             self.cacheFileName = cacheFileName
             self.cacheFileBytes = cacheFileBytes

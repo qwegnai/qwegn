@@ -70,44 +70,163 @@ final class QWColdPrefillPrefetchTests: XCTestCase {
         XCTAssertFalse(oneLayerDouble.doubleBufferColdStaging)
     }
 
-    func testPromotedColdPrefillChunkOnlyPromotesDefaultColdStreaming() {
+    func testPromotedResidentMoEPrefillChunkRequires16GiBHeadroom() {
+        let w = 80 << 30
         XCTAssertEqual(
-            QWScratchArenaBuilder.promotedColdPrefillChunk(
-                baseChunk: 512, maxTokens: 4096,
-                safeCapAtBase: 10 << 30, safeCapAtPromoted: (10 << 30) - (56 << 20),
+            QWEngineDriver.promotedResidentMoEPrefillChunk(
+                baseChunk: 512, maxTokens: 65_536, fullWeightsBytes: w,
+                safeCapForChunk: { $0 == 2048 ? (w + (24 << 30)) : (w + (28 << 30)) },
+                allowPromotion: true),
+            2048
+        )
+        XCTAssertEqual(
+            QWEngineDriver.promotedResidentMoEPrefillChunk(
+                baseChunk: 512, maxTokens: 65_536, fullWeightsBytes: w,
+                safeCapForChunk: { $0 == 2048 ? (w + (12 << 30)) : (w + (18 << 30)) },
                 allowPromotion: true),
             1024
         )
         XCTAssertNil(
-            QWScratchArenaBuilder.promotedColdPrefillChunk(
-                baseChunk: 256, maxTokens: 4096,
-                safeCapAtBase: 10 << 30, safeCapAtPromoted: (10 << 30) - (56 << 20),
+            QWEngineDriver.promotedResidentMoEPrefillChunk(
+                baseChunk: 512, maxTokens: 65_536, fullWeightsBytes: w,
+                safeCapForChunk: { _ in w + (8 << 30) },
                 allowPromotion: true)
         )
         XCTAssertNil(
-            QWScratchArenaBuilder.promotedColdPrefillChunk(
-                baseChunk: 2048, maxTokens: 4096,
-                safeCapAtBase: 10 << 30, safeCapAtPromoted: (10 << 30) - (56 << 20),
+            QWEngineDriver.promotedResidentMoEPrefillChunk(
+                baseChunk: 1024, maxTokens: 65_536, fullWeightsBytes: w,
+                safeCapForChunk: { _ in w + (40 << 30) },
                 allowPromotion: true)
         )
         XCTAssertNil(
-            QWScratchArenaBuilder.promotedColdPrefillChunk(
-                baseChunk: 512, maxTokens: 512,
-                safeCapAtBase: 10 << 30, safeCapAtPromoted: (10 << 30) - (56 << 20),
-                allowPromotion: true)
-        )
-        XCTAssertNil(
-            QWScratchArenaBuilder.promotedColdPrefillChunk(
-                baseChunk: 512, maxTokens: 4096,
-                safeCapAtBase: 10 << 30, safeCapAtPromoted: (10 << 30) - (256 << 20),
-                allowPromotion: true)
-        )
-        XCTAssertNil(
-            QWScratchArenaBuilder.promotedColdPrefillChunk(
-                baseChunk: 512, maxTokens: 4096,
-                safeCapAtBase: 10 << 30, safeCapAtPromoted: (10 << 30) - (56 << 20),
+            QWEngineDriver.promotedResidentMoEPrefillChunk(
+                baseChunk: 512, maxTokens: 65_536, fullWeightsBytes: w,
+                safeCapForChunk: { _ in w + (40 << 30) },
                 allowPromotion: false)
         )
+    }
+
+    func testOptimalColdMoEPrefillChunkMinimizesNVMeTrafficWithinStepDownCap() {
+        let promoted = QWEngineDriver.optimalColdMoEPrefillChunk(
+            requestedChunk: 4096, maxTokens: 65_536,
+            totalExperts: 512, topK: 10, minResidentExperts: 10,
+            residentExpertsForChunk: { chunk in
+                switch chunk {
+                case 512: return 256
+                case 1024: return 248
+                case 2048: return 240
+                case 4096: return 228
+                default: return nil
+                }
+            },
+            allowPromotion: true
+        )
+        XCTAssertEqual(promoted?.chunk, 4096)
+        XCTAssertEqual(promoted?.residentExperts, 228)
+
+        let defaultCLI = QWEngineDriver.optimalColdMoEPrefillChunk(
+            requestedChunk: 512, maxTokens: 16_384,
+            totalExperts: 384, topK: 6, minResidentExperts: 8,
+            residentExpertsForChunk: { chunk in
+                switch chunk {
+                case 512: return 192
+                case 1024: return 188
+                case 2048: return 182
+                case 4096: return 182
+                default: return nil
+                }
+            },
+            allowPromotion: true
+        )
+        XCTAssertEqual(defaultCLI?.chunk, 2048)
+        XCTAssertEqual(defaultCLI?.residentExperts, 182)
+
+        let userCapped = QWEngineDriver.optimalColdMoEPrefillChunk(
+            requestedChunk: 1024, maxTokens: 32_768,
+            totalExperts: 512, topK: 10, minResidentExperts: 10,
+            residentExpertsForChunk: { _ in 256 },
+            allowPromotion: true
+        )
+        XCTAssertEqual(userCapped?.chunk, 1024)
+
+        let disabledExplicit = QWEngineDriver.optimalColdMoEPrefillChunk(
+            requestedChunk: 4096, maxTokens: 32_768,
+            totalExperts: 512, topK: 10, minResidentExperts: 10,
+            residentExpertsForChunk: { $0 == 512 ? 256 : nil },
+            allowPromotion: false
+        )
+        XCTAssertEqual(disabledExplicit?.chunk, 512)
+        XCTAssertEqual(disabledExplicit?.residentExperts, 256)
+
+        let disabledExplicitFits = QWEngineDriver.optimalColdMoEPrefillChunk(
+            requestedChunk: 2048, maxTokens: 32_768,
+            totalExperts: 512, topK: 10, minResidentExperts: 10,
+            residentExpertsForChunk: { _ in 256 },
+            allowPromotion: false
+        )
+        XCTAssertEqual(disabledExplicitFits?.chunk, 2048)
+        XCTAssertEqual(disabledExplicitFits?.residentExperts, 256)
+
+        let smallChunk = QWEngineDriver.optimalColdMoEPrefillChunk(
+            requestedChunk: 256, maxTokens: 4096,
+            totalExperts: 512, topK: 10, minResidentExperts: 10,
+            residentExpertsForChunk: { _ in 256 },
+            allowPromotion: true
+        )
+        XCTAssertEqual(smallChunk?.chunk, 256)
+
+        let shortCtx = QWEngineDriver.optimalColdMoEPrefillChunk(
+            requestedChunk: 4096, maxTokens: 512,
+            totalExperts: 512, topK: 10, minResidentExperts: 10,
+            residentExpertsForChunk: { _ in 256 },
+            allowPromotion: true
+        )
+        XCTAssertEqual(shortCtx?.chunk, 512)
+    }
+
+    func testStepDownResidentExpertsIfFitsRejectsOverflowingPromotedChunk() throws {
+        let geo = try moeGeometry(layers: 4, numExperts: 64, topK: 8)
+        let minE = 8
+        let minPlan = try QWWeightAllocationPlan(
+            geometry: geo.withResidentExperts(minE), ropeRows: 4096,
+            mtpDrafts: 0, headQ4g: true, maxMTPDrafts: 15, format: .hq4G32
+        )
+        let fitAt512 = QWScratchArenaBuilder.stepDownResidentExpertsIfFits(
+            raw: geo, ropeRows: 4096, mtpWeightDrafts: 0,
+            headQ4g: true, maxMTP: 15, format: .hq4G32,
+            dflashWeights: 0, safeWeightCap: minPlan.bytes
+        )
+        XCTAssertEqual(fitAt512, minE)
+
+        let unfitAt4096 = QWScratchArenaBuilder.stepDownResidentExpertsIfFits(
+            raw: geo, ropeRows: 4096, mtpWeightDrafts: 0,
+            headQ4g: true, maxMTP: 15, format: .hq4G32,
+            dflashWeights: 0, safeWeightCap: max(0, minPlan.bytes - 256)
+        )
+        XCTAssertNil(unfitAt4096)
+
+        let floorFallback = QWScratchArenaBuilder.stepDownResidentExperts(
+            raw: geo, ropeRows: 4096, mtpWeightDrafts: 0,
+            headQ4g: true, maxMTP: 15, format: .hq4G32,
+            dflashWeights: 0, safeWeightCap: 0
+        )
+        XCTAssertEqual(floorFallback, minE)
+
+        let opt = QWEngineDriver.optimalColdMoEPrefillChunk(
+            requestedChunk: 4096, maxTokens: 16_384,
+            totalExperts: 64, topK: 8, minResidentExperts: minE,
+            residentExpertsForChunk: { chunk in
+                let cap = (chunk == 512) ? minPlan.bytes : max(0, minPlan.bytes - 256)
+                return QWScratchArenaBuilder.stepDownResidentExpertsIfFits(
+                    raw: geo, ropeRows: 4096, mtpWeightDrafts: 0,
+                    headQ4g: true, maxMTP: 15, format: .hq4G32,
+                    dflashWeights: 0, safeWeightCap: cap
+                )
+            },
+            allowPromotion: true
+        )
+        XCTAssertEqual(opt?.chunk, 512)
+        XCTAssertEqual(opt?.residentExperts, minE)
     }
 
     func testColdPrefetchMinRowsScalesWithExpertGeometry() throws {

@@ -69,7 +69,8 @@ extension QWHCAAttnOperator {
                 indexDim: UInt32(indexDim),
                 rmsEps: geometry.rmsEps,
                 mscale: ropeMscale,
-                hasLSA: lsaFlags
+                hasLSA: lsaFlags,
+                polarRmsByteOff: UInt32((useLearnedK && mzfMode.usesPolarSidecars) ? ls.pooledPolarRmsByteOff : 0)
             )
             enc.setComputePipelineState(psoCompressBlocks)
             ls.compKvPend.bind(enc, index: 0)
@@ -148,11 +149,13 @@ extension QWHCAAttnOperator {
             return
         }
 
+        let polarRmsOff = layers[hcaLayer].pooledPolarRmsByteOff
+        let usePolar = mzfMode.usesPolarSidecars && polarRmsOff > 0 && psoIdxScoreL1LM4 != nil && psoIdxScoreL2LM4 != nil
         let wScale = 1.0 / sqrt(Float(hcaConfig.indexHeadDim * hcaConfig.indexHeads))
         var prepP = IdxPrepParams(
             T: UInt32(rows), pos0: UInt32(pos0), hidden: UInt32(geometry.hidden),
             indexHeads: UInt32(hcaConfig.indexHeads), indexHeadDim: UInt32(hcaConfig.indexHeadDim),
-            ropeDim: UInt32(ropeDim), mscale: ropeMscale, weightScale: wScale
+            ropeDim: UInt32(ropeDim) | (usePolar ? 0x8000_0000 : 0), mscale: ropeMscale, weightScale: wScale
         )
         enc.setComputePipelineState(psoPrep)
         idxQ.bind(enc, index: 0)
@@ -166,6 +169,41 @@ extension QWHCAAttnOperator {
         QWCoarsePoolIndex.barrierIfConcurrent(enc)
 
         let blkSz = max(1, hcaConfig.candidateBlockSize)
+        let zonoEligible = !usesCand && canUseZonoConePrep(rows: rows, maxCompEnd: maxCompEnd, usePolar: usePolar)
+        let hcaCoarseSpec = QWIndexerCoarseSpec(
+            numIndexedLayers: indexedKVSourceLayerCount,
+            indexHeads: max(1, hcaConfig.indexHeads),
+            indexDim: max(16, hcaConfig.indexHeadDim),
+            usesPolarSidecars: usePolar,
+            usesNAXFlat: usePolar && psoIdxScoreL1NAXLM4 != nil,
+            usesZonoCone: zonoEligible,
+            probeClusters: Self.learnedEmeansProbeClusters,
+            candCap: Self.learnedEmeansCandCap,
+            hardware: QWLSARooflineHardware(caps: hal.caps)
+        )
+        var hasZono = false
+        if !usesCand && emeansCoarseEnabled && QWIndexerCoarseRoofline.shouldUseCoarseEmeans(
+            activePools: maxCompEnd, flatBufferCap: min(idxScoreStride, Self.hcaFlatScoreCap),
+            spec: hcaCoarseSpec, rows: rows
+        ) {
+            let eBatchCap = learnedEmeansBatchCap(pos0: pos0, rows: rows, ratio: ratio, isCandSrc: isCandSrc, blkSz: blkSz)
+            if zonoEligible && eBatchCap >= 8 {
+                hasZono = encodeZonoConePrepIfBeneficial(
+                    enc, idxQ: idxQ, idxW: idxW, rows: rows, maxCompEnd: maxCompEnd, usePolar: usePolar)
+            }
+            if encodeSublinearLearnedL1(
+                enc, hcaLayer: hcaLayer, ratio: ratio, pos0: pos0, rows: rows,
+                usePolar: usePolar, hasZono: hasZono, isCandSrc: isCandSrc, blkSz: blkSz,
+                idxQ: idxQ, idxW: idxW, indexK: indexK, idxScores: idxScores,
+                bList: bList, bCount: bCount
+            ) {
+                return
+            }
+        }
+        if !hasZono && zonoEligible {
+            hasZono = encodeZonoConePrepIfBeneficial(
+                enc, idxQ: idxQ, idxW: idxW, rows: rows, maxCompEnd: maxCompEnd, usePolar: usePolar)
+        }
         var rowOff = 0
         while rowOff < rows {
             let batch = min(idxBatchRows, rows - rowOff)
@@ -173,87 +211,130 @@ extension QWHCAAttnOperator {
             if usesCand, let cb = candBlocksScratch, let cc = candBlockCountScratch {
                 let maxBlk = min(hcaConfig.candidateTopKBlocks, max(1, (batchCompMax + blkSz - 1) / blkSz))
                 let maxCols = maxBlk * blkSz
-                var sP = IdxScoreParams(
-                    batchRows: UInt32(batch), rowOffset: UInt32(rowOff), pos0: UInt32(pos0),
-                    compressRatio: UInt32(ratio), indexHeads: UInt32(hcaConfig.indexHeads),
-                    indexHeadDim: UInt32(hcaConfig.indexHeadDim), scoreStride: UInt32(idxScoreStride),
-                    candStride: UInt32(candStride), blockSize: UInt32(blkSz), maxCols: UInt32(maxCols)
-                )
-                enc.setComputePipelineState(psoScoreL2)
-                idxQ.bind(enc, index: 0)
-                idxW.bind(enc, index: 1)
-                indexK.bind(enc, index: 2)
-                cb.bind(enc, index: 3)
-                cc.bind(enc, index: 4)
-                idxScores.bind(enc, index: 5)
-                enc.setBytes(&sP, length: MemoryLayout<IdxScoreParams>.stride, index: 6)
-                enc.dispatchThreadgroups(MTLSize(width: (maxCols + 3) / 4, height: batch, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-                QWCoarsePoolIndex.barrierIfConcurrent(enc)
-                var kP = IdxTopKParams(
-                    batchRows: UInt32(batch), rowOffset: UInt32(rowOff), pos0: UInt32(pos0),
-                    compressRatio: UInt32(ratio), scoreStride: UInt32(idxScoreStride),
-                    outStride: UInt32(listStride), candStride: UInt32(candStride),
-                    topK: UInt32(hcaConfig.indexTopK), blockSize: UInt32(blkSz), mode: 2
-                )
-                enc.setComputePipelineState(psoTopK)
-                idxScores.bind(enc, index: 0)
-                cb.bind(enc, index: 1)
-                cc.bind(enc, index: 2)
-                bList.bind(enc, index: 3)
-                bCount.bind(enc, index: 4)
-                enc.setBytes(&kP, length: MemoryLayout<IdxTopKParams>.stride, index: 5)
-                enc.dispatchThreadgroups(MTLSize(width: batch, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-            } else {
-                let maxCols = max(1, batchCompMax)
-                var sP = IdxScoreParams(
-                    batchRows: UInt32(batch), rowOffset: UInt32(rowOff), pos0: UInt32(pos0),
-                    compressRatio: UInt32(ratio), indexHeads: UInt32(hcaConfig.indexHeads),
-                    indexHeadDim: UInt32(hcaConfig.indexHeadDim), scoreStride: UInt32(idxScoreStride),
-                    candStride: UInt32(max(1, candStride)), blockSize: UInt32(blkSz), maxCols: UInt32(maxCols)
-                )
-                enc.setComputePipelineState(psoScoreL1)
-                idxQ.bind(enc, index: 0)
-                idxW.bind(enc, index: 1)
-                indexK.bind(enc, index: 2)
-                idxScores.bind(enc, index: 3)
-                enc.setBytes(&sP, length: MemoryLayout<IdxScoreParams>.stride, index: 4)
-                enc.dispatchThreadgroups(MTLSize(width: (maxCols + 3) / 4, height: batch, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
-                QWCoarsePoolIndex.barrierIfConcurrent(enc)
-                if isCandSrc, let cb = candBlocksScratch, let cc = candBlockCountScratch {
-                    var cP = IdxTopKParams(
+                if usePolar {
+                    var mp = IdxMZFScoreParams(
                         batchRows: UInt32(batch), rowOffset: UInt32(rowOff), pos0: UInt32(pos0),
-                        compressRatio: UInt32(ratio), scoreStride: UInt32(idxScoreStride),
-                        outStride: UInt32(candStride), candStride: UInt32(candStride),
-                        topK: UInt32(hcaConfig.candidateTopKBlocks), blockSize: UInt32(blkSz), mode: 1
+                        compressRatio: UInt32(ratio), indexHeads: UInt32(hcaConfig.indexHeads),
+                        indexHeadDim: UInt32(hcaConfig.indexHeadDim), scoreStride: UInt32(idxScoreStride),
+                        candStride: UInt32(candStride), blockSize: UInt32(blkSz), maxCols: UInt32(maxCols),
+                        polarRmsByteOff: UInt32(polarRmsOff)
                     )
-                    enc.setComputePipelineState(psoTopK)
-                    idxScores.bind(enc, index: 0)
-                    cb.bind(enc, index: 1)
-                    cc.bind(enc, index: 2)
+                    let useNAX = psoIdxScoreL2NAXLM4 != nil
+                    enc.setComputePipelineState(useNAX ? psoIdxScoreL2NAXLM4! : psoIdxScoreL2LM4!)
+                    idxQ.bind(enc, index: 0)
+                    idxW.bind(enc, index: 1)
+                    indexK.bind(enc, index: 2)
                     cb.bind(enc, index: 3)
                     cc.bind(enc, index: 4)
-                    enc.setBytes(&cP, length: MemoryLayout<IdxTopKParams>.stride, index: 5)
-                    enc.dispatchThreadgroups(MTLSize(width: batch, height: 1, depth: 1),
-                                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                    idxScores.bind(enc, index: 5)
+                    enc.setBytes(&mp, length: MemoryLayout<IdxMZFScoreParams>.stride, index: 6)
+                    let step = useNAX ? 64 : 32
+                    enc.dispatchThreadgroups(MTLSize(width: (maxCols + step - 1) / step, height: batch, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                } else {
+                    var sP = IdxScoreParams(
+                        batchRows: UInt32(batch), rowOffset: UInt32(rowOff), pos0: UInt32(pos0),
+                        compressRatio: UInt32(ratio), indexHeads: UInt32(hcaConfig.indexHeads),
+                        indexHeadDim: UInt32(hcaConfig.indexHeadDim), scoreStride: UInt32(idxScoreStride),
+                        candStride: UInt32(candStride), blockSize: UInt32(blkSz), maxCols: UInt32(maxCols)
+                    )
+                    enc.setComputePipelineState(psoScoreL2)
+                    idxQ.bind(enc, index: 0)
+                    idxW.bind(enc, index: 1)
+                    indexK.bind(enc, index: 2)
+                    cb.bind(enc, index: 3)
+                    cc.bind(enc, index: 4)
+                    idxScores.bind(enc, index: 5)
+                    enc.setBytes(&sP, length: MemoryLayout<IdxScoreParams>.stride, index: 6)
+                    enc.dispatchThreadgroups(MTLSize(width: (maxCols + 3) / 4, height: batch, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 }
-                var kP = IdxTopKParams(
-                    batchRows: UInt32(batch), rowOffset: UInt32(rowOff), pos0: UInt32(pos0),
-                    compressRatio: UInt32(ratio), scoreStride: UInt32(idxScoreStride),
-                    outStride: UInt32(listStride), candStride: UInt32(max(1, candStride)),
-                    topK: UInt32(hcaConfig.indexTopK), blockSize: UInt32(blkSz), mode: 0
-                )
-                enc.setComputePipelineState(psoTopK)
-                idxScores.bind(enc, index: 0)
-                candB.bind(enc, index: 1)
-                candC.bind(enc, index: 2)
-                bList.bind(enc, index: 3)
-                bCount.bind(enc, index: 4)
-                enc.setBytes(&kP, length: MemoryLayout<IdxTopKParams>.stride, index: 5)
-                enc.dispatchThreadgroups(MTLSize(width: batch, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+                QWCoarsePoolIndex.barrierIfConcurrent(enc)
+                encodeHCATopK(
+                    enc, scores: idxScores, scoreStride: idxScoreStride,
+                    candBlocks: cb, candBlockCount: cc, outList: bList, outCount: bCount,
+                    batchRows: batch, rowOffset: rowOff, pos0: pos0, ratio: ratio,
+                    outStride: listStride, topK: hcaConfig.indexTopK,
+                    blockSize: blkSz, mode: 2, maxItems: maxCols)
+            } else {
+                let maxCols = max(1, batchCompMax)
+                if hasZono && batch >= 8 && ratio.nonzeroBitCount == 1,
+                   let pZonoScore = psoZonoScoreNAXLM4,
+                   let zQ = zonoQScratch, let zW = zonoWScratch {
+                    let zQSub = QWTensorValue(
+                        region: zQ.region, offset: zQ.offset + rowOff * 8 * 128 * 2,
+                        shape: QWTensorShape([batch, 8 * 128], .f16))
+                    let zWSub = QWTensorValue(
+                        region: zW.region, offset: zW.offset + rowOff * 8 * 4,
+                        shape: QWTensorShape([batch, 8], .f32))
+                    let layerShift = UInt32(ratio.trailingZeroBitCount & 0xF)
+                    var zp = MLAIndexerCompatParams(
+                        T: UInt32(batch), pos0: UInt32(pos0 + rowOff), qChannels: 0,
+                        idxHeads: UInt32(hcaConfig.indexHeads) | 0x1000 | (layerShift << 8),
+                        idxDim: 128, topKPools: 0,
+                        listStride: UInt32(listStride), scoreStride: UInt32(idxScoreStride))
+                    var rmsOffU = UInt32(polarRmsOff)
+                    enc.setComputePipelineState(pZonoScore)
+                    zQSub.bind(enc, index: 0)
+                    zWSub.bind(enc, index: 1)
+                    indexK.bind(enc, index: 2)
+                    idxScores.bind(enc, index: 3)
+                    enc.setBytes(&rmsOffU, length: 4, index: 5)
+                    enc.setBytes(&zp, length: MemoryLayout<MLAIndexerCompatParams>.stride, index: 6)
+                    enc.dispatchThreadgroups(
+                        MTLSize(width: (maxCols + 63) / 64, height: (batch + 7) / 8, depth: 1),
+                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                } else if usePolar {
+                    var mp = IdxMZFScoreParams(
+                        batchRows: UInt32(batch), rowOffset: UInt32(rowOff), pos0: UInt32(pos0),
+                        compressRatio: UInt32(ratio), indexHeads: UInt32(hcaConfig.indexHeads),
+                        indexHeadDim: UInt32(hcaConfig.indexHeadDim), scoreStride: UInt32(idxScoreStride),
+                        candStride: UInt32(max(1, candStride)), blockSize: UInt32(blkSz), maxCols: UInt32(maxCols),
+                        polarRmsByteOff: UInt32(polarRmsOff)
+                    )
+                    let useNAX = psoIdxScoreL1NAXLM4 != nil
+                    enc.setComputePipelineState(useNAX ? psoIdxScoreL1NAXLM4! : psoIdxScoreL1LM4!)
+                    idxQ.bind(enc, index: 0)
+                    idxW.bind(enc, index: 1)
+                    indexK.bind(enc, index: 2)
+                    idxScores.bind(enc, index: 3)
+                    enc.setBytes(&mp, length: MemoryLayout<IdxMZFScoreParams>.stride, index: 4)
+                    let step = useNAX ? 64 : 32
+                    enc.dispatchThreadgroups(MTLSize(width: (maxCols + step - 1) / step, height: (batch + 3) / 4, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                } else {
+                    var sP = IdxScoreParams(
+                        batchRows: UInt32(batch), rowOffset: UInt32(rowOff), pos0: UInt32(pos0),
+                        compressRatio: UInt32(ratio), indexHeads: UInt32(hcaConfig.indexHeads),
+                        indexHeadDim: UInt32(hcaConfig.indexHeadDim), scoreStride: UInt32(idxScoreStride),
+                        candStride: UInt32(max(1, candStride)), blockSize: UInt32(blkSz), maxCols: UInt32(maxCols)
+                    )
+                    enc.setComputePipelineState(psoScoreL1)
+                    idxQ.bind(enc, index: 0)
+                    idxW.bind(enc, index: 1)
+                    indexK.bind(enc, index: 2)
+                    idxScores.bind(enc, index: 3)
+                    enc.setBytes(&sP, length: MemoryLayout<IdxScoreParams>.stride, index: 4)
+                    enc.dispatchThreadgroups(MTLSize(width: (maxCols + 3) / 4, height: batch, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
+                QWCoarsePoolIndex.barrierIfConcurrent(enc)
+                if isCandSrc, let cb = candBlocksScratch, let cc = candBlockCountScratch {
+                    let maxBlocks = max(1, (maxCols + blkSz - 1) / blkSz)
+                    encodeHCATopK(
+                        enc, scores: idxScores, scoreStride: idxScoreStride,
+                        candBlocks: cb, candBlockCount: cc, outList: cb, outCount: cc,
+                        batchRows: batch, rowOffset: rowOff, pos0: pos0, ratio: ratio,
+                        outStride: candStride, topK: hcaConfig.candidateTopKBlocks,
+                        blockSize: blkSz, mode: 1, maxItems: maxBlocks)
+                    QWCoarsePoolIndex.barrierIfConcurrent(enc)
+                }
+                encodeHCATopK(
+                    enc, scores: idxScores, scoreStride: idxScoreStride,
+                    candBlocks: candB, candBlockCount: candC, outList: bList, outCount: bCount,
+                    batchRows: batch, rowOffset: rowOff, pos0: pos0, ratio: ratio,
+                    outStride: listStride, topK: hcaConfig.indexTopK,
+                    blockSize: blkSz, mode: 0, maxItems: maxCols)
             }
             QWCoarsePoolIndex.barrierIfConcurrent(enc)
             rowOff += batch

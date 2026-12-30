@@ -32,6 +32,39 @@ public enum QWHeadStorage: Sendable {
     case f16(QWTensorValue)
     case bf16(QWTensorValue)
     case q4g(QWHeadWeight)
+
+    /// Loaded LM-head container label reported in startup telemetry and banners.
+    public var formatName: String {
+        switch self {
+        case .f16: return "F16"
+        case .bf16: return "BF16"
+        case .q4g(let weight): return weight.formatName
+        }
+    }
+
+    /// Effective storage bits per weight element for LM-head DRAM bandwidth modeling.
+    public var bitsPerWeight: Double {
+        switch self {
+        case .f16, .bf16:
+            return 16.0
+        case .q4g(let weight):
+            let k = max(1, weight.k)
+            return 8.0 * Double(weight.containerKind.rowBytes(k: k)) / Double(k)
+        }
+    }
+
+    /// Maximum batched greedy-argmax rows the loaded LM head executes in a single weight pass.
+    public func singlePassMaxRows(vocab: Int = 0) -> Int {
+        guard vocab < (1 << 24) else { return 8 }
+        if case .q4g(let weight) = self {
+            if weight.isSHVQ || weight.isInt8NAX || weight.isSWAR
+                || weight.isIncumbentContainer || (weight.bits == 4 && weight.groupSize == 32) {
+                return 16
+            }
+            return 8
+        }
+        return 16
+    }
 }
 
 public final class QWHead {
@@ -151,8 +184,11 @@ public final class QWHead {
             if M == 1 {
                 try encode(enc, x: x, gs: gs, w: weight, y: y, softcap: softcap, logitScale: logitScale)
             } else {
-                try Self.encodeBatched(enc, hal: hal, view: weight,
-                                       x: x, gs: gs, y: y, m: M, softcap: softcap, logitScale: logitScale)
+                try Self.encodeBatched(
+                    enc, hal: hal, view: weight,
+                    x: x, gs: gs, y: y, m: M,
+                    softcap: softcap, logitScale: logitScale
+                )
             }
         }
     }
@@ -439,8 +475,25 @@ public final class QWHead {
                                 token: QWTensorValue,
                                 writeLogits: Bool = true,
                                 softcap: Float = 0.0,
-                                logitScale: Float = 1.0) throws {
+                                logitScale: Float = 1.0,
+                                multimaxParams: QWTensorValue? = nil) throws {
         let K = w.k, N = w.n
+        let hasMultiMax = (multimaxParams != nil)
+        if hasMultiMax {
+            guard let mm = multimaxParams, mm.shape.dtype == .f32, mm.shape.elementCount >= 8 else {
+                throw QWHeadError.badShape("encodeGreedyQ4g multimaxParams requires >= 8 f32 elements")
+            }
+            if w.isSHVQ || w.isSWAR || w.isInt8NAX || softcap > 0 || logitScale != 1.0 {
+                try Self.encodeQ4g(enc, hal: hal, weight: w, x: x, y: y,
+                                   softcap: softcap, logitScale: logitScale)
+                enc.memoryBarrier(scope: .buffers)
+                try encodeMultiMax(enc, logits: y, params: mm, count: N)
+                enc.memoryBarrier(scope: .buffers)
+                try encodeArgmax(enc, y: y, keysHi: keysHi, keysLo: keysLo, token: token,
+                                 N: N, softcap: 0.0, rejectNonFinite: true)
+                return
+            }
+        }
         let nTG = w.isSWAR
             ? QWGemmSWAR.headArgmaxSlots(vocabN: N, rows: 1, useNAX: hal.caps.isMetal4TensorCapable)
             : (w.isInt8NAX
@@ -501,7 +554,9 @@ public final class QWHead {
         }
         var nU = UInt32(N) | 0x8000_0000 | (writeLogits ? 0 : 0x4000_0000), kU = UInt32(K), nTG32 = UInt32(nTG)
         if w.isIncumbentContainer {
-            enc.setComputePipelineState(psoGemvArgmax)
+            enc.setComputePipelineState(
+                hasMultiMax ? try hal.pipeline("qwg_head_gemv_q4g_argmax", hasSoftcap: true) : psoGemvArgmax
+            )
         } else {
             guard let name = QWGemmAQ.headArgmaxKernelName(bits: w.bits,
                                                            group: w.groupSize,
@@ -509,7 +564,7 @@ public final class QWHead {
                 throw QWHeadError.badShape("no affine-quantised head kernel for "
                                            + "\(w.bits)-bit group \(w.groupSize)")
             }
-            enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: w.isSHVQ))
+            enc.setComputePipelineState(try hal.pipeline(name, aqSingleRow: w.isSHVQ, hasSoftcap: hasMultiMax))
         }
         w.blocks.bind(enc, index: 0)
         x.bind(enc, index: 1)
@@ -518,7 +573,9 @@ public final class QWHead {
         enc.setBytes(&kU, length: 4, index: 5)
         keysHi.bind(enc, index: 6)
         keysLo.bind(enc, index: 7)
-        if w.isSHVQ {
+        if let mm = multimaxParams {
+            mm.bind(enc, index: 8)
+        } else if w.isSHVQ {
             var sc = SIMD2<Float>(logitScale, softcap)
             enc.setBytes(&sc, length: 8, index: 8)
         }

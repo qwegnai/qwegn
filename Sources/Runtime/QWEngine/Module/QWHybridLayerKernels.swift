@@ -22,7 +22,7 @@ final class GDNLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
 
     override func encodeAttention(_ context: QWLayerDecodeContext) throws {
         let driver = context.driver
-        var enc = context.enc
+        var enc = driver.activeEnc ?? context.enc
         func mark(_ stage: String) { driver.profileStage(stage); if let a = driver.activeEnc { enc = a } }
         let sc = driver.sc
         let geometry = driver.geometry
@@ -84,7 +84,7 @@ final class GDNLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
 
     override func encodeAttentionPrefill(_ context: QWLayerPrefillContext) throws {
         let driver = context.driver
-        var enc = context.enc
+        var enc = driver.activeEnc ?? context.enc
         func mark(_ stage: String) {
             driver.profileStage(stage)
             if let a = driver.activeEnc { enc = a }
@@ -100,14 +100,20 @@ final class GDNLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
         let gdnVH = geometry.gdnVHeads
         let glogC = geometry.gdnGlogChannels
         let gi = driver.gdnIndexMap[l]   // M6 FIX: single source of truth
+        let ln1Lease = driver.pendingPrefillLn1Lease
+        driver.pendingPrefillLn1Lease = nil
         if geometry.gdnVectorDecay, let fgbProj = w.fgbProj, let fgb16 = psc.fgb16 {
             let activeLn1 = driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16)
             mark("kda.in_proj")
-            try driver.gemmBatchedH16(enc, m: T, n: qkvC, k: H, x: activeLn1, wQ4: w.inProj,
-                                      y16: driver.prefixRows(psc.qkv16, rows: T, cols: qkvC, dt: .f16))
+            let nextLease = try driver.gemmBatchedH16(
+                enc, m: T, n: qkvC, k: H, x: activeLn1, wQ4: w.inProj,
+                y16: driver.prefixRows(psc.qkv16, rows: T, cols: qkvC, dt: .f16),
+                quantLease: ln1Lease) ?? ln1Lease
             mark("kda.fgb_proj")
-            try driver.gemmBatchedH16(enc, m: T, n: fgbProj.n, k: H, x: activeLn1, wQ4: fgbProj,
-                                      y16: driver.prefixRows(fgb16, rows: T, cols: fgbProj.n, dt: .f16))
+            try driver.gemmBatchedH16(
+                enc, m: T, n: fgbProj.n, k: H, x: activeLn1, wQ4: fgbProj,
+                y16: driver.prefixRows(fgb16, rows: T, cols: fgbProj.n, dt: .f16),
+                quantLease: nextLease)
             mark("kda.gates")
             let fgbRows = driver.prefixRows(fgb16, rows: T, cols: fgbProj.n, dt: .f16)
             let betasRows = driver.prefixRows(psc.betas, rows: T, cols: gdnVH, dt: .f32)
@@ -313,29 +319,11 @@ final class GDNLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
                 enc.dispatchThreadgroups(MTLSize(width: (geometry.gdnTotalN + 3) / 4, height: 1, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: rowPaired ? 64 : 128, height: 1, depth: 1))
             } else {
-                guard let name = QWGemmAQ.gdnInProjDecodeKernelName(bits: view.bits, group: view.groupSize, isSHVQ: view.isSHVQ) else {
-                    throw QWEngineDriverError.state("no batched GDN decode kernel for \(view.bits)-bit g\(view.groupSize)")
-                }
-                let pso = try driver.hal.pipeline(name)
-                enc.setComputePipelineState(pso)
-                view.blocks.bind(enc, index: 0)
-                activeLn1.bind(enc, index: 1)
-                gdnBuf16.bind(enc, index: 3)
-                var nU = UInt32(geometry.gdnTotalN) | 0x4000_0000 | (UInt32(B) << 24)
-                var kU = UInt32(H)
-                enc.setBytes(&nU, length: 4, index: 4)
-                enc.setBytes(&kU, length: 4, index: 5)
-                gdnBuf16.bind(enc, index: 8)
-                w.aLog.bind(enc, index: 9)
-                w.dtBias.bind(enc, index: 10)
-                controlsBuf.bind(enc, index: 11)
-                controlsBuf.bind(enc, index: 12)
-                let shvq4TG = !driver.hal.caps.isMetal4TensorCapable && view.isSHVQ && view.bits == 4
-                let reqThreads = (geometry.gdnTotalN >= driver.hal.caps.gpuCores * 256 && pso.effectiveMaxThreadsPerThreadgroup >= 1024) ? 512 : 256
-                let threads = shvq4TG ? pso.clampedSimdThreads(reqThreads) : 128
-                let rowsPerTG = max(1, threads / 32) * 4
-                enc.dispatchThreadgroups(MTLSize(width: (geometry.gdnTotalN + rowsPerTG - 1) / rowsPerTG, height: 1, depth: 1),
-                                         threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+                try batchMLP.encodeAQGDNProjection(
+                    enc, input: activeLn1, weight: view, output: gdnBuf16,
+                    controls: QWMTPBatchedMLP.GDNControls(aLog: w.aLog, bias: w.dtBias, output: controlsBuf),
+                    activeRows: B
+                )
             }
             enc.memoryBarrier(scope: .buffers)
             let gdnStride = geometry.gdnTotalN
@@ -378,7 +366,7 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
 
     override func encodeAttention(_ context: QWLayerDecodeContext) throws {
         let driver = context.driver
-        var enc = context.enc
+        var enc = driver.activeEnc ?? context.enc
         func mark(_ stage: String) { driver.profileStage(stage); if let a = driver.activeEnc { enc = a } }
         let sc = driver.sc
         let geometry = driver.geometry
@@ -411,6 +399,7 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
                 enc, mlaW: mlaW, kv: views, attOut: attOutRow,
                 fullAttnLayer: fullAttnIdx, pos0: pos, rows: 1, ln1: sc.ln1, mropePositions: mropePos,
                 stage: QWEngineDriver.decodeProfileEnabled ? { name in driver.profileStage(name); return driver.activeEnc } : nil)
+            enc = driver.activeEnc ?? enc
             driver.captureDFlyIndexIfNeeded(enc, mla: mla, session: context.session, virtualLayer: l, srcRowOffset: 0, rows: 1)
             if QWLSAExactMassProbe.isEnabled { try driver.probeMLADSAMassIfNeeded(enc: &enc, fullAttnIdx: fullAttnIdx, pos: pos, views: views, mla: mla) }
             mark("mla.o_proj")
@@ -424,6 +413,9 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
         let qkvCols = w.qkvProj.n
         let attnYSlice = driver.prefixRows(sc.attnY16, rows: 1, cols: qkvCols, dt: .f16)
         try driver.gemvH16T4(enc, n: qkvCols, k: H, x: sc.ln1, gs: sc.gs, wQ4: w.qkvProj, y16: attnYSlice)
+        try driver.encodeAttnGateRank1IfNeeded(
+            enc, attn: w, x: sc.ln1, y: attnYSlice, rows: 1, yRowStride: qkvCols,
+            uniformScale: context.session.rank1AdapterScale)
         if let gateProj = w.gateProj {
             let gateSlice = driver.prefixRows(sc.attnGate16, rows: 1, cols: geometry.qHeads, dt: .f16)
             try driver.gemvH16T4(enc, n: geometry.qHeads, k: H, x: sc.ln1, gs: sc.gs, wQ4: gateProj, y16: gateSlice)
@@ -491,15 +483,21 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
             mbsa.encodeSelectAndAttend(enc, qgate: sc.qR, kv: views, out: sc.attOut,
                                        layerIndex: fullAttnIdx, pos0: pos, rows: 1,
                                        partials: sc.partials)
-        } else if layerSW == 0, let lsa = driver.lsaOperator,
-                  !(context.session.batchedDecodeTouched && pos < lsa.config.denseBypassThreshold) {
-            let isSparse = pos >= lsa.decodeSparseThreshold(kvBits: views.k.mode.bitsPerElement)
+        } else if layerSW == 0, let lsa = driver.lsaOperator {
+            let useOnlineKappa = context.session.stochastic.map { !$0.config.isGreedy && !$0.config.hasExplicitSeed } ?? false
+            let decThresh = lsa.decodeSparseThreshold(
+                kvBits: views.k.mode.bitsPerElement, sequenceLength: pos, useOnlineKappa: useOnlineKappa)
+            let isSparse = useOnlineKappa
+                ? QWLSARooflineCalibrator.shouldActivateSparse(
+                    effectiveLength: pos, threshold: decThresh,
+                    wasPreviouslySparse: context.session.lsaWasSparseDecode)
+                : (pos >= decThresh)
             lsa.encodeIndexAndCluster(enc, qgate: sc.qR, kIn: sc.kR,
                                       fullAttnLayer: fullAttnIdx, pos0: pos, rows: 1,
                                       qMode: isSparse ? .allRows : .none)
             if isSparse {
                 lsa.encodeSelectBlocks(enc, fullAttnLayer: fullAttnIdx, pos0: pos, rows: 1)
-                let activeKeys = min(pos + 1, lsa.config.alignedBudget + 640)
+                let activeKeys = min(pos + 1, lsa.effectiveBudget(forSequenceLength: pos + 1) + 640)
                 try attnDecode.encodeSparse(
                     enc, qgate: sc.qR, kv: views,
                     knew: sc.kR, vnew: sc.v16,
@@ -534,265 +532,15 @@ final class FullAttentionLayerKernel: DenseLayerKernel, QWLayerKernel, @unchecke
         // o_proj (K = qHeads·headDim = 6144 — the C08 law, NOT 5120)
         try driver.gemvH16T4(enc, n: H, k: geometry.qHeads * geometry.headDim,
                       x: sc.attOut, gs: sc.gs48, wQ4: w.o, y16: sc.o16)
+        try driver.encodeAttnORank1IfNeeded(
+            enc, attn: w, x: sc.attOut, y: sc.o16, rows: 1,
+            uniformScale: context.session.rank1AdapterScale)
         if let oBias = w.oBias {
             try QWNorm.encodeAddBiasF16(enc, hal: driver.hal, x: sc.o16, bias: oBias, rows: 1, cols: H)
         }
     }
 
     override func encodeAttentionPrefill(_ context: QWLayerPrefillContext) throws {
-        let driver = context.driver
-        var enc = context.enc
-        let psc = driver.psc
-        let geometry = driver.geometry
-        let l = context.layer
-        let w = context.weights.attn!
-        let T = context.rows
-        let pos = context.position
-        let H = geometry.hidden
-        let qOut = geometry.qProjOut, qC = geometry.qChannels, kvC = geometry.kvChannels
-        let fullAttnIdx = driver.attnIndexMap[l]
-        let views = context.session.attnKVViews[fullAttnIdx]
-        if let mla = driver.mlaOperator, let mlaW = w.mla {
-            let vCols = w.o.k
-            let activeLn1 = driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16)
-            let latRows = driver.prefixRows(mla.mlaLatentScratch, rows: T, cols: w.qkvProj.n, dt: .f16)
-            let qFullRows = driver.prefixRows(mla.mlaQFullScratch, rows: T, cols: mlaW.qBProj.n, dt: .f16)
-            let attOutRows = driver.prefixRows(psc.attOut, rows: T, cols: vCols, dt: .f16)
-            var enc = enc
-            func mark(_ stage: String) -> (any MTLComputeCommandEncoder)? {
-                driver.profileStage(stage)
-                if let a = driver.activeEnc { enc = a }
-                return driver.activeEnc
-            }
-            let mropePos = context.session.mropeSlice(pos: pos, count: T, mropeLayout: mla.mropeLayout)
-            _ = mark("mla.qkv_a_proj")
-            try driver.gemmBatchedH16(enc, m: T, n: w.qkvProj.n, k: H, x: activeLn1, wQ4: w.qkvProj, y16: latRows)
-            _ = mark("mla.latent_prep")
-            mla.encodeLatentPrepAndPool(
-                enc, ln1: activeLn1,
-                mlaW: mlaW, kv: views,
-                fullAttnLayer: fullAttnIdx, pos0: pos, rows: T,
-                mropePositions: mropePos)
-            _ = mark("mla.q_b_proj")
-            let qBInput = mla.isDirectQ
-                ? activeLn1
-                : driver.prefixRows(mla.qResidScratch, rows: T, cols: mlaW.qBProj.k, dt: .f16)
-            try driver.gemmBatchedH16(enc, m: T, n: mlaW.qBProj.n, k: mlaW.qBProj.k, x: qBInput, wQ4: mlaW.qBProj, y16: qFullRows)
-            mla.encodeScoreSelectAbsorbAttendAndProjUV(
-                enc, mlaW: mlaW, kv: views,
-                attOut: attOutRows,
-                fullAttnLayer: fullAttnIdx, pos0: pos, rows: T,
-                ln1: activeLn1,
-                mropePositions: mropePos,
-                stage: QWEngineDriver.prefillProfileEnabled ? mark : nil)
-            driver.captureDFlyIndexIfNeeded(enc, mla: mla, session: context.session, virtualLayer: context.layer, srcRowOffset: T - 1, rows: 1)
-            _ = mark("mla.o_proj")
-            enc = driver.activeEnc ?? enc
-            let o32Out: QWTensorValue? = (context.isIsolatedLayerVisit && psc.o32 != nil)
-                ? driver.prefixRows(psc.o32!, rows: T, cols: H, dt: .f32) : nil
-            try driver.gemmBatchedH16(enc, m: T, n: H, k: vCols,
-                           x: attOutRows,
-                           wQ4: w.o,
-                           y16: driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16),
-                           y32Out: o32Out)
-            return
-        }
-        if context.weights.mhc == nil {
-            driver.profileStage("attn.gqa")
-            enc = driver.activeEnc ?? enc
-        }
-        let qkvCols = w.qkvProj.n
-        let ln1Slice = driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16)
-        if let gateProj = w.gateProj {
-            let gateSlice = driver.prefixRows(psc.attnGate16, rows: T, cols: geometry.qHeads, dt: .f16)
-            try driver.gemmBatchedH16(enc, m: T, n: geometry.qHeads, k: H, x: ln1Slice, wQ4: gateProj, y16: gateSlice)
-        }
-        let prefillRopePos = max(0, pos + context.session.roundRecord.mropeDelta)
-        let pkRope = driver.perKindRopeTables[w.layerKind]
-        let prefillTurnTable = context.session.mropeTurnTableSlice(pos: pos, count: T, rotaryDims: geometry.rotaryDims)
-        let qOutRows = driver.prefixRows(psc.attQR16, rows: T, cols: qOut, dt: .f16)
-        let kOutRows = driver.prefixRows(psc.attKR16, rows: T, cols: kvC, dt: .f16)
-        let vOutRows = driver.prefixRows(psc.attV16, rows: T, cols: kvC, dt: .f16)
-        if prefillTurnTable == nil, let pk = pkRope, pk.rotaryDims != geometry.rotaryDims, pk.rotaryDims % 16 != 0 {
-            let qTmp = driver.prefixRows(psc.attnY16, rows: T, cols: qOut, dt: .f16)
-            let kOff = ((T * qOut * 2 + 15) & ~15)
-            let kTmp = QWTensorValue(region: psc.attnY16.region, offset: psc.attnY16.offset + kOff,
-                                     shape: QWTensorShape([T * kvC], .f16))
-            try driver.gemmBatchedH16(enc, m: T, n: qOut, k: H, x: ln1Slice, wQ4: w.q, y16: qTmp)
-            try driver.gemmBatchedH16(enc, m: T, n: kvC, k: H, x: ln1Slice, wQ4: w.k, y16: kTmp)
-            try driver.gemmBatchedH16(enc, m: T, n: kvC, k: H, x: ln1Slice, wQ4: w.v, y16: vOutRows)
-            try Self.encodePerKindQKNorm(enc, driver: driver, w: w, qIn: qTmp, kIn: kTmp, vIn: vOutRows, rows: T)
-            try QWRopeApply.encodeZeroTail(
-                enc, hal: driver.hal, x: qTmp, out: qOutRows, table: pk.table,
-                seqLen: T, numHeads: geometry.qHeads, headDim: geometry.headDim,
-                rotaryDims: pk.rotaryDims, posOffset: prefillRopePos, zeroTail: false)
-            try QWRopeApply.encodeZeroTail(
-                enc, hal: driver.hal, x: kTmp, out: kOutRows, table: pk.table,
-                seqLen: T, numHeads: geometry.kvHeads, headDim: geometry.headDim,
-                rotaryDims: pk.rotaryDims, posOffset: prefillRopePos, zeroTail: false)
-        } else {
-            let attnYSlice = driver.prefixRows(psc.attnY16, rows: T, cols: qkvCols, dt: .f16)
-            try driver.gemmBatchedH16(enc, m: T, n: qkvCols, k: H, x: ln1Slice, wQ4: w.qkvProj, y16: attnYSlice)
-            let isNoPE = geometry.virtualLayerIsNoPE(l)
-            let activeTable = (isNoPE ? nil : prefillTurnTable) ?? pkRope.map {
-                $0.table.slice(byteOffset: prefillRopePos * $0.rotaryDims * 4, count: T * $0.rotaryDims, dtype: .f32)
-            }
-            let activeRotDims: Int? = isNoPE ? 0 : ((prefillTurnTable == nil) ? pkRope?.rotaryDims : nil)
-            try driver.ropeApply.encodeExtractQK(enc, hal: driver.hal, attnY: attnYSlice,
-                                                  qOut: qOutRows, kOut: kOutRows, vOut: vOutRows,
-                                                  wq: w.wq, wk: w.wkTiled, qkvBias: w.qkvBias,
-                                                  positionStart: prefillRopePos, count: T, inRowCols: qkvCols,
-                                                  customTable: activeTable, rotaryDims: activeRotDims)
-        }
-        if let mbsa = driver.mbsaOperator, let mbsaW = w.mbsa, pos + T <= mbsa.maxContext {
-            let idxCols = geometry.mbsaIdxCols
-            if let idxProj = mbsaW.qkvIdxProj {
-                try driver.gemmBatchedH16(
-                    enc, m: T, n: idxCols, k: H,
-                    x: driver.prefixRows(psc.ln1, rows: T, cols: H, dt: .f16),
-                    wQ4: idxProj,
-                    y16: driver.prefixRows(mbsa.idxQKVScratch, rows: T, cols: idxCols, dt: .f16))
-                enc.memoryBarrier(scope: .buffers)
-                mbsa.encodeIndexPrep(enc, weights: mbsaW, ropeTable: driver.ropeApply.tableTensor,
-                                     layerIndex: fullAttnIdx, pos0: pos, rows: T)
-            } else {
-                let idxSlice = QWTensorValue(
-                    region: psc.attnY16.region,
-                    offset: psc.attnY16.offset + geometry.attnTotalN * 2,
-                    shape: QWTensorShape([T * qkvCols - geometry.attnTotalN], .f16))
-                mbsa.encodeIndexPrep(enc, weights: mbsaW, ropeTable: driver.ropeApply.tableTensor,
-                                     layerIndex: fullAttnIdx, pos0: pos, rows: T,
-                                     qkvSource: idxSlice, qkvRowStrideCols: qkvCols)
-            }
-        }
-        let layerSW = geometry.virtualLayerSlidingWindow(l)
-        let prefillSparseThresh = driver.lsaOperator?.prefillSparseThreshold(kvBits: views.k.mode.bitsPerElement)
-            ?? driver.lsaConfig.denseBypassThreshold
-        let isLSASparse = (layerSW == 0 && driver.lsaOperator != nil && (pos + T) > prefillSparseThresh)
-        let useNAX = driver.hal.caps.supportsSimdgroupMMA
-            && driver.geometry.supportsNAXPagedAttnPrefill
-            && driver.pagedAttnPrefill.supportsPrefill(mode: views.k.mode, sparse: isLSASparse)
-        if layerSW == 0, let lsa = driver.lsaOperator {
-            let qMode: QWLSAOperator.IndexPrepQMode = !isLSASparse
-                ? .none
-                : (useNAX ? .tiled32 : .allRows)
-            lsa.encodeIndexAndCluster(
-                enc,
-                qgate: driver.prefixRows(psc.attQR16, rows: T, cols: qOut, dt: .f16),
-                kIn: driver.prefixRows(psc.attKR16, rows: T, cols: kvC, dt: .f16),
-                fullAttnLayer: fullAttnIdx, pos0: pos, rows: T, qMode: qMode)
-        }
-        // Pad to the SELECTED prefill backend's tile (32 rows, 64 for
-        // the quad kernel) — a hardcoded 32 crashed quad at S=32. Only the
-        // 27B's NAX prefill reads whole tiles; the standard path does not.
-        let padTile = driver.attnPrefill.tileRows
-        let sp = (T + padTile - 1) / padTile * padTile
-        if sp > T && QWEngineDriver.zeroPadServes(geometry: geometry) {
-            try driver.encodeZeroPadAttn(enc, q: psc.attQR16, k: psc.attKR16, v: psc.attV16, t: T, sp: sp)
-        }
-        if let mbsa = driver.mbsaOperator, w.mbsa != nil,
-           pos + T > mbsa.config.denseEquivalenceTokens, pos + T <= mbsa.maxContext {
-            driver.encodePagedKVWrite(enc, kv: views,
-                               k: driver.prefixRows(psc.attKR16, rows: T, cols: kvC, dt: .f16),
-                               v: driver.prefixRows(psc.attV16, rows: T, cols: kvC, dt: .f16),
-                               startPos: pos, t: T)
-            enc.memoryBarrier(scope: .buffers)
-            mbsa.encodeSelectAndAttend(
-                enc,
-                qgate: driver.prefixRows(psc.attQR16, rows: T, cols: qOut, dt: .f16),
-                kv: views,
-                out: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
-                layerIndex: fullAttnIdx, pos0: pos, rows: T,
-                partials: T == 1 ? driver.sc.partials : (T <= 8 ? driver.mtpSharedAttentionPartials : nil))
-        } else if isLSASparse, let lsa = driver.lsaOperator {
-            driver.encodePagedKVWrite(enc, kv: views,
-                               k: driver.prefixRows(psc.attKR16, rows: T, cols: kvC, dt: .f16),
-                               v: driver.prefixRows(psc.attV16, rows: T, cols: kvC, dt: .f16),
-                               startPos: pos, t: T)
-            lsa.encodeSelectBlocks(enc, fullAttnLayer: fullAttnIdx, pos0: pos, rows: T, tiled32: useNAX)
-            let blockListTV = lsa.blockList(forFullAttnLayer: fullAttnIdx)
-            let blockCountTV = lsa.blockCount(forFullAttnLayer: fullAttnIdx)
-            if !useNAX {
-                try driver.pagedAttnPrefillGeneral.encodeSparse(
-                    enc,
-                    qgate: driver.prefixRows(psc.attQR16, rows: sp, cols: qOut, dt: .f16),
-                    kv: views,
-                    out: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
-                    blockList: blockListTV,
-                    blockCount: blockCountTV,
-                    pos: pos, T: T, listStride: lsa.listStride)
-            } else {
-                try driver.pagedAttnPrefill.encodeSparse(
-                    enc,
-                    qgate: driver.prefixRows(psc.attQR16, rows: sp, cols: qOut, dt: .f16),
-                    kv: views,
-                    out: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
-                    blockList: blockListTV,
-                    blockCount: blockCountTV,
-                    pos: pos, T: T, listStride: lsa.listStride)
-            }
-        } else if !useNAX {
-            // General scalar prefill fallback for unsupported attention shapes.
-            driver.encodePagedKVWrite(enc, kv: views,
-                               k: driver.prefixRows(psc.attKR16, rows: T, cols: kvC, dt: .f16),
-                               v: driver.prefixRows(psc.attV16, rows: T, cols: kvC, dt: .f16),
-                               startPos: pos, t: T)
-            try driver.pagedAttnPrefillGeneral.encode(enc,
-                                               qgate: driver.prefixRows(psc.attQR16, rows: sp, cols: qOut, dt: .f16),
-                                               kv: views,
-                                               out: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
-                                               pos: pos, T: T, slidingWindow: layerSW)
-        } else if driver.hal.caps.isMetal4TensorCapable && pos == 0 && T < 128
-                    && driver.geometry.matchesHead256GQA6Kernel
-                    && driver.geometry.hasPackedAttnOutputGate && layerSW == 0 {
-            try driver.attnPrefill.encode(enc,
-                                          qgate: driver.prefixRows(psc.attQR16, rows: sp, cols: qOut, dt: .f16),
-                                          k: driver.prefixRows(psc.attKR16, rows: sp, cols: kvC, dt: .f16),
-                                          v: driver.prefixRows(psc.attV16, rows: sp, cols: kvC, dt: .f16),
-                                          out: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
-                                          S: T)
-            driver.encodePagedKVWrite(enc, kv: views,
-                               k: driver.prefixRows(psc.attKR16, rows: T, cols: kvC, dt: .f16),
-                               v: driver.prefixRows(psc.attV16, rows: T, cols: kvC, dt: .f16),
-                               startPos: pos, t: T)
-        } else {
-            // NAX paged prefill: write KV pool, then attend over all cached tokens.
-            driver.encodePagedKVWrite(enc, kv: views,
-                               k: driver.prefixRows(psc.attKR16, rows: T, cols: kvC, dt: .f16),
-                               v: driver.prefixRows(psc.attV16, rows: T, cols: kvC, dt: .f16),
-                               startPos: pos, t: T)
-            try driver.pagedAttnPrefill.encode(enc,
-                                               qgate: driver.prefixRows(psc.attQR16, rows: sp, cols: qOut, dt: .f16),
-                                               kv: views,
-                                               out: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
-                                               pos: pos, T: T, slidingWindow: layerSW)
-        }
-        if w.gateProj != nil, let gatePSO = driver.headwiseGatePSO {
-            try Self.encodeHeadwiseGate(
-                enc, hal: driver.hal, pso: gatePSO,
-                attOut: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
-                gate: driver.prefixRows(psc.attnGate16, rows: T, cols: geometry.qHeads, dt: .f16),
-                seqLen: T, qHeads: geometry.qHeads, headDim: geometry.headDim)
-        }
-        let o32Out: QWTensorValue? = (context.isIsolatedLayerVisit && psc.o32 != nil && w.oBias == nil)
-            ? driver.prefixRows(psc.o32!, rows: T, cols: H, dt: .f32) : nil
-        try driver.gemmBatchedH16(enc, m: T, n: H, k: qC,
-                       x: driver.prefixRows(psc.attOut, rows: T, cols: qC, dt: .f16),
-                       wQ4: w.o,
-                       y16: driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16),
-                       y32Out: o32Out)
-        if let oBias = w.oBias {
-            let activeO16 = driver.prefixRows(psc.o16, rows: T, cols: H, dt: .f16)
-            try QWNorm.encodeAddBiasF16(
-                enc, hal: driver.hal,
-                x: activeO16,
-                bias: oBias, rows: T, cols: H)
-            if context.isIsolatedLayerVisit, let o32 = psc.o32 {
-                try QWGemm.encodeCastF16ToF32(
-                    enc, hal: driver.hal, x16: activeO16,
-                    y32: driver.prefixRows(o32, rows: T, cols: H, dt: .f32),
-                    count: T * H)
-            }
-        }
+        try encodeFullAttentionPrefillImpl(context)
     }
 }

@@ -48,9 +48,14 @@ extension QWEngineDriver {
         }
         if dflyDrafter != nil { guard session.dflySlot != nil else { return false } }
         let count = verifyWindow.rows - 1
-        if lsaOperator != nil {
-            let decodeThresh = mtpVerifySparseThreshold(activeRows: 2, kvMode: kvMode)
-            let verifyThresh = mtpVerifySparseThreshold(activeRows: verifyWindow.rows, kvMode: kvMode)
+        if let lsa = lsaOperator {
+            let useOnlineKappa = session.stochastic.map { !$0.config.isGreedy && !$0.config.hasExplicitSeed } ?? false
+            let decodeThresh = lsa.decodeSparseThreshold(
+                kvBits: kvMode.bitsPerElement,
+                sequenceLength: session.position + 1, useOnlineKappa: useOnlineKappa)
+            let verifyThresh = mtpVerifySparseThreshold(
+                activeRows: verifyWindow.rows, kvMode: kvMode,
+                sequenceLength: session.position + verifyWindow.rows / 2, useOnlineKappa: useOnlineKappa)
             if (session.position < decodeThresh && session.position + verifyWindow.rows > decodeThresh)
                 || (session.position < verifyThresh && session.position + verifyWindow.rows > verifyThresh) {
                 return false
@@ -256,7 +261,8 @@ extension QWEngineDriver {
                 && isUnconstrained && effectiveRelaxedMargin == 0
                 && dflashDrafter.map { $0.stochasticProposalBuffers != nil } ?? false
             if owner == nil, !mtpStageProfiling, !mtpVerificationProfiling, coldEvents == nil,
-               engramRuntime == nil, asyncSpecAllowed, let dsparkDrafter, !dsparkDrafter.schedulerEnabled,
+               engramRuntime == nil, asyncSpecAllowed, let dsparkDrafter,
+               (!dsparkDrafter.schedulerEnabled || count <= 3),
                count <= dsparkDrafter.config.maxDrafts, !QWDSparkDrafter.stageProfileEnabled,
                let table = mtpDeviceEmbedding {
                 guard let dsSlot = session.dsparkSlot else {
@@ -345,9 +351,6 @@ extension QWEngineDriver {
                         pending: pending, count: count, owner: owner, draftCompleted: draftCompleted)
                     drafts = proposed.drafts; proposals = proposed.proposals; draftedPairs = proposed.draftedPairs
                     syncGPUProposalBuffers = proposed.gpuProposalBuffers
-                    if session.dsparkRoundStartNs != nil {
-                        session.dsparkRoundStartNs = DispatchTime.now().uptimeNanoseconds
-                    }
                 } else if let dflashDrafter {
                     guard let dSlot = session.dflashSlot else {
                         try? drainPendingCommitIfNeeded()
@@ -737,38 +740,10 @@ extension QWEngineDriver {
         session.roundRecord.outputCount = session.generated
         session.roundRecord.mtpPhysicalRows = basePairs + retainedPairs
         mtpDraftAccepted += decision.acceptedDrafts
-        if isSparseMoENeuralBackoffEligible, !usedPLDThisRound, draftedPairs > 0 {
-            var backoff = session.neuralDraftBackoff ?? QWSpeculationBackoff(
-                drafts: max(1, verifyWindow.rows - 1),
-                minAcceptance: 0.25,
-                window: 8,
-                initialCooldown: 16,
-                maxCooldown: 128
-            )
-            let acceptedNeural = min(draftedPairs, decision.acceptedDrafts)
-            backoff.recordSpeculativeRound(
-                acceptedDrafts: acceptedNeural,
-                draftedPairs: draftedPairs
-            )
-            session.neuralDraftBackoff = backoff
-        }
-        if dflashDrafter != nil {
-            if !mtpStageProfiling && !usedPLDThisRound {
-                if !session.moeDraftProbs.isEmpty {
-                    session.moeCostPolicy?.observe(
-                        draftProbs: session.moeDraftProbs,
-                        verifiedDrafts: drafts.count,
-                        accepted: decision.acceptedDrafts)
-                } else {
-                    let roundMs = session.dflashRoundStartNs.map { Double(DispatchTime.now().uptimeNanoseconds - $0) / 1_000_000 }
-                    session.dflashPolicy.observeRound(
-                        draftCount: drafts.count, accepted: decision.acceptedDrafts, roundMs: roundMs,
-                        isGreedy: !stochastic, hasExplicitSeed: session.stochastic?.config.hasExplicitSeed ?? false)
-                }
-            }
-            session.moeDraftProbs.removeAll(keepingCapacity: true)
-            session.dflashRoundStartNs = nil
-        }
+        recordCommittedSpeculationTelemetry(
+            session: session, verifyWindow: verifyWindow, drafts: drafts,
+            decision: decision, draftedPairs: draftedPairs,
+            usedPLDThisRound: usedPLDThisRound, stochastic: stochastic)
         if stochastic, (activeConstraint?.constraint.isUnconstrainedNow ?? true) {
             for tok in decision.tokens {
                 if let prev1 = session.tokenHistory.last {

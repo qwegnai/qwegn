@@ -330,7 +330,8 @@ extension QWDFlashDrafter {
             let maxDSpinePos = min(bs.refineTable.shape.elementCount / 256, candidatesOut.shape.elementCount / 16)
             guard pos < maxDSpinePos else { return false }
             probDiscount = 1.0
-            let softcap = Double(config.finalLogitSoftcapping)
+            let softcap = Double(effectiveRefineSoftcap)
+            let logitScale = Double(config.logitOutputMultiplier)
             let tBuf = bs.refineTable.region.buffer
             let tPtr = tBuf.contents().advanced(by: bs.refineTable.region.base + bs.refineTable.offset)
                 .assumingMemoryBound(to: Float.self)
@@ -352,7 +353,9 @@ extension QWDFlashDrafter {
                     guard (0..<vocabs.scoreVocab).contains(cand), cand != 0x7fff_ffff else { continue }
                     var s = Double(tPtr[rowBase + k])
                     guard s.isFinite else { continue }
+                    if logitScale != 1.0 { s *= logitScale }
                     if softcap > 0 { s = softcap * tanh(max(-15.0, min(15.0, s / softcap))) }
+                    guard s.isFinite else { continue }
                     scoreScratch.append((cand, s))
                 }
                 return !scoreScratch.isEmpty

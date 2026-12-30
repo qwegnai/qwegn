@@ -18,13 +18,20 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
     private let metaLock = NSLock()
     private var recurrentOnlyKeys: Set<String> = []
     private var noLogitsKeys: Set<String> = []
+    private var knownDFlashMarkers: Set<String> = []
     public var onEvict: ((Int, Int) -> Void)?
+    public var onEvictBlob: ((String, Data, Int) -> Void)?
 
-    public init(byteLimit: Int, maxSlots: Int = FNPrefixWarmStore.defaultMaxSlots) {
+    public init(
+        byteLimit: Int,
+        maxSlots: Int = FNPrefixWarmStore.defaultMaxSlots,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) {
         let store = QWSlotPinnedLRUStore<String, Data>(
             byteLimit: byteLimit,
             maxSlots: maxSlots,
-            rootPrefixTokenCount: Self.rootPrefixTokenCount
+            rootPrefixTokenCount: Self.rootPrefixTokenCount,
+            nowProvider: nowProvider
         )
         self.core = store
         store.onRemove = { [weak self] key in
@@ -33,8 +40,9 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
                 _ = self?.noLogitsKeys.remove(key)
             }
         }
-        store.onEvict = { [weak self] _, entry in
+        store.onEvict = { [weak self] key, entry in
             guard entry.charge > 0 else { return }
+            self?.onEvictBlob?(key, entry.value, entry.tokenCount)
             self?.onEvict?(entry.tokenCount, entry.charge)
         }
     }
@@ -62,11 +70,22 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
         core.isSharedBaseKey(name)
     }
 
+    /// Strips drafter-specific tags from `dflashMarker` while preserving structural KV mode suffixes (`mzf_polar`).
+    public static func slotRootMarker(of dflashMarker: String?) -> String? {
+        guard let marker = dflashMarker, !marker.isEmpty else { return nil }
+        if marker == "mzf_polar" || marker.hasSuffix("+mzf_polar") {
+            return "mzf_polar"
+        }
+        return nil
+    }
+
     public static func rootHash(history: [Int64], kvMode: FNKVStorageMode, hasMTP: Bool,
                                 dflashMarker: String? = nil) -> UInt64 {
         let n = min(rootPrefixTokenCount, history.count)
-        return QWHyperStreamRuntime.fnPrefixHash(tokens: history.prefix(n), kvMode: kvMode,
-                                        hasMTP: hasMTP, dflashMarker: dflashMarker)
+        return QWHyperStreamRuntime.fnPrefixHash(
+            tokens: history.prefix(n), kvMode: kvMode,
+            hasMTP: hasMTP, dflashMarker: slotRootMarker(of: dflashMarker)
+        )
     }
 
     public func sharedBranchPrefixLength(for history: [Int64]) -> Int? {
@@ -81,11 +100,26 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
         return Self.hash(in: name) == String(format: "%016llx", expected)
     }
 
+    private func recordAndCompatibleSlotMarkers(for dflashMarker: String?) -> [String?] {
+        let base = Self.slotRootMarker(of: dflashMarker)
+        if let df = dflashMarker, df != base {
+            _ = metaLock.withLock { knownDFlashMarkers.insert(df) }
+            return [df, base]
+        }
+        let known = metaLock.withLock {
+            knownDFlashMarkers.filter { Self.slotRootMarker(of: $0) == base }.sorted()
+        }
+        return [base] + known.map { Optional($0) }
+    }
+
     public func resolveSlot(rootHash: UInt64, history: [Int64], kvMode: FNKVStorageMode,
                             hasMTP: Bool, dflashMarker: String? = nil) -> Int {
-        core.resolveSlot(rootHash: rootHash, history: history) { name, count in
-            Self.matchesEntry(name: name, count: count, history: history,
-                              kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashMarker)
+        let candidateMarkers = recordAndCompatibleSlotMarkers(for: dflashMarker)
+        return core.resolveSlot(rootHash: rootHash, history: history) { name, count in
+            candidateMarkers.contains { marker in
+                Self.matchesEntry(name: name, count: count, history: history,
+                                  kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker)
+            }
         }
     }
 
@@ -98,10 +132,20 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
         hasMTP: Bool,
         dflashMarker: String? = nil
     ) {
-        core.prepareSlotForStore(slot: slot, history: history, incomingBytes: incomingBytes) { name, count in
-            Self.matchesEntry(name: name, count: count, history: history,
-                              kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashMarker)
+        let candidateMarkers = recordAndCompatibleSlotMarkers(for: dflashMarker)
+        core.prepareSlotForStore(
+            slot: slot, history: history, incomingBytes: incomingBytes, allowSameTurnTailBase: false
+        ) { name, count in
+            candidateMarkers.contains { marker in
+                Self.matchesEntry(name: name, count: count, history: history,
+                                  kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker)
+            }
         }
+    }
+
+    @discardableResult
+    public func evictIdleEntries(olderThan cutoff: Date) -> Int {
+        core.evictIdleEntries(olderThan: cutoff)
     }
 
     public func forget(name: String) {
@@ -112,9 +156,18 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
         core.makeRoom(for: incomingBytes, activeSlot: activeSlot)
     }
 
+    public static func isPrefixAncestor(
+        name: String, history: [Int64], kvMode: FNKVStorageMode, hasMTP: Bool, dflashMarker: String?
+    ) -> Bool {
+        guard let count = tokenCount(in: name), count > 0, count < history.count else { return false }
+        return matchesEntry(name: name, count: count, history: history, kvMode: kvMode,
+                            hasMTP: hasMTP, dflashMarker: dflashMarker)
+    }
+
     public func store(name: String, blob: Data, slot: Int? = nil, rootHash: UInt64? = nil,
                       history: [Int64]? = nil, isSharedBase: Bool = false,
-                      isBranchCheckpoint: Bool = false) {
+                      isBranchCheckpoint: Bool = false,
+                      protectingBranch: (String) -> Bool = { _ in false }) {
         guard core.isEnabled else { return }
         guard blob.count <= core.byteLimit else { return }
         let tokCount = Self.tokenCount(in: name) ?? (history?.count ?? 0)
@@ -128,7 +181,8 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
             rootHash: rootHash,
             history: history,
             isSharedBase: isSharedBase,
-            isBranchCheckpoint: isBranchCheckpoint
+            isBranchCheckpoint: isBranchCheckpoint,
+            protectingBranch: protectingBranch
         )
         if stored { recordBlobKind(name: name, blob: blob) }
     }
@@ -144,6 +198,7 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
     ) -> Bool {
         guard core.isEnabled, blob.count <= core.byteLimit else { return false }
         let rHash = Self.rootHash(history: history, kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashMarker)
+        let candidateMarkers = recordAndCompatibleSlotMarkers(for: dflashMarker)
         let tokCount = Self.tokenCount(in: name) ?? history.count
         let stored = QWTwoTierPrefixCache.storeWithSlotPinning(
             in: core,
@@ -154,12 +209,15 @@ public final class FNPrefixWarmStore: @unchecked Sendable {
             allowsSuffix: true,
             rootHash: rHash,
             history: history,
-            isSharedBase: isSharedBase
+            isSharedBase: isSharedBase,
+            allowSameTurnTailBase: false
         ) { candName, candCount in
-            Self.matchesEntry(
-                name: candName, count: candCount, history: history,
-                kvMode: kvMode, hasMTP: hasMTP, dflashMarker: dflashMarker
-            )
+            candidateMarkers.contains { marker in
+                Self.matchesEntry(
+                    name: candName, count: candCount, history: history,
+                    kvMode: kvMode, hasMTP: hasMTP, dflashMarker: marker
+                )
+            }
         }
         if stored { recordBlobKind(name: name, blob: blob) }
         return stored

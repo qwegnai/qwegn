@@ -363,4 +363,42 @@ final class QWTwoTierCacheTests: XCTestCase {
                        "evictOldest must evict unpinned auto-retain before active pinned slot")
         XCTAssertTrue(store.hasCachedPrefix(tokens: slot0, mode: "chunked"))
     }
+
+    func testDiskManagerMinTokensExclusivePrefersLongerColdEntryWithoutTouchingShorterLRU() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qw_test_min_tok_excl_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let roundRecord = QWRoundRecord(
+            pendingToken: 9, consumedCount: 4, outputCount: 1,
+            trunkHiddenSeed: nil, mtpPhysicalRows: 0, absolutePosition: 4, samplerDrawIndex: 0
+        )
+        let state = QWEnginePrefixState(
+            position: 4, generated: 1, roundRecord: roundRecord,
+            recData: Data(repeating: 1, count: 64), ringData: Data(repeating: 2, count: 64),
+            trunkHiddenData: nil, trunkHiddenValid: false, stochastic: nil
+        )
+        let cfg = QWCacheConfig(
+            warmByteLimit: 1024 * 1024, ssdByteLimit: 1024 * 1024,
+            entryLimit: 10, cacheDirectory: tempDir, wipeOnStart: true
+        )
+        let dm = QWCacheDiskManager(config: cfg)
+        let shortToks = [1, 2, 3, 4]
+        let longToks = [1, 2, 3, 4, 5, 6, 7, 8]
+        _ = try XCTUnwrap(try dm.write(
+            tokens: shortToks, mode: "m", nextToken: 5, state: state,
+            logits: Data(repeating: 1, count: 64), trunkPlanes: [Data(repeating: 2, count: 512)],
+            mtpPlanes: [], allowsSuffix: true
+        ))
+        _ = try XCTUnwrap(try dm.write(
+            tokens: longToks, mode: "m", nextToken: 9, state: state,
+            logits: Data(repeating: 3, count: 64), trunkPlanes: [Data(repeating: 4, count: 512)],
+            mtpPlanes: [], allowsSuffix: true
+        ))
+
+        let query = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        let hit = try XCTUnwrap(dm.lookup(tokens: query, mode: "m", minTokensExclusive: 4))
+        XCTAssertEqual(hit.matchedTokens, 8)
+        XCTAssertNil(dm.lookup(tokens: query, mode: "m", minTokensExclusive: 8))
+    }
 }

@@ -186,4 +186,45 @@ extension QWEngineDriver {
         }
         return decision
     }
+
+    func recordCommittedSpeculationTelemetry(
+        session: QWEngineSession,
+        verifyWindow: QWVerifyWindow,
+        drafts: [Int],
+        decision: QWGreedyRoundDecision,
+        draftedPairs: Int,
+        usedPLDThisRound: Bool,
+        stochastic: Bool
+    ) {
+        if isSparseMoENeuralBackoffEligible, !usedPLDThisRound, draftedPairs > 0 {
+            var backoff = session.neuralDraftBackoff ?? QWSpeculationBackoff(
+                drafts: max(1, verifyWindow.rows - 1),
+                minAcceptance: 0.25,
+                window: 8,
+                initialCooldown: 16,
+                maxCooldown: 128
+            )
+            backoff.recordSpeculativeRound(
+                acceptedDrafts: min(draftedPairs, decision.acceptedDrafts),
+                draftedPairs: draftedPairs
+            )
+            session.neuralDraftBackoff = backoff
+        }
+        guard dflashDrafter != nil else { return }
+        if !mtpStageProfiling && !usedPLDThisRound {
+            if !session.moeDraftProbs.isEmpty {
+                session.moeCostPolicy?.observe(
+                    draftProbs: session.moeDraftProbs, verifiedDrafts: drafts.count,
+                    accepted: decision.acceptedDrafts, denseMaxPairRows: denseVerifyMaxPairRows,
+                    observedColdMissRate: activeColdResidencyStats().missRate)
+            } else {
+                let roundMs = session.dflashRoundStartNs.map { Double(DispatchTime.now().uptimeNanoseconds - $0) / 1_000_000 }
+                session.dflashPolicy.observeRound(
+                    draftCount: drafts.count, accepted: decision.acceptedDrafts, roundMs: roundMs,
+                    isGreedy: !stochastic, hasExplicitSeed: session.stochastic?.config.hasExplicitSeed ?? false)
+            }
+        }
+        session.moeDraftProbs.removeAll(keepingCapacity: true)
+        session.dflashRoundStartNs = nil
+    }
 }

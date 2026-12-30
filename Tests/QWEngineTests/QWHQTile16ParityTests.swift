@@ -359,6 +359,10 @@ final class QWHQTile16ParityTests: XCTestCase {
             hidden: H, experts: E, routes: R, intermediate: I, tokens: 4, applyFwht: true)
         hal.end(cb1, e1); cb1.waitUntilCompleted()
         XCTAssertNil(cb1.error)
+        guard hal.caps.isMetal4TensorCapable else {
+            XCTAssertFalse(QWGemm.supportsMoEGateUpNaxSwiglu(guW, useNAX: false))
+            return
+        }
         let tp = QWGemm.MoETilePlan(experts: E, pairs: pairs, gateUpRows: 2 * I, downRows: H)
         var (cb2, e2) = try XCTUnwrap(hal.begin())
         try QWGemm.encodeMoEGroupPairsF32(e2, hal: hal, ids: ids, expertOff: expOff,

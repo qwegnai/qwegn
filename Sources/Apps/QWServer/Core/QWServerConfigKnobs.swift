@@ -33,6 +33,7 @@ extension QWEngineLifecycleActor.Config {
         out["evictPrefillScratch"] = .string(evictPrefillScratch)
         out["gdnPrefill"] = .string(gdnPrefill)
         out["lsaMode"] = .string(lsaConfig.mode.rawValue)
+        out["mzfMode"] = .string(lsaConfig.mzfMode.rawValue)
         out["lsaBudget"] = .int(lsaConfig.budget)
         out["lsaClusterBlock"] = .int(lsaConfig.clusterBlock)
         out["lsaSidecarPath"] = .string(lsaConfig.sidecarPath)

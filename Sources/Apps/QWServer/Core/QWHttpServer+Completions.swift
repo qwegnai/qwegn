@@ -121,7 +121,10 @@ extension QWHttpServer {
             logger.logRequest(
                 method: "POST", path: effectiveTrace.route, statusCode: 200,
                 promptTokens: result.totalPromptTokens, completionTokens: result.totalCompletionTokens,
-                ttftMs: nil, decodeTokPerSec: nil, totalSec: Date().timeIntervalSince(startedAt),
+                cacheHitTokens: result.cacheHitTokens, cacheTier: result.cacheTier,
+                cacheActive: result.cacheActive, specSummary: result.speculativeSummary,
+                ttftMs: result.ttftMs, decodeTokPerSec: result.decodeTokPerSec,
+                totalSec: Date().timeIntervalSince(startedAt),
                 client: effectiveTrace.client, requestId: effectiveTrace.requestId,
                 sessionId: effectiveTrace.sessionId, peerHost: effectiveTrace.peerHost
             )
@@ -155,7 +158,10 @@ extension QWHttpServer {
             logger.logRequest(
                 method: "POST", path: effectiveTrace.route, statusCode: 200,
                 promptTokens: result.totalPromptTokens, completionTokens: result.totalCompletionTokens,
-                ttftMs: nil, decodeTokPerSec: nil, totalSec: Date().timeIntervalSince(startedAt),
+                cacheHitTokens: result.cacheHitTokens, cacheTier: result.cacheTier,
+                cacheActive: result.cacheActive, specSummary: result.speculativeSummary,
+                ttftMs: result.ttftMs, decodeTokPerSec: result.decodeTokPerSec,
+                totalSec: Date().timeIntervalSince(startedAt),
                 client: effectiveTrace.client, requestId: effectiveTrace.requestId,
                 sessionId: effectiveTrace.sessionId, peerHost: effectiveTrace.peerHost
             )

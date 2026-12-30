@@ -249,7 +249,11 @@ extension QWHttpServer {
         _ = await vaultWarm
         actor.recordBicameralAutoRoute()
         let decision = QWChatPolicyResolver.resolveAutoDecisionRoute(from: routeRes, fallbackEffort: serverDefault)
-        let samplingBucket = QWChatPolicyResolver.resolveAutoSamplingBucket(from: routeRes, hasTools: hasTools)
+        let samplingBucket = QWChatPolicyResolver.resolveAutoSamplingBucket(
+            from: routeRes,
+            hasTools: hasTools,
+            baseTemperature: actor.getConfig().temperature
+        )
         let samplingTag = samplingBucket.map { "\($0.label)(T=\($0.temperature),p=\($0.topP))" } ?? "inherit"
         logger.log(
             .info,

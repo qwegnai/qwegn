@@ -50,7 +50,8 @@ final class QWWideResidualRuntime: @unchecked Sendable {
         maxConcurrentSessions: Int,
         mtpDrafts: Int = 0,
         prefillChunkSize: Int = QWWideResidualSession.maxPrefillChunk,
-        mtpRelaxedMinProb: Double = 0.0
+        mtpRelaxedMinProb: Double = 0.0,
+        lsaConfig: QWLSAConfig = QWLSAConfig()
     ) throws {
         let tLoad0 = ContinuousClock.now
         self.configuredOSReserveGiB = osReserveGiB
@@ -96,14 +97,49 @@ final class QWWideResidualRuntime: @unchecked Sendable {
         } else {
             fileBytes = try QWAdmissionPlan.modelResidentBytes(descriptor: desc)
         }
+        let hal = try QWHal(geometry: geometry, weightBasis: formatChoice.format.basis)
+        self.hal = hal
         let availBytes = QWCapacityBudget.availableBytes(osReserveGiB: osReserveGiB)
-        let (effectiveChunk, sizing) = try Self.resolveEffectivePrefillChunk(
+        var resolvedMZF = QWWideResidualSession.resolveMZFMode(
+            smqaConfig: desc.sparseMQAConfig,
+            explicit: lsaConfig.mzfMode.isExplicitOverride ? lsaConfig.mzfMode : nil,
+            isMetal4TensorCapable: hal.caps.isMetal4TensorCapable,
+            supportsSimdgroupMMA: hal.caps.supportsSimdgroupMMA
+        )
+        var (effectiveChunk, sizing) = try Self.resolveEffectivePrefillChunk(
             requested: prefillChunkSize,
             descriptor: desc, baseModelBytes: fileBytes, rawKVMode: rawKVMode,
             requestedTokens: maxTokens,
             hasMTP: hasMTPEntry && activeMtpDrafts > 0, mtpDrafts: activeMtpDrafts,
-            availableBytes: availBytes
+            availableBytes: availBytes, mzfMode: resolvedMZF,
+            isMetal4TensorCapable: hal.caps.isMetal4TensorCapable,
+            supportsSimdgroupMMA: hal.caps.supportsSimdgroupMMA
         )
+        if !sizing.capacityPlan.fits,
+           !hal.caps.isMetal4TensorCapable,
+           hal.caps.supportsSimdgroupMMA,
+           !lsaConfig.mzfMode.isExplicitOverride,
+           resolvedMZF == .off {
+            let promotedMZF = QWWideResidualSession.resolveMZFMode(
+                smqaConfig: desc.sparseMQAConfig,
+                explicit: nil,
+                isMetal4TensorCapable: false,
+                supportsSimdgroupMMA: true,
+                m1m4UMAPromote: true
+            )
+            if promotedMZF.usesPolarSidecars {
+                resolvedMZF = promotedMZF
+                (effectiveChunk, sizing) = try Self.resolveEffectivePrefillChunk(
+                    requested: prefillChunkSize,
+                    descriptor: desc, baseModelBytes: fileBytes, rawKVMode: rawKVMode,
+                    requestedTokens: maxTokens,
+                    hasMTP: hasMTPEntry && activeMtpDrafts > 0, mtpDrafts: activeMtpDrafts,
+                    availableBytes: availBytes, mzfMode: resolvedMZF,
+                    isMetal4TensorCapable: false,
+                    supportsSimdgroupMMA: true
+                )
+            }
+        }
         guard sizing.capacityPlan.fits else {
             throw QWEngineError.state("WideResidual context \(maxTokens) exceeds memory budget (max=\(sizing.capacityPlan.maxFittingContext))")
         }
@@ -120,11 +156,10 @@ final class QWWideResidualRuntime: @unchecked Sendable {
             prefillChunkRows: min(8192, max(32, effectiveChunk)), kvStorageMode: rawKVMode
         )
 
-        let hal = try QWHal(geometry: geometry, weightBasis: formatChoice.format.basis)
-        self.hal = hal
         _ = try hal.prewarm(specs: QWRuntimeDoorPlanner.planWideResidual(
             geometry: geometry, halCaps: hal.caps, kvMode: kvMode,
-            pack: pack, hasMTP: hasMTPEntry && activeMtpDrafts > 0
+            pack: pack, hasMTP: hasMTPEntry && activeMtpDrafts > 0,
+            weightBasis: hal.weightBasis
         ))
 
         let tWeights0 = ContinuousClock.now
@@ -138,7 +173,10 @@ final class QWWideResidualRuntime: @unchecked Sendable {
             device: hal.device, descriptor: desc, wrConfig: wrCfg,
             gdpConfig: desc.gdpConfig, smqaConfig: desc.sparseMQAConfig,
             hasMTP: weights.mtp != nil, mtpDrafts: activeMtpDrafts,
-            capacity: sizing.finalCap, kvModeRaw: kvModeRaw, prefillChunkSize: effectiveChunk
+            capacity: sizing.finalCap, kvModeRaw: kvModeRaw, prefillChunkSize: effectiveChunk,
+            mzfMode: resolvedMZF,
+            isMetal4TensorCapable: hal.caps.isMetal4TensorCapable,
+            supportsSimdgroupMMA: hal.caps.supportsSimdgroupMMA
         )
         self.configuredPrefillChunkSize = session.maxChunk
         let forwardPass = try QWWideResidualForward(hal: hal, weights: weights, session: session)
@@ -299,6 +337,7 @@ final class QWWideResidualRuntime: @unchecked Sendable {
                     : nil
                 let snap = QWWideResidualPrefixCache.capture(
                     slot: session.primarySlot, tokens: Array(request.prompt.prefix(r)), salt: request.cacheSalt,
+                    kvModeRaw: session.kvModeRaw, mzfPolar: session.mzfMode.usesPolarSidecars,
                     finalNormBF16: capturedNorms?.bf16 ?? prevChunkEndHidden, finalNormRotF16: capturedNorms?.f16,
                     includeMTP: useMTP
                 )
@@ -310,7 +349,7 @@ final class QWWideResidualRuntime: @unchecked Sendable {
         let effectiveMaxNew = min(max(0, request.maxNew), max(0, capacity - pos))
         let logitsPtr = session.headLogitsF32Buf.contents().assumingMemoryBound(to: Float.self)
         let headTokPtr = session.headTokensBuf.contents().assumingMemoryBound(to: Int32.self)
-        var generated: [Int] = [], stepMs: [Double] = [], stepCounts: [Int] = []
+        var generated: [Int] = [], stepMs: [Double] = [], stepCounts: [Int] = [], mtpStepCounts: [Int] = []
         var recentPenalty: [Int] = [], penaltyHist: [Int] = [], allowedScratch: [Int] = []
         var collectedLogprobs: [QWTokenLogprob] = []
         var stopTokenID: Int? = nil
@@ -335,10 +374,11 @@ final class QWWideResidualRuntime: @unchecked Sendable {
                         pos: &pos, effectiveMaxNew: effectiveMaxNew, stopIDs: request.stopIDs,
                         logitsPtr: logitsPtr, headTokPtr: headTokPtr, sampler: sampler,
                         generated: &generated, recentPenalty: &recentPenalty, penaltyHist: &penaltyHist,
-                        allowedScratch: &allowedScratch, stepMs: &stepMs, stepCounts: &stepCounts,
+                        allowedScratch: &allowedScratch, stepMs: &stepMs, stepCounts: &mtpStepCounts,
                         specProposals: &specProposals, specAccepted: &specAccepted,
                         stopTokenID: &stopTokenID, onStopToken: onStopToken, onToken: onToken
                     )
+                    stepCounts.append(contentsOf: mtpStepCounts)
                 }
                 while generated.count < effectiveMaxNew && stopTokenID == nil {
                     let t0 = clock.now
@@ -366,7 +406,7 @@ final class QWWideResidualRuntime: @unchecked Sendable {
         let decodeSec = elapsedSeconds(decodeStart.duration(to: clock.now))
         forwardPass.profiler?.flushRemaining()
         let specSum = specProposals > 0
-            ? QWTrunkRuntimeSupport.formatSpeculativeSummary(label: "mtp", accepted: specAccepted, proposals: specProposals, stepTokenCounts: stepCounts)
+            ? QWTrunkRuntimeSupport.formatSpeculativeSummary(label: "mtp", accepted: specAccepted, proposals: specProposals, stepTokenCounts: mtpStepCounts)
             : nil
         let result = QWGenerationResult(
             tokens: generated, stepMs: stepMs, stepTokenCounts: stepCounts,

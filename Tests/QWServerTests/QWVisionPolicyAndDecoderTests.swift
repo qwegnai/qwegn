@@ -172,7 +172,8 @@ final class QWVisionPolicyAndDecoderTests: XCTestCase {
             mtpUseDedicatedEmbeddings: false, eosTokenId: 248044, visDepth: 1
         )
         let cfg = QWEngineLifecycleActor.Config(
-            packPath: "/dummy/model.qwp", modelName: "stub", host: "127.0.0.1", port: 0, loadVision: false
+            packPath: "/dummy/model.qwp", modelName: "stub", host: "127.0.0.1", port: 0,
+            loadVision: resolved.loadVision, sourceSummary: resolved.sourceSummary
         )
         let info = QWEngineParametersInfo(
             modelPackPath: "/dummy/model.qwp", modelName: "stub", modelDescriptor: desc,

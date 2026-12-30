@@ -9,13 +9,12 @@ public enum QWGemmW4A8 {
     public static let directA16MaxRows = 1
 
     public static func directA16MaxRows(useNAX: Bool) -> Int {
-        useNAX ? 2 : 4
+        useNAX ? 1 : 4
     }
 
     public static func usesDirectA16(rows: Int, n: Int, k: Int, useNAX: Bool) -> Bool {
         rows <= directA16MaxRows(useNAX: useNAX)
-            || (useNAX && rows <= 4 && (k <= 512 || n <= 1024))
-            || (useNAX && rows <= 8 && n <= 256)
+            || (useNAX && rows <= 8 && (k <= 512 || n <= 1024))
     }
 
     struct Params {
@@ -279,7 +278,7 @@ public enum QWGemmW4A8 {
         return try hal.prepareW4A8Scratch(maxRows: min(max(16, rows), 4096), maxK: k)
     }
 
-    static func w4a8RowChunk(rows: Int, k: Int, gpuCores: Int) -> Int {
+    public static func w4a8RowChunk(rows: Int, k: Int, gpuCores: Int) -> Int {
         let budget = QWDeviceCaps.slcBudgetBytes(forGPUCores: gpuCores)
         guard rows * k > budget else { return rows }
         let maxPerChunk = max(128, (budget / max(1, k)) / 64 * 64)
@@ -288,6 +287,29 @@ public enum QWGemmW4A8 {
         return min(rows, max(64, balanced))
     }
 
+    public static func prefillQuantSpec(
+        hal: QWHal,
+        weight: QWWeightView,
+        rows: Int,
+        nOverride: Int? = nil,
+        inF32: Bool = false,
+        forSwiGLU: Bool = false
+    ) -> (scratch: QWW4A8Scratch, group: Int)? {
+        guard weight.isInt8NAX, rows > 0, !inF32 else { return nil }
+        let grp = weight.groupSize
+        let k = weight.k
+        guard supports(bits: weight.bits, group: grp), k > 0, k % grp == 0 else { return nil }
+        let useNAX = hal.caps.isMetal4TensorCapable
+        let isDirect = forSwiGLU
+            ? (rows <= directA16MaxRows(useNAX: useNAX))
+            : usesDirectA16(rows: rows, n: nOverride ?? weight.n, k: k, useNAX: useNAX)
+        guard !isDirect, let scratch = hal.w4a8Scratch, scratch.maxK >= k else { return nil }
+        let chunkCap = min(w4a8RowChunk(rows: rows, k: k, gpuCores: hal.caps.gpuCores), max(1, scratch.maxRows))
+        guard rows <= chunkCap else { return nil }
+        return (scratch, grp)
+    }
+
+    @discardableResult
     internal static func encodeQuantA8(
         _ enc: any MTLComputeCommandEncoder,
         hal: QWHal,
@@ -298,7 +320,7 @@ public enum QWGemmW4A8 {
         group: Int,
         xStride: Int,
         scratch: QWW4A8Scratch
-    ) throws {
+    ) throws -> QWA8QuantLease {
         if enc.dispatchType == .concurrent {
             enc.memoryBarrier(resources: [scratch.buffer])
         }
@@ -319,7 +341,7 @@ public enum QWGemmW4A8 {
         if enc.dispatchType == .concurrent {
             enc.memoryBarrier(resources: [scratch.buffer])
         }
-        scratch.recordQuantTag(
+        return scratch.recordQuantTag(
             xBuffer: x.region.buffer, xOffset: x.region.base + x.offset + xByteOffset,
             rows: rows, k: k, granularity: .group(group), flags: inF32
         )
@@ -447,6 +469,7 @@ public enum QWGemmW4A8 {
         )
     }
 
+    @discardableResult
     public static func encodeProjection(
         _ enc: any MTLComputeCommandEncoder,
         hal: QWHal,
@@ -462,8 +485,9 @@ public enum QWGemmW4A8 {
         logitScale: Float = 1.0,
         softcap: Float = 0.0,
         scratch explicitScratch: QWW4A8Scratch? = nil,
-        skipQuantA8: Bool = false
-    ) throws {
+        skipQuantA8: Bool = false,
+        quantLease: QWA8QuantLease? = nil
+    ) throws -> QWA8QuantLease? {
         let n = nOverride ?? weight.n
         let k = weight.k
         let grp = weight.groupSize
@@ -496,26 +520,34 @@ public enum QWGemmW4A8 {
                 scale: scale, logitScale: logitScale, softcap: softcap,
                 tile16DirectBias: directBias
             )
-            return
+            return nil
         }
 
         let scratch = try resolveScratch(hal: hal, explicit: explicitScratch, rows: rows, k: k)
         let slcChunk = w4a8RowChunk(rows: rows, k: k, gpuCores: hal.caps.gpuCores)
         let chunkCap = min(slcChunk, max(1, scratch.maxRows))
-        let canSkipQuant = skipQuantA8 && rows <= chunkCap
-            && scratch.matchesQuantTag(
-                xBuffer: x.region.buffer, xOffset: x.region.base + x.offset,
-                rows: rows, k: k, granularity: .group(grp), flags: inF32 ? 1 : 0
-            )
+        let flagsU: UInt32 = inF32 ? 1 : 0
+        let singleChunk = rows <= chunkCap
+        let leaseMatches = singleChunk && quantLease != nil && scratch.matchesQuantLease(
+            quantLease, xBuffer: x.region.buffer, xOffset: x.region.base + x.offset,
+            rows: rows, k: k, granularity: .group(grp), flags: flagsU
+        )
+        let legacyMatches = singleChunk && quantLease == nil && skipQuantA8 && scratch.matchesQuantTag(
+            xBuffer: x.region.buffer, xOffset: x.region.base + x.offset,
+            rows: rows, k: k, granularity: .group(grp), flags: flagsU
+        )
+        let canSkipQuant = leaseMatches || legacyMatches
+        var emittedLease: QWA8QuantLease? = leaseMatches ? quantLease : nil
 
         var r0 = 0
         while r0 < rows {
             let r = min(chunkCap, rows - r0)
             if !canSkipQuant {
-                try encodeQuantA8(
+                let fresh = try encodeQuantA8(
                     enc, hal: hal, x: x, xByteOffset: r0 * xs * xBytes,
                     rows: r, k: k, group: grp, xStride: xs, scratch: scratch
                 )
+                if singleChunk { emittedLease = fresh }
             }
             try dispatchQuantizedProjectionChunk(
                 enc, hal: hal, useNAX: useNAX,
@@ -529,8 +561,10 @@ public enum QWGemmW4A8 {
             )
             r0 += r
         }
+        return singleChunk ? emittedLease : nil
     }
 
+    @discardableResult
     public static func encodeSwiGLU(
         _ enc: any MTLComputeCommandEncoder,
         hal: QWHal,
@@ -543,8 +577,10 @@ public enum QWGemmW4A8 {
         yStride: Int? = nil,
         swigluClamp: QWSwiGLUClampSpec? = nil,
         scratch explicitScratch: QWW4A8Scratch? = nil,
-        rotateOut: Bool? = nil
-    ) throws {
+        rotateOut: Bool? = nil,
+        skipQuantA8: Bool = false,
+        quantLease: QWA8QuantLease? = nil
+    ) throws -> QWA8QuantLease? {
         let k = weight.k
         let grp = weight.groupSize
         let effectiveRotateOut = rotateOut ?? weight.isRotated
@@ -582,21 +618,36 @@ public enum QWGemmW4A8 {
                 MTLSize(width: gridW, height: useM4 ? ((rows + 3) / 4) : rows, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
             )
-            return
+            return nil
         }
         let scratch = try resolveScratch(hal: hal, explicit: explicitScratch, rows: rows, k: k)
         let slcChunk = w4a8RowChunk(rows: rows, k: k, gpuCores: hal.caps.gpuCores)
         let chunkCap = min(slcChunk, max(1, scratch.maxRows))
+        let flagsU: UInt32 = inF32 ? 1 : 0
+        let singleChunk = rows <= chunkCap
+        let leaseMatches = singleChunk && quantLease != nil && scratch.matchesQuantLease(
+            quantLease, xBuffer: x.region.buffer, xOffset: x.region.base + x.offset,
+            rows: rows, k: k, granularity: .group(grp), flags: flagsU
+        )
+        let legacyMatches = singleChunk && quantLease == nil && skipQuantA8 && scratch.matchesQuantTag(
+            xBuffer: x.region.buffer, xOffset: x.region.base + x.offset,
+            rows: rows, k: k, granularity: .group(grp), flags: flagsU
+        )
+        let canSkipQuant = leaseMatches || legacyMatches
+        var emittedLease: QWA8QuantLease? = leaseMatches ? quantLease : nil
         let nTiles32 = (intermediate + 31) / 32
 
         var r0 = 0
         while r0 < rows {
             let r = min(chunkCap, rows - r0)
             let useSG = !useNAX && hal.caps.supportsSimdgroupMMA && r >= 2
-            try encodeQuantA8(
-                enc, hal: hal, x: x, xByteOffset: r0 * xs * xBytes,
-                rows: r, k: k, group: grp, xStride: xs, scratch: scratch
-            )
+            if !canSkipQuant {
+                let fresh = try encodeQuantA8(
+                    enc, hal: hal, x: x, xByteOffset: r0 * xs * xBytes,
+                    rows: r, k: k, group: grp, xStride: xs, scratch: scratch
+                )
+                if singleChunk { emittedLease = fresh }
+            }
             let bm = useNAX ? QWGemm.selectDenseNAXBm(rows: r, nTiles: nTiles32, caps: hal.caps) : (useSG ? (r <= 8 ? 8 : 32) : 0)
             let resolvedKernel = useNAX
                 ? (bm == 16 ? swigluNaxM16KernelName(group: grp, bits: weight.bits)
@@ -641,121 +692,6 @@ public enum QWGemmW4A8 {
             }
             r0 += r
         }
-    }
-
-    public static func headArgmaxSlots(vocabN: Int, rows: Int = 1, useNAX: Bool, useSG: Bool = false) -> Int {
-        (useNAX || useSG || rows <= directA16MaxRows(useNAX: useNAX)) ? ((vocabN + 63) / 64) : ((vocabN + 127) / 128)
-    }
-
-    public static func encodeHeadStage1Argmax(
-        _ enc: any MTLComputeCommandEncoder,
-        hal: QWHal,
-        weight: QWWeightView,
-        x: QWTensorValue,
-        y: QWTensorValue?,
-        keysHi: QWTensorValue,
-        keysLo: QWTensorValue,
-        dummyY: QWTensorValue,
-        rows: Int,
-        vocabN: Int,
-        logitScale: Float = 1.0,
-        softcap: Float = 0.0,
-        scratch explicitScratch: QWW4A8Scratch? = nil
-    ) throws -> Int {
-        let k = weight.k
-        let grp = weight.groupSize
-        guard weight.isInt8NAX, (1...16).contains(rows), vocabN > 0, vocabN <= weight.n,
-              k > 0, k % grp == 0,
-              (x.shape.dtype == .f16 || x.shape.dtype == .f32),
-              let pfx = formatPrefix(bits: weight.bits) else {
-            throw QWGemmError.badWeights("\(weight.formatName) head argmax shape/dtype mismatch")
-        }
-        let tag = try groupTag(grp)
-        let useNAX = hal.caps.isMetal4TensorCapable
-        let useDirectA16 = rows <= directA16MaxRows(useNAX: useNAX)
-        let useSGHead = !useNAX && !useDirectA16 && hal.caps.supportsSimdgroupMMA
-        let slots = headArgmaxSlots(vocabN: vocabN, rows: rows, useNAX: useNAX, useSG: useSGHead)
-        guard keysHi.shape.elementCount >= rows * slots,
-              keysLo.shape.elementCount >= rows * slots else {
-            throw QWGemmError.badWeights("\(weight.formatName) head keysHi/keysLo require >= \(rows * slots) elements")
-        }
-        let directBias: Bool? = (weight.isRotated != hal.weightBasis.rotatesActivations) ? weight.isRotated : nil
-        if useDirectA16 {
-            let useM4 = rows >= 2
-            guard let kernel = headA16ArgmaxKernelName(group: grp, bits: weight.bits, m4: useM4) else {
-                throw QWGemmError.badWeights("Unsupported W\(weight.bits)A16 head groupSize \(grp)")
-            }
-            let pso = try hal.pipeline(kernel, tile16DirectBias: directBias)
-            enc.setComputePipelineState(pso)
-            weight.blocks.bind(enc, index: 0)
-            x.bind(enc, index: 1)
-            (y ?? dummyY).bind(enc, index: 2)
-            keysHi.bind(enc, index: 3)
-            keysLo.bind(enc, index: 4)
-            let inF32: UInt32 = (x.shape.dtype == .f32) ? 0x200 : 0
-            var params = A16Params(
-                m: UInt32(rows), n: UInt32(vocabN), k: UInt32(k),
-                xStride: UInt32(k), yStride: UInt32(slots),
-                flags: (y != nil ? 1 : 0) | inF32, scale: 1.0,
-                logitScale: logitScale, softcap: softcap
-            )
-            enc.setBytes(&params, length: MemoryLayout<A16Params>.stride, index: 5)
-            enc.dispatchThreadgroups(
-                MTLSize(width: slots, height: useM4 ? ((rows + 3) / 4) : rows, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
-            )
-            return slots
-        }
-        let scratch = try resolveScratch(hal: hal, explicit: explicitScratch, rows: rows, k: k)
-        try encodeQuantA8(
-            enc, hal: hal, x: x, xByteOffset: 0,
-            rows: rows, k: k, group: grp, xStride: k, scratch: scratch
-        )
-
-        let headKernel: String
-        if useNAX {
-            headKernel = "qwg_head_\(pfx)_\(tag)_nax_argmax"
-        } else if useSGHead, let sgHead = headSGArgmaxKernelName(group: grp, bits: weight.bits) {
-            headKernel = sgHead
-        } else {
-            headKernel = "qwg_head_\(pfx)_\(tag)_argmax"
-        }
-        let pso = try hal.pipeline(headKernel, tile16DirectBias: directBias)
-        enc.setComputePipelineState(pso)
-        weight.blocks.bind(enc, index: 0)
-        enc.setBuffer(scratch.buffer, offset: scratch.xqOffset, index: 1)
-        enc.setBuffer(scratch.buffer, offset: scratch.xscOffset, index: 2)
-        enc.setBuffer(scratch.buffer, offset: scratch.xsumOffset, index: 3)
-        (y ?? dummyY).bind(enc, index: 4)
-        keysHi.bind(enc, index: 5)
-        keysLo.bind(enc, index: 6)
-        var params = Params(
-            m: UInt32(rows),
-            n: UInt32(vocabN),
-            k: UInt32(k),
-            yStride: UInt32(slots),
-            flags: y != nil ? 1 : 0,
-            scale: 1.0,
-            logitScale: logitScale,
-            softcap: softcap
-        )
-        enc.setBytes(&params, length: MemoryLayout<Params>.stride, index: 7)
-        if useNAX {
-            enc.dispatchThreadgroups(
-                MTLSize(width: slots, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
-            )
-        } else if useSGHead {
-            enc.dispatchThreadgroups(
-                MTLSize(width: slots, height: (rows + 7) / 8, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1)
-            )
-        } else {
-            enc.dispatchThreadgroups(
-                MTLSize(width: slots, height: rows, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
-            )
-        }
-        return slots
+        return singleChunk ? emittedLease : nil
     }
 }

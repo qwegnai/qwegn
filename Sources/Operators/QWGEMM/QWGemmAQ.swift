@@ -362,7 +362,9 @@ public enum QWGemmAQ {
             let useM4 = isSHVQ && (chunk >= 2 && chunk <= 4) && (psoM4 != nil)
             let useTwoRows = (shvq4TG && chunk == 1)
                 ? (n < hal.caps.gpuCores * 64)
-                : (isSHVQ && ((chunk == 1 && n <= 8192) || (chunk >= 5 && chunk <= 8)))
+                : (isSHVQ
+                    ? ((chunk == 1 && n <= 8192) || (chunk >= 5 && chunk <= 8))
+                    : (hal.caps.registerBudgetTier == .gpr128Max && chunk >= 3 && chunk <= 8))
             let activePSO: any MTLComputePipelineState
             if let m4 = psoM4, useM4 {
                 activePSO = m4
@@ -549,8 +551,8 @@ extension QWGemm {
             : QWGemmAQ.moeNaxSwigluKernelName(bits: bank.bits, group: bank.groupSize, isSHVQ: bank.isSHVQ, useNAX: useNAX)
     }
 
-    public static func supportsMoEGateUpNaxSwiglu(_ bank: QWWeightView) -> Bool {
-        moeNaxSwigluKernelName(for: bank) != nil
+    public static func supportsMoEGateUpNaxSwiglu(_ bank: QWWeightView, useNAX: Bool = true) -> Bool {
+        moeNaxSwigluKernelName(for: bank, useNAX: useNAX) != nil
     }
 
     /// Fused grouped-MoE gate_up + SwiGLU + FWHT-32 emitting rotated FP16 directly into `out16`.

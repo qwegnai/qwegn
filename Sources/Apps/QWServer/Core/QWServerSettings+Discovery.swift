@@ -3,6 +3,7 @@
 import Foundation
 import QWCore
 import QWEngine
+import QWKV
 
 
 extension QWServerSettings {
@@ -445,44 +446,32 @@ extension QWServerSettings {
     @discardableResult
     public mutating func reconcileStaleDrafterSelection(
         for targetDescriptor: QWModelDescriptor?,
-        drafters: [DiscoveredModel] = scanDrafterModelsDirectory()
+        drafters: [DiscoveredModel] = scanDrafterModelsDirectory(),
+        preserveExplicitDrafts: Bool = false
     ) -> Bool {
         let trimmedPack = dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let extBackend = Self.normalizeExternalDrafterBackend(mtpBackend)
         let packMeta = trimmedPack.isEmpty ? nil : Self.drafterMetadata(atPackPath: trimmedPack)
-        let packValidForTarget: Bool
-        if let packMeta {
-            packValidForTarget = targetDescriptor.map { Self.isDrafterCompatible(metadata: packMeta, with: $0) } ?? true
-        } else {
-            packValidForTarget = false
-        }
+        let packValidForTarget = packMeta.map { meta in
+            targetDescriptor.map { Self.isDrafterCompatible(metadata: meta, with: $0) } ?? true
+        } ?? false
         let backendSatisfied = extBackend == nil || (packMeta?.backend == extBackend)
         if (trimmedPack.isEmpty && extBackend == nil) || (packValidForTarget && backendSatisfied) {
             return false
         }
-
         if let targetDescriptor,
            let replacement = Self.resolveDefaultDrafterPack(
-               for: targetDescriptor,
-               preferredBackend: extBackend,
-               drafters: drafters,
-               targetModelName: modelName
-           ) {
+               for: targetDescriptor, preferredBackend: extBackend,
+               drafters: drafters, targetModelName: modelName) {
             var changed = false
-            if dflashDraftPackPath != replacement.packPath {
-                dflashDraftPackPath = replacement.packPath
-                changed = true
-            }
+            let packChanged = (dflashDraftPackPath != replacement.packPath)
+            if packChanged { dflashDraftPackPath = replacement.packPath; changed = true }
             if extBackend != nil {
                 let inferred = Self.inferDrafterBackendAndMaxDrafts(packPath: replacement.packPath)
-                if mtpBackend != inferred.backend {
-                    mtpBackend = inferred.backend
-                    changed = true
-                }
-                if mtpDrafts > inferred.maxDrafts || mtpDrafts <= 0 {
-                    mtpDrafts = inferred.maxDrafts
-                    changed = true
-                }
+                if mtpBackend != inferred.backend { mtpBackend = inferred.backend; changed = true }
+                let syncDrafts = (packChanged && !preserveExplicitDrafts)
+                    || mtpDrafts > inferred.maxDrafts || mtpDrafts <= 0
+                if syncDrafts && mtpDrafts != inferred.maxDrafts { mtpDrafts = inferred.maxDrafts; changed = true }
             }
             return changed
         }
@@ -493,14 +482,188 @@ extension QWServerSettings {
             changed = true
         }
         if extBackend != nil {
-            mtpBackend = "variational"
-            let nativeCap = max(1, targetDescriptor?.maxSpeculativeDrafts ?? 3)
-            if mtpDrafts > nativeCap {
-                mtpDrafts = min(3, nativeCap)
-            }
+            let fallback = Self.resolveRecommendedSpeculation(
+                for: targetDescriptor,
+                packPath: modelPackPath,
+                drafters: drafters,
+                targetModelName: modelName,
+                preferExactBackend: false,
+                allowExternalDrafters: false
+            )
+            speculativeParameters = fallback.speculation
+            dflashDraftPackPath = fallback.dflashPackPath ?? ""
             changed = true
         }
         return changed
+    }
+
+    /// Canonical single-source-of-truth speculative decoding resolver shared by CLI, Server, and MenuBar.
+    @inline(never)
+    public static func resolveRecommendedSpeculation(
+        for descriptor: QWModelDescriptor?,
+        packPath: String,
+        drafters: [DiscoveredModel]? = nil,
+        targetModelName: String? = nil,
+        preferExactBackend: Bool = false,
+        allowExternalDrafters: Bool = true
+    ) -> (speculation: QWSpeculativeParameters, dflashPackPath: String?) {
+        guard let desc = descriptor else {
+            return (QWSpeculativeParameters.topPerformanceDefaults(for: nil), nil)
+        }
+        if desc.role != .causalLM && desc.role != .multimodalConditionalLM {
+            return (QWSpeculativeParameters(
+                enabled: false, mtpDrafts: 0, mtpBackend: "standard",
+                mtpRelaxedMargin: 0.0, mtpDraftStrategy: "hybrid", mtpQuadraticSeeding: false
+            ), nil)
+        }
+        let isMoE = (desc.numExperts ?? 0) > 1
+        if allowExternalDrafters {
+            if let bundled = resolveBundledDrafterSpeculation(desc: desc, packPath: packPath) {
+                return bundled
+            }
+            // Lighter native-MTP MoEs stay faster on native MTP; heavy MoEs auto-select sibling DFlash-2 (UMA-guarded).
+            if !desc.prefersNativeMTPOverSiblingDFlash,
+               let sibling = resolveSiblingDFlashSpeculation(
+                   desc: desc, packPath: packPath, drafters: drafters, targetModelName: targetModelName
+               ) {
+                return sibling
+            }
+        }
+        if desc.supportsNativeMTP {
+            let drafts = (desc.wideResidualConfig != nil && isMoE) ? 1 : min(3, desc.maxSpeculativeDrafts)
+            return (QWSpeculativeParameters(
+                enabled: true, mtpDrafts: drafts, mtpBackend: preferExactBackend ? "standard" : "variational",
+                mtpRelaxedMargin: preferExactBackend ? 0.0 : 1.5, mtpDraftStrategy: "hybrid", mtpQuadraticSeeding: true
+            ), nil)
+        }
+        if desc.wideResidualConfig != nil {
+            return (QWSpeculativeParameters(
+                enabled: false, mtpDrafts: 0, mtpBackend: "standard",
+                mtpRelaxedMargin: 0.0, mtpDraftStrategy: "hybrid", mtpQuadraticSeeding: false
+            ), nil)
+        }
+        return (QWSpeculativeParameters(
+            enabled: true, mtpDrafts: (desc.numExperts ?? 0) > 0 ? 3 : 5, mtpBackend: "standard",
+            mtpRelaxedMargin: 0.0, mtpDraftStrategy: "ngram", mtpQuadraticSeeding: false
+        ), nil)
+    }
+
+    @inline(never)
+    private static func resolveBundledDrafterSpeculation(
+        desc: QWModelDescriptor, packPath: String
+    ) -> (speculation: QWSpeculativeParameters, dflashPackPath: String?)? {
+        let expanded = packPath.trimmingCharacters(in: .whitespacesAndNewlines).expandingTildePath
+        guard !expanded.isEmpty else { return nil }
+        if let inkDS = desc.inkling2Config?.dspark {
+            let rootDir = QWModelRoot(url: URL(fileURLWithPath: expanded)).directory
+            let fm = FileManager.default
+            if ["dspark.qwp", "assets/dspark.qwp", "mtp.safetensors", "assets/mtp.safetensors"]
+                .contains(where: { fm.fileExists(atPath: rootDir.appendingPathComponent($0).path) }) {
+                return (QWSpeculativeParameters(
+                    enabled: true, mtpDrafts: min(3, max(1, inkDS.blockSize - 1)), mtpBackend: "standard",
+                    mtpRelaxedMargin: 0.0, mtpDraftStrategy: "hybrid", mtpQuadraticSeeding: false
+                ), nil)
+            }
+        }
+        if let ds = desc.dsparkConfig, QWModelDescriptor.DSparkConfig.resolvePackURL(near: expanded) != nil {
+            return (QWSpeculativeParameters(
+                enabled: true, mtpDrafts: min(7, ds.maxDrafts), mtpBackend: "dspark", mtpRelaxedMargin: 0.0,
+                mtpDraftStrategy: "hybrid", mtpQuadraticSeeding: false, dsparkConfidenceSchedule: true
+            ), nil)
+        }
+        if let df = desc.dflyConfig, QWDFlyConfig.resolvePackURL(near: expanded) != nil {
+            let cap = (desc.numExperts ?? 0) >= 256 ? 3 : 7
+            return (QWSpeculativeParameters(
+                enabled: true, mtpDrafts: min(cap, df.maxDrafts), mtpBackend: "dfly2", mtpRelaxedMargin: 0.0,
+                mtpDraftStrategy: "hybrid", mtpQuadraticSeeding: false, dsparkConfidenceSchedule: false
+            ), nil)
+        }
+        return nil
+    }
+
+    @inline(never)
+    private static func resolveSiblingDFlashSpeculation(
+        desc: QWModelDescriptor, packPath: String, drafters: [DiscoveredModel]?, targetModelName: String?
+    ) -> (speculation: QWSpeculativeParameters, dflashPackPath: String?)? {
+        let expanded = packPath.trimmingCharacters(in: .whitespacesAndNewlines).expandingTildePath
+        let resolvedDrafters = drafters ?? scanDrafterModelsDirectory()
+        let autoNested: String = expanded.isEmpty ? "" : (drafters == nil
+            ? QWDFlashConfig.resolveAutoDrafterPath(
+                for: desc, targetPackPath: expanded, preferDSpine: false, requirePrefixMatch: true)
+            : QWDFlashConfig.resolveAutoDrafterPath(
+                for: desc, targetPackPath: expanded,
+                modelsDirectory: URL(fileURLWithPath: "/nonexistent-drafter-dir"),
+                preferDSpine: false, requirePrefixMatch: true))
+        let matchPath: String? = !autoNested.isEmpty ? autoNested : (
+            resolveDefaultDrafterPack(
+                for: desc, preferredBackend: "dflash2", drafters: resolvedDrafters, targetModelName: targetModelName
+            )?.packPath ?? resolveDefaultDrafterPack(
+                for: desc, preferredBackend: nil, drafters: resolvedDrafters, targetModelName: targetModelName
+            )?.packPath)
+        guard let matchPath, !matchPath.isEmpty else { return nil }
+        let inferred = inferDrafterBackendAndMaxDrafts(packPath: matchPath)
+        guard inferred.maxDrafts > 0 else { return nil }
+        return (QWSpeculativeParameters(
+            enabled: true, mtpDrafts: inferred.maxDrafts, mtpBackend: inferred.backend, mtpRelaxedMargin: 0.0,
+            mtpDraftStrategy: "hybrid", mtpQuadraticSeeding: false, dflashDraftPackPath: matchPath
+        ), matchPath)
+    }
+
+    /// Steps down an auto-selected external/bundled drafter when adding it overflows UMA or triggers cold MoE streaming.
+    @inline(never)
+    public static func stepDownAutoDrafterIfUMAConstrained(
+        speculation: QWSpeculativeParameters,
+        dflashPackPath: String?,
+        descriptor: QWModelDescriptor,
+        packPath: String,
+        contextTokens: Int,
+        kvMode: QWKVMode,
+        prefillChunkSize: Int,
+        osReserveGiB: Double?,
+        baseTuning: QWEngineTuning = .default,
+        lsaConfig: QWLSAConfig = QWLSAConfig(),
+        mzfMode: QWMZFMode = .auto,
+        preferExactBackend: Bool = false,
+        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes(),
+        estimateProvider: ((_ mtpDrafts: Int, _ mtpBackend: String) -> QWContextMemoryEstimate)? = nil,
+        log: (String) -> Void = { line in
+            FileHandle.standardError.write(Data((line + "\n").utf8))
+        }
+    ) -> (speculation: QWSpeculativeParameters, dflashPackPath: String?, steppedDown: Bool) {
+        let backendLower = (speculation.mtpBackend ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let externalBackends: Set<String> = ["dflash2", "dflash", "dspine", "dspark", "dfly2"]
+        guard speculation.enabled, speculation.mtpDrafts > 0, externalBackends.contains(backendLower) else {
+            return (speculation, dflashPackPath, false)
+        }
+        var tuning = baseTuning
+        tuning.osReserveGiB = osReserveGiB
+        let runEstimate: (Int, String) -> QWContextMemoryEstimate = estimateProvider ?? { drafts, backend in
+            QWModuleRegistry.estimateContextMemory(
+                descriptor: descriptor, packPath: packPath, contextTokens: contextTokens,
+                kvMode: kvMode, mtpDrafts: drafts, mtpBackend: backend, prefillChunkSize: prefillChunkSize,
+                tuning: tuning, physicalMemoryBytes: physicalMemoryBytes, lsaConfig: lsaConfig,
+                mzfMode: mzfMode, dflashPackPath: drafts > 0 ? dflashPackPath : nil
+            )
+        }
+        let withoutDrafter = runEstimate(0, "standard")
+        guard withoutDrafter.requiredBytes >= 1_073_741_824 else { return (speculation, dflashPackPath, false) }
+        let withDrafter = runEstimate(speculation.mtpDrafts, backendLower)
+        let expertsEvicted: Bool = if let wExp = withDrafter.residentExpertsPerLayer,
+            let woExp = withoutDrafter.residentExpertsPerLayer {
+            wExp < woExp
+        } else {
+            (descriptor.numExperts ?? 0) > 1 && withDrafter.weightsBytes < withoutDrafter.weightsBytes
+        }
+        guard !withDrafter.fits || expertsEvicted else { return (speculation, dflashPackPath, false) }
+        log("[memory] stepping down external drafter (\(backendLower)) to preserve UMA residency")
+        let fallback = resolveRecommendedSpeculation(
+            for: descriptor, packPath: packPath,
+            drafters: [],
+            targetModelName: QWModelRoot.canonicalModelName(for: URL(fileURLWithPath: packPath)),
+            preferExactBackend: preferExactBackend,
+            allowExternalDrafters: false
+        )
+        return (fallback.speculation, fallback.dflashPackPath, true)
     }
 
     private static func drafterMatchScore(
@@ -607,6 +770,9 @@ extension QWServerSettings {
         }
         guard QWLSAMode.resolve(lsaMode) != nil else {
             throw QWEngineError.state("Unknown LSA mode '\(lsaMode)' (expected off, auto, sidecar, svd, or qsa-cluster)")
+        }
+        guard QWMZFMode.parse(mzfMode) != nil else {
+            throw QWEngineError.state("Unknown MZF-KV mode '\(mzfMode)' (expected auto, polar_nax, full, or off)")
         }
         if lsaMode.lowercased() == "sidecar" {
             let rawPath = modelPackPath.trimmingCharacters(in: .whitespacesAndNewlines)

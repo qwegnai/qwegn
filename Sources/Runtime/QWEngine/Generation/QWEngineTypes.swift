@@ -120,6 +120,8 @@ public struct QWGenerationRequest: Sendable {
     public var visualSpans: [QWVisualSpan]
     /// Optional per-request prefix-cache isolation namespace (`prompt_cache_key` / `cache_salt`).
     public var cacheSalt: String?
+    /// Optional explicit rank-1 adapter multiplier (`nil` uses caller/env default).
+    public var rank1AdapterScale: Float?
 
     public init(
         prompt: [Int],
@@ -136,6 +138,7 @@ public struct QWGenerationRequest: Sendable {
         constraint: (any QWTokenConstraint)? = nil,
         visualSpans: [QWVisualSpan] = [],
         cacheSalt: String? = nil,
+        rank1AdapterScale: Float? = nil,
         onPrefillProgress: (@Sendable (Int, Int) -> Void)? = nil
     ) {
         self.constraint = constraint
@@ -150,8 +153,9 @@ public struct QWGenerationRequest: Sendable {
         self.collectLogprobs = collectLogprobs
         self.topLogprobsCount = topLogprobsCount
         self.onTokenLogprob = onTokenLogprob
-        self.onPrefillProgress = onPrefillProgress
         self.visualSpans = visualSpans
         self.cacheSalt = cacheSalt
+        self.rank1AdapterScale = rank1AdapterScale
+        self.onPrefillProgress = onPrefillProgress
     }
 }

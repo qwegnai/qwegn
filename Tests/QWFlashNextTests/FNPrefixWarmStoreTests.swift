@@ -418,14 +418,14 @@ final class FNPrefixWarmStoreTests: XCTestCase {
             existingPoints: [4_096, 8_192],
             fullBytes: 310 << 20, recurrentBytes: 65 << 20, activeTierBudget: 4 << 30
         )
-        XCTAssertEqual(anchor10K, 10_432)
+        XCTAssertEqual(anchor10K, 10_368)
 
         let anchor4K = QWHyperStreamRuntime.planNearTailRecurrentCheckpoint(
             matchedTokens: 0, firstVis: 4_196, promptCount: 4_196,
             existingPoints: [],
             fullBytes: 160 << 20, recurrentBytes: 65 << 20, activeTierBudget: 4 << 30
         )
-        XCTAssertEqual(anchor4K, 4_032)
+        XCTAssertEqual(anchor4K, 3_968)
 
         // Existing checkpoint within [firstVis - 512, firstVis - 32) suppresses duplicate near-tail anchor.
         let alreadyCovered = QWHyperStreamRuntime.planNearTailRecurrentCheckpoint(
@@ -608,6 +608,181 @@ final class FNPrefixWarmStoreTests: XCTestCase {
         XCTAssertFalse(store.isNoLogits(name: name))
         XCTAssertEqual(store.state.entries, 0)
         XCTAssertEqual(store.state.bytes, 0)
+    }
+
+    func testQ2RetainPlanAndSaveTierFlagsSuppressGuaranteedOrphansAndUnblockColdSSD() {
+        // When neither warm RAM nor Cold SSD can hold fullBytes, retain plan emits zero intermediate points.
+        let orphanPlan = QWHyperStreamRuntime.planRetainPoints(
+            explicitRetainLength: 180_000,
+            matchedTokens: 32_723,
+            firstVisualTokenOffset: 196_000,
+            promptCount: 196_000,
+            sharedBranchPrefixLength: 150_000,
+            includeTrailingAutoRetain: true,
+            fullBytes: 4_600 << 20,
+            recurrentBytes: 75 << 20,
+            warmCanHoldFull: false,
+            warmByteLimit: 4_096 << 20,
+            ssdByteLimit: 0,
+            hasCacheDir: true
+        )
+        XCTAssertEqual(orphanPlan, QWHyperStreamRuntime.FNRetainPlan(points: [], periodicPoints: [], canHoldFullDescendant: false))
+
+        // Q1: When Cold SSD can hold fullBytes, retain plan enables full-descendant planning even when Warm RAM cannot.
+        let ssdBackedPlan = QWHyperStreamRuntime.planRetainPoints(
+            explicitRetainLength: 180_000,
+            matchedTokens: 32_723,
+            firstVisualTokenOffset: 196_000,
+            promptCount: 196_000,
+            sharedBranchPrefixLength: nil,
+            includeTrailingAutoRetain: true,
+            fullBytes: 4_600 << 20,
+            recurrentBytes: 75 << 20,
+            warmCanHoldFull: false,
+            warmByteLimit: 4_096 << 20,
+            ssdByteLimit: 20_480 << 20,
+            hasCacheDir: true
+        )
+        XCTAssertTrue(ssdBackedPlan.canHoldFullDescendant)
+        XCTAssertFalse(ssdBackedPlan.points.isEmpty)
+
+        // Q2: Terminal save that fits neither warm nor cold must NOT downgrade to an orphaned recurrent-only blob.
+        let terminalOrphan = QWHyperStreamRuntime.resolvePrefixSaveTierFlags(
+            hasCustomOutput: false, isSharedBase: false, isIntermediate: false,
+            hasFullDescendantCapacity: false, forceRecurrentOnly: false,
+            kvOnlyBytes: 4_500 << 20, fullTotalBytes: 4_600 << 20, recTotalBytes: 75 << 20,
+            warmCanHoldFull: false, warmCanHoldRec: true, ssdByteLimit: 0, hasCacheDir: false
+        )
+        XCTAssertFalse(terminalOrphan.isRecurrentOnly)
+        XCTAssertFalse(terminalOrphan.fitsWarm)
+        XCTAssertFalse(terminalOrphan.fitsCold)
+
+        // Q1: Terminal save exceeding warm RAM spills full KV to Cold SSD when SSD is enabled.
+        let terminalColdFull = QWHyperStreamRuntime.resolvePrefixSaveTierFlags(
+            hasCustomOutput: false, isSharedBase: false, isIntermediate: false,
+            hasFullDescendantCapacity: true, forceRecurrentOnly: false,
+            kvOnlyBytes: 4_500 << 20, fullTotalBytes: 4_600 << 20, recTotalBytes: 75 << 20,
+            warmCanHoldFull: false, warmCanHoldRec: true, ssdByteLimit: 20_480 << 20, hasCacheDir: true
+        )
+        XCTAssertFalse(terminalColdFull.isRecurrentOnly)
+        XCTAssertFalse(terminalColdFull.fitsWarm)
+        XCTAssertTrue(terminalColdFull.fitsCold)
+
+        // Q2: Intermediate checkpoint with full-descendant capacity still writes compact recurrent-only.
+        let backedIntermediate = QWHyperStreamRuntime.resolvePrefixSaveTierFlags(
+            hasCustomOutput: false, isSharedBase: false, isIntermediate: true,
+            hasFullDescendantCapacity: true, forceRecurrentOnly: false,
+            kvOnlyBytes: 200 << 20, fullTotalBytes: 275 << 20, recTotalBytes: 75 << 20,
+            warmCanHoldFull: true, warmCanHoldRec: true, ssdByteLimit: 20_480 << 20, hasCacheDir: true
+        )
+        XCTAssertTrue(backedIntermediate.isRecurrentOnly)
+        XCTAssertTrue(backedIntermediate.fitsWarm)
+        XCTAssertTrue(backedIntermediate.fitsCold)
+
+        // Q3: Producer deduplication skips short-delta post-decode full-KV writes on long prompts.
+        XCTAssertFalse(FNGPUBatchScheduler.shouldPersistPostDecodeSnapshot(promptTokens: 45_147, generatedTokens: 74))
+        XCTAssertTrue(FNGPUBatchScheduler.shouldPersistPostDecodeSnapshot(promptTokens: 45_147, generatedTokens: 512))
+        XCTAssertTrue(FNGPUBatchScheduler.shouldPersistPostDecodeSnapshot(promptTokens: 512, generatedTokens: 74))
+        XCTAssertFalse(FNGPUBatchScheduler.shouldPersistPostDecodeSnapshot(promptTokens: 512, generatedTokens: 3))
+    }
+
+    func testInFlightColdWriteLongerThanChecksTokenLengthBounds() {
+        let name = "fn_entry_000000000000abcd_196000.qwcache"
+        QWHyperStreamRuntime.beginInFlightColdWrite(name)
+        defer { QWHyperStreamRuntime.endInFlightColdWrite(name) }
+        XCTAssertTrue(QWHyperStreamRuntime.hasAnyInFlightColdWrite())
+        XCTAssertTrue(QWHyperStreamRuntime.hasInFlightColdWriteLongerThan(32_723, maxTokens: 197_000))
+        XCTAssertFalse(QWHyperStreamRuntime.hasInFlightColdWriteLongerThan(196_000, maxTokens: 197_000))
+        XCTAssertFalse(QWHyperStreamRuntime.hasInFlightColdWriteLongerThan(32_723, maxTokens: 150_000))
+    }
+
+    func testDFlashMarkerTransitionReusesSlotAndForgetsSupersededFullKVWithoutEvictingPeer() {
+        let store = FNPrefixWarmStore(byteLimit: 6_144)
+        var evictedTokens: [Int] = []
+        store.onEvict = { tokCount, _ in evictedTokens.append(tokCount) }
+
+        let dflashMarker = "dspine_v1"
+        let peerHist = (0..<200).map { Int64(10_000 + $0) }
+        let peerRoot = FNPrefixWarmStore.rootHash(history: peerHist, kvMode: .f16, hasMTP: false, dflashMarker: dflashMarker)
+        let peerSlot = store.resolveSlot(rootHash: peerRoot, history: peerHist, kvMode: .f16, hasMTP: false, dflashMarker: dflashMarker)
+        let peerHash = QWHyperStreamRuntime.fnPrefixHash(tokens: peerHist[...], kvMode: .f16, hasMTP: false, dflashMarker: dflashMarker)
+        let peerName = String(format: "fn_entry_%016llx_175127.qwcache", peerHash)
+        store.store(name: peerName, blob: Data(repeating: 0x11, count: 3_523), slot: peerSlot, rootHash: peerRoot, history: peerHist)
+
+        // Session B Turn 1 in single-stream mode (dflashMarker = "dspine_v1", 1,329 units).
+        let bTurn1 = (0..<180).map { Int64(50_000 + $0) }
+        let rB1 = FNPrefixWarmStore.rootHash(history: bTurn1, kvMode: .f16, hasMTP: false, dflashMarker: dflashMarker)
+        let sB1 = store.resolveSlot(rootHash: rB1, history: bTurn1, kvMode: .f16, hasMTP: false, dflashMarker: dflashMarker)
+        XCTAssertNotEqual(sB1, peerSlot)
+        store.prepareSlotForStore(slot: sB1, rootHash: rB1, history: bTurn1, incomingBytes: 1_329,
+                                  kvMode: .f16, hasMTP: false, dflashMarker: dflashMarker)
+        let hB1 = QWHyperStreamRuntime.fnPrefixHash(tokens: bTurn1[...], kvMode: .f16, hasMTP: false, dflashMarker: dflashMarker)
+        let nameB1 = String(format: "fn_entry_%016llx_%d.qwcache", hB1, bTurn1.count)
+        store.store(name: nameB1, blob: Data(repeating: 0x22, count: 1_329), slot: sB1, rootHash: rB1, history: bTurn1)
+
+        // Session B Turn 2 promoted to Dual-Slot batch mode (dflashMarker = nil, 1,376 units).
+        // Must match the SAME slot sB1, forget nameB1 (1,329 units), and keep peerName (3,523 units) intact!
+        let bTurn2 = bTurn1 + (0..<32).map { Int64(60_000 + $0) }
+        let rB2 = FNPrefixWarmStore.rootHash(history: bTurn2, kvMode: .f16, hasMTP: false, dflashMarker: nil)
+        XCTAssertEqual(rB1, rB2)
+        let sB2 = store.resolveSlot(rootHash: rB2, history: bTurn2, kvMode: .f16, hasMTP: false, dflashMarker: nil)
+        XCTAssertEqual(sB2, sB1)
+        store.prepareSlotForStore(slot: sB2, rootHash: rB2, history: bTurn2, incomingBytes: 1_376,
+                                  kvMode: .f16, hasMTP: false, dflashMarker: nil)
+        XCTAssertFalse(store.contains(name: nameB1), "Single-stream full-KV entry must be replaced on batch promotion")
+        let hB2 = QWHyperStreamRuntime.fnPrefixHash(tokens: bTurn2[...], kvMode: .f16, hasMTP: false, dflashMarker: nil)
+        let nameB2 = String(format: "fn_entry_%016llx_%d.qwcache", hB2, bTurn2.count)
+        store.store(name: nameB2, blob: Data(repeating: 0x33, count: 1_376), slot: sB2, rootHash: rB2, history: bTurn2)
+
+        XCTAssertTrue(store.contains(name: peerName), "Peer session must not be evicted on DFlash-marker transition")
+        XCTAssertTrue(store.contains(name: nameB2))
+        XCTAssertEqual(store.state.bytes, 3_523 + 1_376)
+        XCTAssertTrue(evictedTokens.isEmpty)
+
+        // Session B Turn 3 returning to single-stream mode (dflashMarker = "dspine_v1") also reuses sB1 and replaces nameB2.
+        let bTurn3 = bTurn2 + (0..<16).map { Int64(70_000 + $0) }
+        let rB3 = FNPrefixWarmStore.rootHash(history: bTurn3, kvMode: .f16, hasMTP: false, dflashMarker: dflashMarker)
+        let sB3 = store.resolveSlot(rootHash: rB3, history: bTurn3, kvMode: .f16, hasMTP: false, dflashMarker: dflashMarker)
+        XCTAssertEqual(sB3, sB1)
+        store.prepareSlotForStore(slot: sB3, rootHash: rB3, history: bTurn3, incomingBytes: 1_400,
+                                  kvMode: .f16, hasMTP: false, dflashMarker: dflashMarker)
+        XCTAssertFalse(store.contains(name: nameB2))
+
+        // Polar suffix ("+mzf_polar" <-> "mzf_polar") preserves structural marker isolation.
+        XCTAssertEqual(FNPrefixWarmStore.slotRootMarker(of: "dspine_v1+mzf_polar"), "mzf_polar")
+        XCTAssertEqual(FNPrefixWarmStore.slotRootMarker(of: "mzf_polar"), "mzf_polar")
+        XCTAssertNil(FNPrefixWarmStore.slotRootMarker(of: "dspine_v1"))
+        XCTAssertNil(FNPrefixWarmStore.slotRootMarker(of: nil))
+    }
+
+    func testWarmStoreEvictIdleEntriesFiresOnEvictBlobWithDeterministicClock() {
+        final class TestClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current: Date
+            init(_ start: Date) { self.current = start }
+            var now: Date { lock.withLock { current } }
+            func advance(_ sec: TimeInterval) { lock.withLock { current = current.addingTimeInterval(sec) } }
+        }
+        let clock = TestClock(Date(timeIntervalSince1970: 500_000))
+        let store = FNPrefixWarmStore(byteLimit: 4_096, maxSlots: 4, nowProvider: { clock.now })
+        var spilledNames: [String] = []
+        store.onEvictBlob = { name, _, _ in spilledNames.append(name) }
+
+        let sharedName = "fn_entry_00000000000000aa_256.qwcache"
+        let idleName = "fn_entry_00000000000000bb_512.qwcache"
+        let freshName = "fn_entry_00000000000000cc_768.qwcache"
+        store.store(name: sharedName, blob: Data(repeating: 1, count: 256), isSharedBase: true)
+        store.store(name: idleName, blob: Data(repeating: 2, count: 512), slot: 0)
+        clock.advance(1_000)
+        store.store(name: freshName, blob: Data(repeating: 3, count: 512), slot: 1)
+
+        clock.advance(600)
+        let evicted = store.evictIdleEntries(olderThan: clock.now.addingTimeInterval(-1_200))
+        XCTAssertEqual(evicted, 1)
+        XCTAssertEqual(spilledNames, [idleName])
+        XCTAssertTrue(store.contains(name: sharedName))
+        XCTAssertFalse(store.contains(name: idleName))
+        XCTAssertTrue(store.contains(name: freshName))
     }
 }
 

@@ -1,5 +1,6 @@
 // QWCli+PullAndQuantize.swift — Python bootstrap and HuggingFace ranged downloader.
 
+import CryptoKit
 import Darwin
 import Foundation
 import QWCore
@@ -361,6 +362,7 @@ extension QWCli {
                 size: Int(file.size),
                 parts: max(1, parts),
                 token: token,
+                expectedSHA256: file.lfsOid,
                 cancelToken: cancelToken
             ) { received in
                 progress?.update(index, received: received)
@@ -514,6 +516,7 @@ extension QWCli {
         private struct Task { let start: Int; let expected: Int; var received: Int; let sessionTask: URLSessionDataTask }
         private let lock = NSLock()
         private let fd: Int32
+        private let requirePartialContent: Bool
         private var tasks: [Int: Task] = [:]
         private var totalReceived = 0
         private var firstError: Error?
@@ -521,8 +524,9 @@ extension QWCli {
         private let group = DispatchGroup()
         private let progress: (Int) -> Void
 
-        init(fd: Int32, progress: @escaping (Int) -> Void) {
+        init(fd: Int32, requirePartialContent: Bool, progress: @escaping (Int) -> Void) {
             self.fd = fd
+            self.requirePartialContent = requirePartialContent
             self.progress = progress
         }
 
@@ -568,13 +572,23 @@ extension QWCli {
                 completionHandler(.cancel)
                 return
             }
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                lock.withLock {
-                    fail(NSError(domain: "QWCli.pull", code: http.statusCode,
-                                 userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode) for \(response.url?.path ?? "file")"]))
+            if let http = response as? HTTPURLResponse {
+                let statusOK = requirePartialContent
+                    ? (http.statusCode == 206)
+                    : (200...299).contains(http.statusCode)
+                if !statusOK {
+                    lock.withLock {
+                        fail(NSError(
+                            domain: "QWCli.pull",
+                            code: http.statusCode,
+                            userInfo: [NSLocalizedDescriptionKey:
+                                "HTTP \(http.statusCode) for \(response.url?.path ?? "file")"
+                                    + (requirePartialContent ? " (expected 206 Partial Content)" : "")]
+                        ))
+                    }
+                    completionHandler(.cancel)
+                    return
                 }
-                completionHandler(.cancel)
-                return
             }
             completionHandler(.allow)
         }
@@ -630,6 +644,62 @@ extension QWCli {
         }
     }
 
+    /// Computes lowercase hex SHA-256 of a local file using streaming POSIX reads.
+    public static func streamingFileSHA256Hex(at url: URL) throws -> String {
+        let fd = Darwin.open(url.path, O_RDONLY)
+        if fd < 0 {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { _ = Darwin.close(fd) }
+        var hasher = SHA256()
+        let chunkSize = 4 * 1024 * 1024
+        var buf = [UInt8](repeating: 0, count: chunkSize)
+        while true {
+            let n = buf.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Int in
+                guard let base = raw.baseAddress else { return 0 }
+                return Darwin.read(fd, base, chunkSize)
+            }
+            if n > 0 {
+                buf.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                    if let base = raw.baseAddress {
+                        hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: n))
+                    }
+                }
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func uniqueStagingURL(for dstURL: URL) -> URL {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)
+        return dstURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(dstURL.lastPathComponent).\(pid).\(token).part")
+    }
+
+    static func verifyOptionalSHA256(at fileURL: URL, expectedSHA256: String?, displayName: String) throws {
+        guard let raw = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              raw.count == 64,
+              raw.allSatisfy({ $0.isHexDigit }) else {
+            return
+        }
+        let actual = try streamingFileSHA256Hex(at: fileURL)
+        guard actual == raw else {
+            throw NSError(
+                domain: "QWCli.pull",
+                code: 7,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "SHA-256 mismatch for \(displayName): expected \(raw), got \(actual)"]
+            )
+        }
+    }
+
     /// Downloads one file as parallel ranges into `dstURL`. `progress` receives the running
     /// byte total of this file as data arrives.
     private static func downloadFileRanged(
@@ -638,19 +708,30 @@ extension QWCli {
         size: Int,
         parts: Int,
         token: String?,
+        expectedSHA256: String? = nil,
         cancelToken: QWPullCancelToken? = nil,
         progress: @escaping (Int) -> Void
     ) throws {
         if cancelToken?.isCancelled == true { throw CancellationError() }
         let plan = downloadPlan(size: size, parts: parts)
         let fm = FileManager.default
+        let tmpURL = uniqueStagingURL(for: dstURL)
         if plan.count <= 1 {
             let data = try fetchSyncData(url: url, token: token, range: nil, cancelToken: cancelToken)
-            try data.write(to: dstURL, options: .atomic)
+            try data.write(to: tmpURL, options: .atomic)
+            do {
+                try verifyOptionalSHA256(at: tmpURL, expectedSHA256: expectedSHA256, displayName: dstURL.lastPathComponent)
+            } catch {
+                try? fm.removeItem(at: tmpURL)
+                throw error
+            }
+            if fm.fileExists(atPath: dstURL.path) {
+                try fm.removeItem(at: dstURL)
+            }
+            try fm.moveItem(at: tmpURL, to: dstURL)
             progress(data.count)
             return
         }
-        let tmpURL = dstURL.appendingPathExtension("part")
         var fd = Darwin.open(tmpURL.path, O_RDWR | O_CREAT | O_TRUNC, 0o644)
         if fd < 0 {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -661,9 +742,10 @@ extension QWCli {
             }
         }
         if Darwin.ftruncate(fd, off_t(size)) != 0 {
+            try? fm.removeItem(at: tmpURL)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
-        let job = RangedFileDownload(fd: fd, progress: progress)
+        let job = RangedFileDownload(fd: fd, requirePartialContent: true, progress: progress)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         let session = URLSession(configuration: cfg, delegate: job, delegateQueue: nil)
@@ -690,6 +772,12 @@ extension QWCli {
         if cancelToken?.isCancelled == true {
             try? fm.removeItem(at: tmpURL)
             throw CancellationError()
+        }
+        do {
+            try verifyOptionalSHA256(at: tmpURL, expectedSHA256: expectedSHA256, displayName: dstURL.lastPathComponent)
+        } catch {
+            try? fm.removeItem(at: tmpURL)
+            throw error
         }
         if fm.fileExists(atPath: dstURL.path) {
             try fm.removeItem(at: dstURL)

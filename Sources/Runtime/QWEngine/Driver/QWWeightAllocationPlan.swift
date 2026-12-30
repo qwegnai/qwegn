@@ -200,6 +200,17 @@ struct QWWeightAllocationPlan {
             if geometry.hasSeparateHeadWiseAttnGate {
                 q4(geometry.qHeads, h, probes: [blk + "self_attn.gate_proj.weight"])
             }
+            if hasPackTensor(blk + "self_attn.o_proj.lora_A.weight")
+                && hasPackTensor(blk + "self_attn.o_proj.lora_B.weight") {
+                tensor(geometry.qHeads * geometry.headDim, .f32)
+                tensor(h, .f32)
+            }
+            if geometry.hasPackedAttnOutputGate
+                && hasPackTensor(blk + "self_attn.gate_proj.lora_A.weight")
+                && hasPackTensor(blk + "self_attn.gate_proj.lora_B.weight") {
+                tensor(h, .f32)
+                tensor(geometry.qHeads * geometry.headDim, .f32)
+            }
         }
         func appendDecoupledMLAWeights(blk: String, denseOnly: Bool = false, layer: Int = -1) {
             let mla = geometry.mlaConfig

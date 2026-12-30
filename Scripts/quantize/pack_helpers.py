@@ -1,5 +1,6 @@
 """Shared helper routines extracted from pack.py to stay under the 800-line ceiling (Law 20)."""
 import hashlib
+import json
 import re
 from pathlib import Path
 import numpy as np
@@ -103,3 +104,22 @@ def sha256_file(p: Path) -> str:
         for chunk in iter(lambda: f.read(16 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def sync_chat_template_in_tokenizer_config(assets: Path, manifest: dict) -> bool:
+    """Sync stale string `tokenizer_config.json['chat_template']` to `chat_template.jinja`."""
+    tpl_path = assets / "chat_template.jinja"
+    tok_cfg_path = assets / "tokenizer_config.json"
+    if not tpl_path.is_file() or not tok_cfg_path.is_file():
+        return False
+    tpl_text = tpl_path.read_text(encoding="utf-8")
+    tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+    if isinstance(tok_cfg.get("chat_template"), str) and tok_cfg["chat_template"] != tpl_text:
+        tok_cfg["chat_template"] = tpl_text
+        tok_cfg_path.write_text(json.dumps(tok_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        manifest["tokenizer_config.json"] = {
+            "sha256": sha256_file(tok_cfg_path),
+            "bytes": tok_cfg_path.stat().st_size,
+        }
+        return True
+    return False

@@ -36,7 +36,7 @@ do {
     die("failed loading metallib: \(error)")
 }
 
-func makeDefaultConstants(for fn: any MTLFunction) -> MTLFunctionConstantValues {
+func makeDefaultConstants(for fn: any MTLFunction, kvModeOverride: UInt32? = nil) -> MTLFunctionConstantValues {
     let vals = MTLFunctionConstantValues()
     for (name, fc) in fn.functionConstantsDictionary {
         switch fc.type {
@@ -48,7 +48,8 @@ func makeDefaultConstants(for fn: any MTLFunction) -> MTLFunctionConstantValues 
             vals.setConstantValue(&v, type: .float, index: fc.index)
         case .uint:
             var v: UInt32 = name.contains("ROW_BUCKET") ? 0
-                : ((name.contains("HEAD_DIM") || name.contains("KV_ROW")) ? 128 : (name.contains("BITS") ? 4 : 1))
+                : (name.contains("KV_MODE") ? (kvModeOverride ?? 2)
+                    : ((name.contains("HEAD_DIM") || name.contains("KV_ROW")) ? 128 : (name.contains("BITS") ? 4 : 1)))
             vals.setConstantValue(&v, type: .uint, index: fc.index)
         case .int:
             var v: Int32 = 0
@@ -72,24 +73,32 @@ var added = 0
 var skipped = 0
 for name in names {
     guard let baseFn = library.makeFunction(name: name) else { skipped += 1; continue }
-    let fn: any MTLFunction
-    if baseFn.functionConstantsDictionary.isEmpty {
-        fn = baseFn
-    } else {
+    let hasKVMode = baseFn.functionConstantsDictionary.keys.contains { $0.contains("KV_MODE") }
+    let kvModes: [UInt32?] = hasKVMode ? [0, 1, 2] : [nil]
+    for kv in kvModes {
+        let fn: any MTLFunction
+        if baseFn.functionConstantsDictionary.isEmpty {
+            fn = baseFn
+        } else {
+            do {
+                let fnDesc = MTLFunctionDescriptor()
+                fnDesc.name = name
+                fnDesc.constantValues = makeDefaultConstants(for: baseFn, kvModeOverride: kv)
+                if let kv { fnDesc.specializedName = "\(name)__kv\(kv)" }
+                fn = try library.makeFunction(descriptor: fnDesc)
+            } catch {
+                skipped += 1
+                continue
+            }
+        }
+        let desc = MTLComputePipelineDescriptor()
+        desc.computeFunction = fn
         do {
-            fn = try library.makeFunction(name: name, constantValues: makeDefaultConstants(for: baseFn))
+            try archive.addComputePipelineFunctions(descriptor: desc)
+            added += 1
         } catch {
             skipped += 1
-            continue
         }
-    }
-    let desc = MTLComputePipelineDescriptor()
-    desc.computeFunction = fn
-    do {
-        try archive.addComputePipelineFunctions(descriptor: desc)
-        added += 1
-    } catch {
-        skipped += 1
     }
 }
 

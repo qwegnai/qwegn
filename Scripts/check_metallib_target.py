@@ -268,7 +268,7 @@ def fc_specialization_entry(name: str, dtype: str, index: int,
         vtype, val = "ConstantFloat", 0.0
     elif "UINT" in up:
         vtype = "ConstantUInt"
-        val = 0 if "ROW_BUCKET" in name else (128 if ("HEAD_DIM" in name or "KV_ROW" in name) else (4 if "BITS" in name else 1))
+        val = 0 if "ROW_BUCKET" in name else (2 if "KV_MODE" in name else (128 if ("HEAD_DIM" in name or "KV_ROW" in name) else (4 if "BITS" in name else 1)))
     else:
         vtype, val = "ConstantInt", 0
     if overrides and index in overrides:
@@ -476,13 +476,10 @@ def _supports_tt_arch(tt: list[str], metal_cc: list[str], arch: str, min_os: str
                           capture_output=True).returncode == 0
 
 
-def _run_metal_tt_pass(tt: list[str], m3_lib: Path, libs: list[dict[str, object]],
-                       hi_names: set[str], fn_list: list[MetallibFunc], tmp: Path,
-                       cfg_name: str, fc_overrides: dict[int, object] | None = None,
-                       archs: tuple[tuple[str, str], ...] | None = None) -> list[tuple[str, list[KernelCodegenStats]]]:
-    pipelines = []
-    spec_libs = []
-    spec_idx = 0
+def _write_mtlp_cfg(libs: list[dict[str, object]], hi_names: set[str],
+                    fn_list: list[MetallibFunc], cfg: Path,
+                    fc_overrides: dict[int, object] | None = None) -> None:
+    pipelines, spec_libs, spec_idx = [], [], 0
     for fn in fn_list:
         lib_lbl = "lib1" if fn.name in hi_names else "lib0"
         if fn.constants:
@@ -491,52 +488,90 @@ def _run_metal_tt_pass(tt: list[str], m3_lib: Path, libs: list[dict[str, object]
             spec_libs.append({
                 "label": spec_lbl,
                 "function": f"alias:{lib_lbl}#{fn.name}",
-                "constant_values": [
-                    fc_specialization_entry(cname, ctype, cidx, fc_overrides)
-                    for cname, ctype, cidx in fn.constants
-                ],
+                "constant_values": [fc_specialization_entry(cn, ct, ci, fc_overrides) for cn, ct, ci in fn.constants],
             })
             pipelines.append({"compute_function": f"alias:{spec_lbl}#{fn.name}"})
         else:
             pipelines.append({"compute_function": f"alias:{lib_lbl}#{fn.name}"})
-
     libs_obj: dict[str, object] = {"paths": libs}
     if spec_libs:
         libs_obj["specialized_functions"] = spec_libs
+    cfg.write_text(json.dumps({"libraries": libs_obj, "pipelines": {"compute_pipelines": pipelines}}), encoding="utf-8")
+
+
+def _compile_mtlp_arch(tt: list[str], lib_name: str, cfg: Path, out: Path,
+                       arch: str, min_os: str) -> list[KernelCodegenStats]:
+    r = subprocess.run([*tt, "-disable-disk-cache", "-arch", arch, "-macos-version-min", min_os,
+                        str(cfg), "-o", str(out)], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"AGX backend codegen failed for {lib_name} on {arch} ({min_os}):\n{r.stderr[:1200]}")
+    return parse_metal_tt_binary(out.read_bytes())
+
+
+def _run_metal_tt_pass(tt: list[str], m3_lib: Path, libs: list[dict[str, object]],
+                       hi_names: set[str], fn_list: list[MetallibFunc], tmp: Path,
+                       cfg_name: str, fc_overrides: dict[int, object] | None = None,
+                       archs: tuple[tuple[str, str], ...] | None = None) -> list[tuple[str, list[KernelCodegenStats]]]:
     cfg = tmp / cfg_name
-    cfg.write_text(json.dumps({
-        "libraries": libs_obj,
-        "pipelines": {"compute_pipelines": pipelines},
-    }), encoding="utf-8")
-
+    _write_mtlp_cfg(libs, hi_names, fn_list, cfg, fc_overrides)
     target_archs = archs or tuple((a, "15.0") for a in M3_AGX_ARCHS)
-
-    def compile_arch(spec: tuple[str, str]) -> tuple[str, list[KernelCodegenStats]]:
-        arch, min_os = spec
-        out = tmp / f"{cfg_name}_{arch}.bin"
-        r = subprocess.run(
-            [*tt, "-disable-disk-cache", "-arch", arch, "-macos-version-min", min_os,
-             str(cfg), "-o", str(out)],
-            capture_output=True, text=True,
-        )
-        if r.returncode != 0:
-            raise RuntimeError(f"AGX backend codegen failed for {m3_lib.name} on {arch} ({min_os}):\n{r.stderr[:1200]}")
-        return arch, parse_metal_tt_binary(out.read_bytes())
-
     with ThreadPoolExecutor(max_workers=len(target_archs)) as pool:
-        return list(pool.map(compile_arch, target_archs))
+        return list(pool.map(lambda s: (s[0], _compile_mtlp_arch(tt, m3_lib.name, cfg, tmp / f"{cfg_name}_{s[0]}.bin", s[0], s[1])), target_archs))
+
+
+def compute_fn_air_hashes(m3_bytes: bytes, mod_list_off: int, funcs: list[MetallibFunc]) -> dict[str, str]:
+    mod_hashes: dict[tuple[int, int], str] = {}
+    out: dict[str, str] = {}
+    for fn in funcs:
+        span = (fn.mod_off, fn.mod_size)
+        mh = mod_hashes.get(span)
+        if mh is None:
+            mh = hashlib.sha256(m3_bytes[mod_list_off + fn.mod_off : mod_list_off + fn.mod_off + fn.mod_size]).hexdigest()[:24]
+            mod_hashes[span] = mh
+        if fn.constants:
+            ch = hashlib.sha256(repr(fn.constants).encode("utf-8")).hexdigest()[:8]
+            out[fn.name] = f"{mh}_{ch}"
+        else:
+            out[fn.name] = mh
+    return out
+
+
+def fn_tt_cache_key(arch: str, min_os: str, fc_overrides: dict[int, object] | None,
+                    fn_name: str, air_hash: str) -> str:
+    fc_str = "-" if not fc_overrides else ",".join(f"{k}={fc_overrides[k]!r}" for k in sorted(fc_overrides))
+    return f"{arch}|{min_os}|{fc_str}|{fn_name}|{air_hash}"
+
+
+def load_tt_fn_cache(cache_path: Path) -> dict[str, KernelCodegenStats]:
+    if not cache_path.is_file():
+        return {}
+    try:
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        return {k: KernelCodegenStats(k.split("|", 4)[3], int(v[0]), int(v[1]), int(v[2]), int(v[3]), int(v[4]))
+                for k, v in raw.items() if isinstance(v, list) and len(v) == 5}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def save_tt_fn_cache(cache_path: Path, entries: dict[str, KernelCodegenStats]) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = cache_path.with_suffix(f".{os.getpid()}.tmp")
+    payload = {k: [s.temp_regs, s.shared_regs, s.spill_bytes, s.tgmem_bytes, s.text_bytes] for k, s in entries.items()}
+    tmp_p.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    tmp_p.replace(cache_path)
 
 
 def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: list[str],
-                                  full: bool = False) -> str:
+                                  full: bool = False, force: bool = False) -> str:
     tt = find_metal_tool("metal-tt", check_version=False)
     if not tt:
         return "metal-tt unavailable (skipped)"
     metallib_tool = find_metal_tool("metallib", check_version=False)
     cache_dir = ROOT / ".build" / "metallib_cache"
-    cache_key = compute_agx_cache_key(m3_lib, full=full, toolchain_id=detect_toolchain_id())
+    toolchain_id = detect_toolchain_id()
+    cache_key = compute_agx_cache_key(m3_lib, full=full, toolchain_id=toolchain_id)
     stamp = cache_dir / f"agx_tt_{cache_key}.ok"
-    if stamp.is_file():
+    if not force and stamp.is_file():
         return f"AGX M1-M5 {'full' if full else 'critical'} cache hit ({cache_key})"
 
     sec_out = subprocess.run([*readobj, "--sections", str(m3_lib)],
@@ -553,121 +588,146 @@ def check_m3_agx_backend_codegen(m3_lib: Path, readobj: list[str], metal_cc: lis
         raise RuntimeError(f"no target kernels found in {m3_lib.name}")
 
     all_needed = list({f.name: f for f in [*targets, *m1_targets, *m2_targets, *m4_targets, *m5_targets, *m5_srow]}.values())
-    hi_fc_funcs = [f for f in all_needed if f.constants and f.priv_off >= (priv_size // 2)]
-    hi_names = {f.name for f in hi_fc_funcs}
+    m3_bytes = m3_lib.read_bytes()
+    air_hashes = compute_fn_air_hashes(m3_bytes, mod_list_off, all_needed)
+    thash = hashlib.sha256(toolchain_id.encode("utf-8")).hexdigest()[:12]
+    fn_cache_path = cache_dir / f"tt_fn_v1_{thash}.json"
+    fn_cache = {} if force else load_tt_fn_cache(fn_cache_path)
 
     xcode_major = detect_xcode_major()
     strict_regs = xcode_major is None or xcode_major >= STRICT_CODEGEN_XCODE_MAJOR
     violations: list[str] = []
 
-    def check_bucket_ceilings(ceilings: dict[str, tuple[int, int, int, int, int]],
-                              tag: str, fcs: dict[int, object], fn_list: list[MetallibFunc]) -> None:
-        if not fn_list:
-            return
+    with tempfile.TemporaryDirectory(prefix="qwg-agx-tt-") as td:
+        tmp = Path(td)
+        m5_archs = tuple((a, v) for a, v, opt in M5_AGX_ARCHS if not opt or _supports_tt_arch(tt, metal_cc, a, v, tmp))
+        m6_archs = tuple((a, v) for a, v, opt in M6_AGX_ARCHS if not opt or _supports_tt_arch(tt, metal_cc, a, v, tmp))
+        all_m56 = m5_archs + m6_archs
+        is_96_gpr = lambda name: re.search(r"g\d+p$", name) is not None
         m12_archs = tuple((a, "15.0") for a in M3_AGX_ARCHS if a not in M3_LOW_GPR_ARCHS)
         m34_archs = tuple((a, "15.0") for a in M3_LOW_GPR_ARCHS)
-        m3_passes = ([(f"agx_m3_{tag}_128.mtlp-json", fcs, m12_archs)] if m12_archs else []) + (
-            [(f"agx_m3_{tag}_96.mtlp-json", {**fcs, QW_FC_LOW_GPR_INDEX: True}, m34_archs)] if m34_archs else []
-        )
-        for cfg_n, pass_fcs, pass_archs in m3_passes:
-            for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, fn_list, tmp, cfg_n, pass_fcs, archs=pass_archs):
+        m56_128 = tuple(a for a in all_m56 if not is_96_gpr(a[0]))
+        m56_96 = tuple(a for a in all_m56 if is_96_gpr(a[0]))
+
+        passes: list[tuple[str, list[MetallibFunc], dict[int, object] | None, tuple[tuple[str, str], ...]]] = [
+            ("crit_128", targets, None, m12_archs),
+            ("crit_96", targets, {QW_FC_LOW_GPR_INDEX: True}, m34_archs),
+            ("m1_128", m1_targets, {QW_FC_SINGLE_ROW_INDEX: True}, m12_archs),
+            ("m1_96", m1_targets, {QW_FC_SINGLE_ROW_INDEX: True, QW_FC_LOW_GPR_INDEX: True}, m34_archs),
+            ("m2_128", m2_targets, {QW_FC_ROW_BUCKET_INDEX: 2}, m12_archs),
+            ("m2_96", m2_targets, {QW_FC_ROW_BUCKET_INDEX: 2, QW_FC_LOW_GPR_INDEX: True}, m34_archs),
+            ("m4_128", m4_targets, {QW_FC_ROW_BUCKET_INDEX: 4}, m12_archs),
+            ("m4_96", m4_targets, {QW_FC_ROW_BUCKET_INDEX: 4, QW_FC_LOW_GPR_INDEX: True}, m34_archs),
+            ("m5_128", m5_targets, None, m56_128),
+            ("m5_96", m5_targets, {QW_FC_LOW_GPR_INDEX: True}, m56_96),
+            ("m5_m2", m2_targets, {QW_FC_ROW_BUCKET_INDEX: 2}, m56_128),
+            ("m5_m4", m4_targets, {QW_FC_ROW_BUCKET_INDEX: 4}, m56_128),
+            ("m5_srow", m5_srow, {QW_FC_SINGLE_ROW_INDEX: True}, all_m56),
+        ]
+
+        missing_by_ctx: dict[tuple[str, str, str], tuple[dict[int, object] | None, dict[str, MetallibFunc]]] = {}
+        for _, fn_list, fcs, p_archs in passes:
+            if not fn_list or not p_archs:
+                continue
+            fc_id = "-" if not fcs else ",".join(f"{k}={fcs[k]!r}" for k in sorted(fcs))
+            for arch, min_os in p_archs:
+                for fn in fn_list:
+                    ck = fn_tt_cache_key(arch, min_os, fcs, fn.name, air_hashes[fn.name])
+                    if ck not in fn_cache:
+                        ctx = (arch, min_os, fc_id)
+                        if ctx not in missing_by_ctx:
+                            missing_by_ctx[ctx] = (fcs, {})
+                        missing_by_ctx[ctx][1][fn.name] = fn
+
+        if missing_by_ctx:
+            uncached_all = {fn.name: fn for _, (_, fmap) in missing_by_ctx.items() for fn in fmap.values()}
+            hi_fc_funcs = [f for f in uncached_all.values() if f.constants and f.priv_off >= (priv_size // 2)]
+            hi_names = {f.name for f in hi_fc_funcs}
+            libs: list[dict[str, object]] = [{"label": "lib0", "path": str(m3_lib.resolve())}]
+            if hi_fc_funcs:
+                if not metallib_tool:
+                    raise RuntimeError("metallib tool required for hi-offset FC slicing")
+                hi_lib = build_hi_fc_metallib(m3_bytes, mod_list_off, hi_fc_funcs, metal_cc, metallib_tool, tmp)
+                libs.append({"label": "lib1", "path": str(hi_lib.resolve())})
+
+            jobs: list[tuple[int, str, str, dict[int, object] | None, list[MetallibFunc]]] = [
+                (idx, arch, min_os, fcs, list(fmap.values()))
+                for idx, ((arch, min_os, _), (fcs, fmap)) in enumerate(missing_by_ctx.items())
+            ]
+
+            def run_job(job: tuple[int, str, str, dict[int, object] | None, list[MetallibFunc]]) -> tuple[str, str, dict[int, object] | None, list[KernelCodegenStats]]:
+                j_idx, arch, min_os, fcs, j_fns = job
+                cfg_p = tmp / f"job_{j_idx}.mtlp-json"
+                out_p = tmp / f"job_{j_idx}.bin"
+                _write_mtlp_cfg(libs, hi_names, j_fns, cfg_p, fcs)
+                return arch, min_os, fcs, _compile_mtlp_arch(tt, m3_lib.name, cfg_p, out_p, arch, min_os)
+
+            workers = min(len(jobs), max(1, os.cpu_count() or 8))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for arch, min_os, fcs, compiled in pool.map(run_job, jobs):
+                    for ks in compiled:
+                        if ks.name in air_hashes:
+                            fn_cache[fn_tt_cache_key(arch, min_os, fcs, ks.name, air_hashes[ks.name])] = ks
+            save_tt_fn_cache(fn_cache_path, fn_cache)
+
+        def gather(fn_list: list[MetallibFunc], fcs: dict[int, object] | None,
+                   p_archs: tuple[tuple[str, str], ...]) -> list[tuple[str, list[KernelCodegenStats]]]:
+            res: list[tuple[str, list[KernelCodegenStats]]] = []
+            for arch, min_os in p_archs:
+                stats = [fn_cache[ck] for fn in fn_list
+                         if (ck := fn_tt_cache_key(arch, min_os, fcs, fn.name, air_hashes[fn.name])) in fn_cache]
+                res.append((arch, stats))
+            return res
+
+        for arch, kstats in [*gather(targets, None, m12_archs), *gather(targets, {QW_FC_LOW_GPR_INDEX: True}, m34_archs)]:
+            for ks in kstats:
+                if ks.tgmem_bytes > MAX_TGMEM_BYTES:
+                    violations.append(f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B")
+                if ks.name in CRITICAL_CODEGEN_CEILINGS:
+                    max_r, max_spill, max_tg = effective_ceiling(*CRITICAL_CODEGEN_CEILINGS[ks.name], strict_regs)
+                    if ks.temp_regs > max_r or ks.spill_bytes > max_spill or ks.tgmem_bytes > max_tg:
+                        violations.append(f"{arch} {ks.name}: codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg > {max_r}r/{max_spill}spill/{max_tg}tg)")
+
+        for ceilings, tag, base_fcs, fn_list in (
+            (M1_CODEGEN_CEILINGS, "m1", {QW_FC_SINGLE_ROW_INDEX: True}, m1_targets),
+            (M2_CODEGEN_CEILINGS, "m2", {QW_FC_ROW_BUCKET_INDEX: 2}, m2_targets),
+            (M4_CODEGEN_CEILINGS, "m4", {QW_FC_ROW_BUCKET_INDEX: 4}, m4_targets),
+        ):
+            for arch, kstats in [*gather(fn_list, base_fcs, m12_archs), *gather(fn_list, {**base_fcs, QW_FC_LOW_GPR_INDEX: True}, m34_archs)]:
                 is_m12 = arch in ("applegpu_g13g", "applegpu_g14s")
                 for ks in kstats:
                     r12, s12, r34, s34, tg = ceilings[ks.name]
-                    base_r, base_s = (r12, s12) if is_m12 else (r34, s34)
-                    max_r, max_spill, max_tg = effective_ceiling(base_r, base_s, tg, strict_regs)
+                    max_r, max_spill, max_tg = effective_ceiling(*((r12, s12) if is_m12 else (r34, s34)), tg, strict_regs)
                     if ks.temp_regs > max_r or ks.spill_bytes > max_spill or ks.tgmem_bytes > max_tg:
-                        violations.append(
-                            f"{arch} {ks.name}#{tag}: codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
-                            f" > {max_r}r/{max_spill}spill/{max_tg}tg)"
-                        )
+                        violations.append(f"{arch} {ks.name}#{tag}: codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg > {max_r}r/{max_spill}spill/{max_tg}tg)")
 
-    with tempfile.TemporaryDirectory(prefix="qwg-agx-tt-") as td:
-        tmp = Path(td)
-        libs = [{"label": "lib0", "path": str(m3_lib.resolve())}]
-        if hi_fc_funcs:
-            if not metallib_tool:
-                raise RuntimeError("metallib tool required for hi-offset FC slicing")
-            hi_lib = build_hi_fc_metallib(m3_lib.read_bytes(), mod_list_off, hi_fc_funcs,
-                                          metal_cc, metallib_tool, tmp)
-            libs.append({"label": "lib1", "path": str(hi_lib.resolve())})
+        for arch, kstats in [*gather(m5_targets, None, m56_128), *gather(m5_targets, {QW_FC_LOW_GPR_INDEX: True}, m56_96)]:
+            for ks in kstats:
+                if ks.tgmem_bytes > MAX_TGMEM_BYTES:
+                    violations.append(f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B")
+                if ks.name in M5_CODEGEN_CEILINGS:
+                    base_r, sp128, sp96, tg = M5_CODEGEN_CEILINGS[ks.name]
+                    max_r, max_sp, max_tg = effective_ceiling(base_r, sp96 if is_96_gpr(arch) else sp128, tg, strict_regs)
+                    if ks.temp_regs > max_r or ks.spill_bytes > max_sp or ks.tgmem_bytes > max_tg:
+                        violations.append(f"{arch} {ks.name}: M5 codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg > {max_r}r/{max_sp}spill/{max_tg}tg)")
 
-        m3_low_archs = tuple((a, "15.0") for a in M3_LOW_GPR_ARCHS)
-        m3_128_archs = tuple((a, "15.0") for a in M3_AGX_ARCHS if a not in M3_LOW_GPR_ARCHS)
-        crit_passes = (
-            ([("agx_m3.mtlp-json", None, m3_128_archs)] if m3_128_archs else [])
-            + ([("agx_m3_low.mtlp-json", {QW_FC_LOW_GPR_INDEX: True}, m3_low_archs)] if m3_low_archs else [])
-        )
-        for cfg_name, crit_fcs, crit_archs in crit_passes:
-            for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, targets, tmp, cfg_name, crit_fcs, archs=crit_archs):
-                for ks in kstats:
-                    if ks.tgmem_bytes > MAX_TGMEM_BYTES:
-                        violations.append(
-                            f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B"
-                        )
-                    if ks.name in CRITICAL_CODEGEN_CEILINGS:
-                        max_r, max_spill, max_tg = effective_ceiling(*CRITICAL_CODEGEN_CEILINGS[ks.name], strict_regs)
-                        if ks.temp_regs > max_r or ks.spill_bytes > max_spill or ks.tgmem_bytes > max_tg:
-                            violations.append(
-                                f"{arch} {ks.name}: codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
-                                f" > {max_r}r/{max_spill}spill/{max_tg}tg)"
-                            )
-
-        check_bucket_ceilings(M1_CODEGEN_CEILINGS, "m1", {QW_FC_SINGLE_ROW_INDEX: True}, m1_targets)
-        check_bucket_ceilings(M2_CODEGEN_CEILINGS, "m2", {QW_FC_ROW_BUCKET_INDEX: 2}, m2_targets)
-        check_bucket_ceilings(M4_CODEGEN_CEILINGS, "m4", {QW_FC_ROW_BUCKET_INDEX: 4}, m4_targets)
-
-        m5_archs = tuple((a, v) for a, v, opt in M5_AGX_ARCHS if not opt or _supports_tt_arch(tt, metal_cc, a, v, tmp))
-        m6_archs = tuple((a, v) for a, v, opt in M6_AGX_ARCHS if not opt or _supports_tt_arch(tt, metal_cc, a, v, tmp))
-        m5_cfg = "agx_m3.mtlp-json" if len(m5_targets) == len(targets) and m5_targets == targets else "agx_m5.mtlp-json"
-        all_m56 = m5_archs + m6_archs
-        def _is_96_gpr_arch(name: str) -> bool:
-            return re.search(r"g\d+p$", name) is not None
-        m56_128 = tuple(a for a in all_m56 if not _is_96_gpr_arch(a[0]))
-        m56_96 = tuple(a for a in all_m56 if _is_96_gpr_arch(a[0]))
-        m5_passes = ([(m5_cfg, None, m56_128)] if m56_128 else []) + (
-            [("agx_m5_p96.mtlp-json", {QW_FC_LOW_GPR_INDEX: True}, m56_96)]
-            if m56_96 else []
-        )
-        for cfg_name, fcs, p_archs in m5_passes:
-            for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m5_targets, tmp, cfg_name, fcs, archs=p_archs):
-                for ks in kstats:
-                    if ks.tgmem_bytes > MAX_TGMEM_BYTES:
-                        violations.append(f"{arch} {ks.name}: threadgroup memory {ks.tgmem_bytes} B > {MAX_TGMEM_BYTES} B")
-                    if ks.name in M5_CODEGEN_CEILINGS:
-                        base_r, sp128, sp96, tg = M5_CODEGEN_CEILINGS[ks.name]
-                        base_s = sp96 if _is_96_gpr_arch(arch) else sp128
-                        max_r, max_sp, max_tg = effective_ceiling(base_r, base_s, tg, strict_regs)
-                        if ks.temp_regs > max_r or ks.spill_bytes > max_sp or ks.tgmem_bytes > max_tg:
-                            violations.append(
-                                f"{arch} {ks.name}: M5 codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg"
-                                f" > {max_r}r/{max_sp}spill/{max_tg}tg)"
-                            )
         for tag, fcs, b_ceilings, b_targets in (
             ("m2", {QW_FC_ROW_BUCKET_INDEX: 2}, M2_CODEGEN_CEILINGS, m2_targets),
             ("m4", {QW_FC_ROW_BUCKET_INDEX: 4}, M4_CODEGEN_CEILINGS, m4_targets),
         ):
-            if b_targets and m56_128:
-                for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, b_targets, tmp,
-                                                       f"agx_m5_{tag}.mtlp-json", fcs, archs=m56_128):
-                    for ks in kstats:
-                        _, _, r128, s128, tg = b_ceilings[ks.name]
-                        max_r, max_sp, max_tg = effective_ceiling(min(126, r128 + 30), s128, tg, strict_regs)
-                        if ks.spill_bytes > max_sp or ks.tgmem_bytes > max_tg:
-                            violations.append(
-                                f"{arch} {ks.name}#{tag}: M5 bucket regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg > {max_r}r/{max_sp}spill/{max_tg}tg)"
-                            )
-
-        if m5_srow:
-            for arch, kstats in _run_metal_tt_pass(tt, m3_lib, libs, hi_names, m5_srow, tmp,
-                                                   "agx_m5_srow.mtlp-json", {QW_FC_SINGLE_ROW_INDEX: True}, archs=m5_archs + m6_archs):
-                max_r = 96 if _is_96_gpr_arch(arch) else (126 if strict_regs else 128)
-                max_sp = 0 if strict_regs else 1024
+            for arch, kstats in gather(b_targets, fcs, m56_128):
                 for ks in kstats:
-                    if ks.spill_bytes > max_sp or ks.temp_regs > max_r:
-                        violations.append(
-                            f"{arch} {ks.name}#srow: M5 decode codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill > {max_r}r/{max_sp}spill)"
-                        )
+                    _, _, r128, s128, tg = b_ceilings[ks.name]
+                    max_r, max_sp, max_tg = effective_ceiling(min(126, r128 + 30), s128, tg, strict_regs)
+                    if ks.spill_bytes > max_sp or ks.tgmem_bytes > max_tg:
+                        violations.append(f"{arch} {ks.name}#{tag}: M5 bucket regression ({ks.temp_regs}r/{ks.spill_bytes}spill/{ks.tgmem_bytes}tg > {max_r}r/{max_sp}spill/{max_tg}tg)")
+
+        for arch, kstats in gather(m5_srow, {QW_FC_SINGLE_ROW_INDEX: True}, all_m56):
+            max_r = 96 if is_96_gpr(arch) else (126 if strict_regs else 128)
+            max_sp = 0 if strict_regs else 1024
+            for ks in kstats:
+                if ks.spill_bytes > max_sp or ks.temp_regs > max_r:
+                    violations.append(f"{arch} {ks.name}#srow: M5 decode codegen regression ({ks.temp_regs}r/{ks.spill_bytes}spill > {max_r}r/{max_sp}spill)")
 
     if violations:
         raise RuntimeError("\n".join(violations))
@@ -704,7 +764,7 @@ def main(argv: list[str] | None = None) -> int:
     check_negative_compile_guard(metal_cc)
     guarded = check_mpp_source_guards()
     barriers = check_constant_barrier_flags()
-    agx_summary = check_m3_agx_backend_codegen(M3_METALLIBS[0], readobj, metal_cc, full=full)
+    agx_summary = check_m3_agx_backend_codegen(M3_METALLIBS[0], readobj, metal_cc, full=full, force=force)
     msg = (
         f"metallib target: PASS ({', '.join(summaries)}; 26.0 guard + {guarded} MPP files + "
         f"{barriers} constant barriers; {agx_summary})"

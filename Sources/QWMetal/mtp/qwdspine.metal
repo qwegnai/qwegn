@@ -541,8 +541,8 @@ struct DSpineStochasticChainP {
     uint seedLo;
     uint philoxBaseLo;
     uint philoxBaseHi;
-    uint pad0;
-    uint pad1;
+    float logitScale;
+    float softcap;
 };
 
 // Kernel 7: Stochastic D-step DSpine refinement walker exporting sorted sparse proposals for GPU LC verify.
@@ -560,6 +560,7 @@ kernel void qwg_dspine_refine_chain_stochastic(
     const uint safeTopK = min(max(1u, p.topK), 16u);
     const float safeTemp = max(p.temperature, 1e-6f);
     const float invT = 1.0f / safeTemp;
+    const float effScale = (p.logitScale > 0.0f) ? p.logitScale : 1.0f;
     uint sender = 0u;
     for (uint d = 0u; d < p.draftCount; ++d) {
         uint ids[16], origK[16];
@@ -569,7 +570,10 @@ kernel void qwg_dspine_refine_chain_stochastic(
         for (uint k = 0u; k < safeTopK; ++k) {
             const int rawTok = candidates[d * 16u + k];
             if (rawTok < 0 || rawTok == 0x7fffffff || uint(rawTok) >= p.vocab) continue;
-            const float rawSc = refineTable[rowBase + k];
+            float rawSc = refineTable[rowBase + k];
+            if (!qw_is_finite_bits(rawSc)) continue;
+            if (effScale != 1.0f) rawSc *= effScale;
+            if (p.softcap > 0.0f) rawSc = p.softcap * precise::tanh(clamp(rawSc / p.softcap, -15.0f, 15.0f));
             if (!qw_is_finite_bits(rawSc)) continue;
             const uint id = uint(rawTok);
             bool dup = false;

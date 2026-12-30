@@ -8,6 +8,93 @@ import QWHAL
 import QWKV
 
 extension QWAttnSinkRel {
+    /// Active-length power-of-two bucket ceiling (`>= 16384`, `<= ringCap`) for global Split-KV spans.
+    public static func globalSplitBucketCeiling(ringCap: Int, activeKVLen: Int) -> Int {
+        let cap = max(1, ringCap)
+        let clampedLen = max(1, activeKVLen)
+        var bucket = 16_384
+        while bucket < clampedLen && bucket < cap {
+            bucket <<= 1
+        }
+        return min(cap, bucket)
+    }
+
+    /// Bucketed key-block span (128 sliding; active-length power-of-two global) keeping Split-KV reduction order exact.
+    public static func splitSpan(
+        ringCap: Int,
+        slidingWindow: Int,
+        activeKVLen: Int?,
+        maxSplits: Int = maxSplits
+    ) -> Int {
+        let spanCap: Int
+        if slidingWindow > 0 {
+            spanCap = slidingWindow + maxDecodeBatchTokens
+        } else if let kvLen = activeKVLen {
+            spanCap = globalSplitBucketCeiling(ringCap: ringCap, activeKVLen: kvLen)
+        } else {
+            spanCap = max(1, ringCap)
+        }
+        let denom = slidingWindow > 0 ? max(1, maxSplits - 1) : max(1, maxSplits)
+        let minSpan = (spanCap + denom - 1) / denom
+        if slidingWindow > 0 { return max(128, ((minSpan + 127) / 128) * 128) }
+        return max(256, ((minSpan + 255) / 256) * 256)
+    }
+
+    /// Sub-splits a linear batch (`T >= 2`) straddling a global power-of-two span bucket so `T=1 == T>=2` to 0 ULPs.
+    internal func encodeDecodeAcrossBucketBoundary(
+        _ enc: any MTLComputeCommandEncoder,
+        config: QWSinkRelConfig,
+        q: QWTensorValue,
+        r: QWTensorValue?,
+        relProj: QWTensorValue?,
+        sink: QWTensorValue?,
+        gate: QWTensorValue?,
+        kv: QWSinkRelKVCache,
+        partials: QWSinkRelPartials?,
+        out: QWTensorValue,
+        T: Int,
+        posOffset: Int,
+        resolvedKVLen: Int
+    ) throws {
+        try validateCommon(
+            config: config, q: q, r: r, relProj: relProj, sink: sink, gate: gate,
+            kv: kv, out: out, T: T, posOffset: posOffset, kvLen: resolvedKVLen, isPrefill: false
+        )
+        let firstCeiling = Self.globalSplitBucketCeiling(ringCap: kv.ringCap, activeKVLen: posOffset + 1)
+        let splitIdx = max(1, min(T - 1, firstCeiling - posOffset))
+        let qRowElems = config.nH * config.headDim
+        let rRowElems = config.nH * config.dRel
+        let sRowElems = config.nH
+        func sliceBF16(_ tv: QWTensorValue?, startRow: Int, rows: Int, rowElems: Int) -> QWTensorValue? {
+            guard let tv else { return nil }
+            return tv.slice(byteOffset: startRow * rowElems * 2, count: rows * rowElems, dtype: .bf16)
+        }
+        try encodeDecode(
+            enc, config: config,
+            q: sliceBF16(q, startRow: 0, rows: splitIdx, rowElems: qRowElems)!,
+            r: sliceBF16(r, startRow: 0, rows: splitIdx, rowElems: rRowElems),
+            relProj: relProj,
+            sink: sliceBF16(sink, startRow: 0, rows: splitIdx, rowElems: sRowElems),
+            gate: sliceBF16(gate, startRow: 0, rows: splitIdx, rowElems: qRowElems),
+            kv: kv, partials: partials,
+            out: sliceBF16(out, startRow: 0, rows: splitIdx, rowElems: qRowElems)!,
+            T: splitIdx, posOffset: posOffset, kvLen: posOffset + splitIdx, splits: nil, treeMeta: nil
+        )
+        enc.memoryBarrier(scope: .buffers)
+        let tailT = T - splitIdx
+        try encodeDecode(
+            enc, config: config,
+            q: sliceBF16(q, startRow: splitIdx, rows: tailT, rowElems: qRowElems)!,
+            r: sliceBF16(r, startRow: splitIdx, rows: tailT, rowElems: rRowElems),
+            relProj: relProj,
+            sink: sliceBF16(sink, startRow: splitIdx, rows: tailT, rowElems: sRowElems),
+            gate: sliceBF16(gate, startRow: splitIdx, rows: tailT, rowElems: qRowElems),
+            kv: kv, partials: partials,
+            out: sliceBF16(out, startRow: splitIdx, rows: tailT, rowElems: qRowElems)!,
+            T: tailT, posOffset: posOffset + splitIdx, kvLen: resolvedKVLen, splits: nil, treeMeta: nil
+        )
+    }
+
     private struct SparseMeta {
         var listStride: UInt32
         var rowIndexed: UInt32
@@ -152,7 +239,8 @@ extension QWAttnSinkRel {
         posOffset: Int,
         kvLen: Int? = nil,
         splits: Int? = nil,
-        treeMeta: TreeMeta? = nil
+        treeMeta: TreeMeta? = nil,
+        effectiveBudgetTokens: Int? = nil
     ) throws {
         let resolvedKVLen = kvLen ?? (posOffset + T)
         try validateCommon(
@@ -166,7 +254,8 @@ extension QWAttnSinkRel {
         try validateIntTensor(blockList, minElements: listStride, name: "blockList")
 
         let gqa = config.nH / config.nKV
-        let approxKeys = min(resolvedKVLen, listStride * 4 + (posOffset & 3) + T)
+        let activeListKeys = min(listStride * 4, max(0, effectiveBudgetTokens ?? (listStride * 4)))
+        let approxKeys = min(resolvedKVLen, activeListKeys + (posOffset & 3) + T)
         let resolvedSplits = splits ?? Self.splits(
             forKeys: approxKeys, kvHeads: config.nKV, batchTokens: T,
             slidingWindow: config.slidingWindow, gpuCores: hal.caps.gpuCores, gqa: gqa

@@ -24,7 +24,8 @@ extension QWRuntimeDoorPlanner {
         hasMTP: Bool,
         isVariationalMTP: Bool = true,
         hasQSACluster: Bool,
-        dflashSpecs: [QWHalPipelineSpec]
+        dflashSpecs: [QWHalPipelineSpec],
+        weightBasis: QWWeightBasis? = nil
     ) -> [QWHalPipelineSpec] {
         var specs: [QWHalPipelineSpec] = []
         let containers = containerKinds ?? (pack.map { ActiveQuantProfile.probeContainers(in: $0).containers } ?? [])
@@ -35,7 +36,7 @@ extension QWRuntimeDoorPlanner {
             if !halCaps.isMetal4TensorCapable
                 && (QWNaxKernelRegistry.names.contains(name) || name == "qwg_qsa_union_merge_g2") { continue }
             if (halCaps.isMetal4TensorCapable || !halCaps.supportsSimdgroupMMA)
-                && Self.hasKernelPrefix(name, "attn_sparse_gated_mma_") {
+                && (Self.hasKernelPrefix(name, "attn_sparse_gated_mma_") || name == "qwg_qsa_mzf_scores_mma_lm4") {
                 continue
             }
             if (Self.hasKernelPrefix(name, "attn_prep_") || Self.hasKernelPrefix(name, "attn_sparse_gated_"))
@@ -68,7 +69,7 @@ extension QWRuntimeDoorPlanner {
             "qwg_gdn_conv", "qwg_gdn_conv_headnorm_t1", "qwg_gdn_conv_headnorm_rows",
             "qwg_gdn_conv_headnorm", "qwg_gdn_conv_rotate",
             "qwg_gdn_recurrent", "qwg_gdn_recurrent_k4", "qwg_gdn_recurrent_rows", "qwg_gdn_recurrent_rows_k4", "qwg_gdn_rollback_rows",
-            "qwg_head_argmax_fin", "qwg_mtp_argmax_target_checked", "qwg_verify_copy",
+            "qwg_head_argmax_fin", "qwg_head_softcap_f32", "qwg_mtp_argmax_target_checked", "qwg_verify_copy",
             "qwg_spec_collect_trunc", "qwg_spec_sample_trunc", "qwg_spec_stats",
             "qwg_spec_stats_fin", "qwg_spec_verify_lc_resolve",
             "qwg_spec_build_loop_rep_rows", "qwg_spec_verify_lc_pure_accept",
@@ -140,9 +141,10 @@ extension QWRuntimeDoorPlanner {
                 hasGDN: true,
                 hasMoE: hasMoE,
                 hasHyperConnections: true,
-                swigluClamps: swigluClamps
+                swigluClamps: swigluClamps,
+                weightBasis: weightBasis
             ))
-            for kind in containers where !kind.isIncumbentContainer && !kind.isInt8NAX && kind != .bf16 && kind != .f16 {
+            for kind in containers where !kind.isIncumbentContainer && !kind.isInt8NAX && !kind.isSWAR && kind != .bf16 && kind != .f16 {
                 let b = kind.bits; let g = kind.groupSize; let shvq = kind.isSHVQ
                 if let name = QWGemmAQ.f32V4ArgmaxKernelName(bits: b, group: g, isSHVQ: shvq) {
                     specs.append(QWHalPipelineSpec(name: name))
@@ -178,7 +180,8 @@ extension QWRuntimeDoorPlanner {
         hasLSA: Bool,
         hasDSpark: Bool,
         hasDFlash: Bool,
-        dflashSpecs: [QWHalPipelineSpec]
+        dflashSpecs: [QWHalPipelineSpec],
+        weightBasis: QWWeightBasis? = nil
     ) -> [QWHalPipelineSpec] {
         var specs: [QWHalPipelineSpec] = []
         for name in QWKernelInventory.inkling2_only {
@@ -237,7 +240,11 @@ extension QWRuntimeDoorPlanner {
             for sc in [false, true] {
                 specs.append(QWHalPipelineSpec(name: "qwg_moe_gateup_q4g_f32_r1", hasSoftcap: sc))
                 specs.append(QWHalPipelineSpec(name: "qwg_moe_gateup_q4g_f32_r1", aqSingleRow: true, hasSoftcap: sc))
+                specs.append(QWHalPipelineSpec(name: "qwg_moe_compact_q4g_gateup_f32", hasSoftcap: sc))
+                specs.append(QWHalPipelineSpec(name: "qwg_moe_compact_q4g_gateup_f32", aqSingleRow: true, hasSoftcap: sc))
             }
+            specs.append(QWHalPipelineSpec(name: "qwg_moe_compact_q4g_down_f32"))
+            specs.append(QWHalPipelineSpec(name: "qwg_moe_compact_q4g_down_f32", aqSingleRow: true))
             if halCaps.supportsSimdgroupMMA {
                 specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_q4g_h16" : "qwg_gemm_q4g_sg"))
                 specs.append(QWHalPipelineSpec(name: useNAX ? "qwg_gemm_q4g_h16_swiglu" : "qwg_gemm_q4g_sg_swiglu"))
@@ -255,17 +262,19 @@ extension QWRuntimeDoorPlanner {
                     containers: probed.containers,
                     hasGDN: false,
                     hasMoE: true,
-                    hasMoESoftcap: hasMoESoftcap
+                    hasMoESoftcap: hasMoESoftcap,
+                    weightBasis: weightBasis
                 ))
                 for kind in probed.containers where !kind.isIncumbentContainer && kind != .bf16 && kind != .f16 {
                     specs.append(contentsOf: QWHead.requiredBatchedSpecs(
                         kind: .q4g(
-                            isIncumbent: false, isAQ4: !kind.isInt8NAX,
+                            isIncumbent: false, isAQ4: !kind.isInt8NAX && !kind.isSWAR,
                             bits: kind.bits, group: kind.groupSize, isSHVQ: kind.isSHVQ,
-                            isW4A8: kind.isW4A8, isW8A8: kind.isW8A8
+                            isW4A8: kind.isW4A8, isW8A8: kind.isW8A8, isSWAR: kind.isSWAR
                         ),
                         geometry: geometry,
-                        includeM16: true
+                        includeM16: true,
+                        useNAX: useNAX
                     ))
                     if kind.isSHVQ,
                        let name = QWGemmAQ.headArgmaxKernelName(bits: kind.bits, group: kind.groupSize, isSHVQ: true) {
@@ -286,7 +295,7 @@ extension QWRuntimeDoorPlanner {
                 }
             }
         }
-        if hasLSA { specs.append(contentsOf: QWLSAOperator.requiredPipelineSpecs()) }
+        if hasLSA { specs.append(contentsOf: QWLSAOperator.requiredPipelineSpecs(halCaps: halCaps)) }
         if hasDFlash { specs.append(contentsOf: dflashSpecs) }
         return dedupSpecs(specs)
     }
@@ -296,7 +305,8 @@ extension QWRuntimeDoorPlanner {
         halCaps: QWDeviceCaps,
         kvMode: QWKVMode,
         pack: QWQuant.Pack?,
-        hasMTP: Bool
+        hasMTP: Bool,
+        weightBasis: QWWeightBasis? = nil
     ) -> [QWHalPipelineSpec] {
         var specs: [QWHalPipelineSpec] = []
         let kvSfx = switch kvMode { case .f16: "f16"; case .q8: "q8"; case .q4: "q4" }
@@ -312,6 +322,12 @@ extension QWRuntimeDoorPlanner {
             "qwg_gdp_gate_onorm_fwht32",
             "qwg_smqa_kv_write_\(kvSfx)", "qwg_smqa_indexer_q_layernorm_fwht32",
             "qwg_smqa_indexer_knorm_cache", "qwg_smqa_indexer_score", "qwg_smqa_indexer_score_tiled",
+            "qwg_smqa_mzf_indexer_knorm_pack", "qwg_smqa_mzf_indexer_score_lm4",
+            "qwg_smqa_mzf_topk_part", "qwg_smqa_mzf_topk_merge",
+            "qwg_smqa_emeans_stage_macros", "qwg_smqa_emeans_score_coarse",
+            "qwg_smqa_emeans_score_cands", "qwg_smqa_emeans_flat_fallback",
+            "qwg_emeans_cluster_1024", "qwg_emeans_cluster_1024_wide",
+            "qwg_emeans_collect", "qwg_emeans_finalize",
             "qwg_smqa_indexer_select",
             "qwg_smqa_dense_attn_\(kvSfx)", "qwg_smqa_sparse_attn_\(kvSfx)",
             "qwg_smqa_split_combine", "qwg_hf_cast_f32_to_bf16", "qwg_hf_cast_f16_to_bf16",
@@ -324,6 +340,7 @@ extension QWRuntimeDoorPlanner {
         let useNAX = halCaps.isMetal4TensorCapable
         if useNAX {
             for name in [
+                "qwg_smqa_mzf_indexer_score_nax_lm4",
                 "qwg_smqa_nax_dense_attn_\(kvSfx)", "qwg_smqa_nax_sparse_attn_\(kvSfx)",
                 "qwg_smqa_nax_dense_split_\(kvSfx)", "qwg_smqa_nax_sparse_split_\(kvSfx)",
             ] {
@@ -338,20 +355,24 @@ extension QWRuntimeDoorPlanner {
         let containers = pack.map { ActiveQuantProfile.probeContainers(in: $0).containers } ?? []
         var addedHead = false
         for kind in containers where !kind.isIncumbentContainer && kind != .bf16 && kind != .f16 {
+            let cross: Bool? = weightBasis.flatMap { (kind.isRotated != $0.rotatesActivations) ? kind.isRotated : nil }
             if kind.isSWAR {
-                specs.append(contentsOf: QWGemmSWAR.requiredSpecs(bits: kind.bits, useNAX: useNAX))
+                specs.append(contentsOf: QWGemmSWAR.requiredSpecs(bits: kind.bits, useNAX: useNAX, swigluRotated: cross))
                 specs.append(contentsOf: QWHead.requiredStandardSpecs(
                     kind: .q4g(isIncumbent: false, isAQ4: false, bits: kind.bits, group: kind.groupSize, isSHVQ: false, isSWAR: true),
-                    geometry: geometry, includeM16: true, includeVariational: false
+                    geometry: geometry, includeM16: true, includeVariational: false, useNAX: useNAX
                 ))
                 addedHead = true
                 continue
             }
             if kind.isInt8NAX {
-                specs.append(contentsOf: QWGemmW4A8.requiredSpecs(group: kind.groupSize, bits: kind.bits, useNAX: useNAX))
+                specs.append(contentsOf: QWGemmW4A8.requiredSpecs(
+                    group: kind.groupSize, bits: kind.bits, useNAX: useNAX,
+                    tile16DirectBias: cross, swigluRotated: cross
+                ))
                 specs.append(contentsOf: QWHead.requiredStandardSpecs(
                     kind: .q4g(isIncumbent: false, isAQ4: false, bits: kind.bits, group: kind.groupSize, isSHVQ: false, isW4A8: kind.isW4A8, isW8A8: kind.isW8A8),
-                    geometry: geometry, includeM16: true, includeVariational: false
+                    geometry: geometry, includeM16: true, includeVariational: false, useNAX: useNAX
                 ))
                 addedHead = true
                 continue

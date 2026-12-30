@@ -37,6 +37,7 @@ final class QWCliGuiWebParityTests: XCTestCase {
         "cacheDir": ["cacheDir"],
         "evictPrefillScratch": ["evictPrefillScratch"],
         "lsaMode": ["lsaMode"],
+        "mzfMode": ["mzfMode"],
         "lsaBudget": ["lsaBudget"],
         "lsaClusterBlock": ["lsaClusterBlock"],
         "lsaSidecarPath": ["lsaSidecarPath"],
@@ -158,6 +159,7 @@ final class QWCliGuiWebParityTests: XCTestCase {
         var seedSettings = QWServerSettings()
         seedSettings.lazyLoad = false
         seedSettings.lsaMode = "sidecar"
+        seedSettings.mzfMode = "full"
         seedSettings.lsaBudget = 16384
         seedSettings.lsaClusterBlock = 4096
         seedSettings.lsaSidecarPath = "/tmp/model.qlsa"
@@ -194,6 +196,7 @@ final class QWCliGuiWebParityTests: XCTestCase {
             "data-setting=\"modelsDir\"",
             "data-setting-bool=\"lazyLoad\"",
             "data-setting=\"lsaMode\"",
+            "data-setting=\"mzfMode\"",
             "data-setting-int=\"lsaBudget\"",
             "data-setting-int=\"lsaClusterBlock\"",
             "data-setting=\"lsaSidecarPath\"",
@@ -239,6 +242,7 @@ final class QWCliGuiWebParityTests: XCTestCase {
           queryHandlers["[data-setting]"] = [
             attrEl({"data-setting": "modelsDir"}, "/tmp/qwg-models"),
             attrEl({"data-setting": "lsaSidecarPath"}, "/tmp/custom.qlsa"),
+            attrEl({"data-setting": "mzfMode"}, "polar_nax"),
             attrEl({"data-setting": "gdnPrefill"}, "naive"),
             attrEl({"data-setting": "logLevel"}, "none")
           ];
@@ -274,6 +278,7 @@ final class QWCliGuiWebParityTests: XCTestCase {
         let decoded = try JSONDecoder().decode(QWServerSettings.self, from: Data(roundTrippedJSON.utf8))
         XCTAssertEqual(decoded.modelsDir, "/tmp/qwg-models")
         XCTAssertEqual(decoded.lsaSidecarPath, "/tmp/custom.qlsa")
+        XCTAssertEqual(decoded.mzfMode, "polar_nax")
         XCTAssertEqual(decoded.gdnPrefill, "naive")
         XCTAssertEqual(decoded.logLevel, "none")
         XCTAssertEqual(decoded.lsaBudget, 8192)

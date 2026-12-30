@@ -9,23 +9,104 @@ public enum QWRadixKVGate {
     }
 }
 
-/// Environment gate and slice-size resolver for scheduler-level prefill-decode interleaving.
+/// Environment gate, context/latency-bounded slice resolver, and decode-weighted cadence planner
+/// for scheduler-level prefill-decode interleaving.
 public enum QWInterleavedPrefillGate {
     public static let defaultSliceTokens = 512
+    public static let minDynamicSliceTokens = 64
+    public static let defaultTargetSliceMs: Double = 30.0
+    public static let maxDecodeStepsPerSlice = 8
 
-    public static var sliceTokens: Int {
-        guard let raw = ProcessInfo.processInfo.environment["QW_INTERLEAVED_PREFILL_SLICE"]?
+    public static func explicitSliceOverride(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Int? {
+        guard let raw = environment["QW_INTERLEAVED_PREFILL_SLICE"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else {
-            return defaultSliceTokens
+              !raw.isEmpty,
+              let parsed = Int(raw) else {
+            return nil
         }
-        guard let parsed = Int(raw) else { return defaultSliceTokens }
         if parsed <= 0 { return 0 }
         return max(32, (parsed / 32) * 32)
     }
 
+    public static var sliceTokens: Int {
+        explicitSliceOverride() ?? defaultSliceTokens
+    }
+
     public static var isEnabled: Bool {
         sliceTokens > 0
+    }
+
+    /// Context-depth fallback slice budget (`512` `<32K`, `256` `32K..<96K`, `128` `96K..<160K`, `64` `>=160K`).
+    public static func contextDepthSliceTokens(
+        prefillCursor: Int,
+        maxSliceTokens: Int = defaultSliceTokens
+    ) -> Int {
+        let ceiling = max(32, (max(32, maxSliceTokens) / 32) * 32)
+        let tier: Int
+        if prefillCursor < 32_768 {
+            tier = 512
+        } else if prefillCursor < 98_304 {
+            tier = 256
+        } else if prefillCursor < 163_840 {
+            tier = 128
+        } else {
+            tier = 64
+        }
+        let clamped = min(ceiling, max(min(minDynamicSliceTokens, ceiling), tier))
+        return max(32, (clamped / 32) * 32)
+    }
+
+    /// Resolves the 32-aligned prefill slice row count when decode peers are active.
+    public static func adaptiveSliceTokens(
+        prefillCursor: Int,
+        measuredMsPerToken: Double?,
+        maxChunkRows: Int,
+        targetSliceMs: Double = defaultTargetSliceMs,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Int {
+        let safeMaxChunk = max(32, maxChunkRows)
+        if let explicit = explicitSliceOverride(environment: environment) {
+            if explicit <= 0 { return safeMaxChunk }
+            return min(safeMaxChunk, explicit)
+        }
+        let maxAuto = min(safeMaxChunk, defaultSliceTokens)
+        guard maxAuto > 32 else { return 32 }
+        let floorTokens = min(minDynamicSliceTokens, maxAuto)
+        let depthTokens = contextDepthSliceTokens(prefillCursor: prefillCursor, maxSliceTokens: maxAuto)
+        guard let msPerTok = measuredMsPerToken, msPerTok.isFinite, msPerTok > 0 else {
+            return depthTokens
+        }
+        let rawFeedback = Int((max(1.0, targetSliceMs) / msPerTok).rounded(.down))
+        let alignedFeedback = max(32, (max(floorTokens, rawFeedback) / 32) * 32)
+        let upperCap = min(maxAuto, max(depthTokens, min(maxAuto, depthTokens * 2)))
+        return min(upperCap, max(floorTokens, alignedFeedback))
+    }
+
+    /// Computes how many decode steps (`1...maxSteps`) execute before the next prefill slice
+    /// so foreground decode retains `>= ~55%` GPU duty cycle during deep-context background prefill.
+    public static func decodeStepsBeforePrefillSlice(
+        lastPrefillSliceMs: Double?,
+        lastDecodeStepMs: Double?,
+        prefillCursor: Int = 0,
+        minSteps: Int = 1,
+        maxSteps: Int = maxDecodeStepsPerSlice
+    ) -> Int {
+        let lo = max(1, minSteps)
+        let hi = max(lo, maxSteps)
+        guard let sliceMs = lastPrefillSliceMs, sliceMs.isFinite, sliceMs > 0 else {
+            if prefillCursor >= 98_304 { return min(hi, max(lo, 4)) }
+            if prefillCursor >= 32_768 { return min(hi, max(lo, 2)) }
+            return lo
+        }
+        let decMs = (lastDecodeStepMs.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }) ?? 14.0
+        if sliceMs <= decMs * 1.15 {
+            return lo
+        }
+        let targetDecodeMs = sliceMs * 1.25
+        let needed = Int(ceil(targetDecodeMs / max(0.5, decMs)))
+        return min(hi, max(lo, needed))
     }
 }
 

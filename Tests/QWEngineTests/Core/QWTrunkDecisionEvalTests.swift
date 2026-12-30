@@ -46,6 +46,7 @@ private final class MinimalStubTrunk: QWTrunkExecutor, @unchecked Sendable {
     ) throws -> Int { 0 }
     func mountStandalonePrefixCache(from _: URL) throws -> (tokens: [Int], byteCount: Int) { ([], 0) }
     func unmountSharedBasePrefixes() {}
+    func evictIdleWarmPrefixes(olderThan _: Date) -> Int { 0 }
     func setRelaxedMinProb(_ value: Double) {}
     func computeEchoPromptLogprobs(
         promptTokens _: [Int], sampling _: QWSamplerConfig,
@@ -523,6 +524,7 @@ final class QWTrunkDecisionEvalTests: XCTestCase {
             func unmountSharedBasePrefixes() {
                 lock.withLock { unmountCount += 1 }
             }
+            func evictIdleWarmPrefixes(olderThan _: Date) -> Int { 0 }
             func setRelaxedMinProb(_ value: Double) {}
             func evaluateDecisionLogits(
                 tokens _: [Int], positions _: [Int], candidateTokenIds _: [Int], visualSpans _: [QWVisualSpan]

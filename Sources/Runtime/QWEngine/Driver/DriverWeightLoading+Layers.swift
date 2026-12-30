@@ -316,6 +316,43 @@ extension QWEngineDriver.WeightLoader {
             return try f16w(oName, geometry.hidden)
         }
 
+        mutating func loadRank1AdapterIfPresent(
+            _ prefix: String, inDim: Int, outDim: Int, alphaOverRank: Float
+        ) throws -> QWEngineDriver.Rank1AdapterW? {
+            let aName = prefix + ".lora_A.weight"
+            let bName = prefix + ".lora_B.weight"
+            let hasA = hasTensor(aName)
+            let hasB = hasTensor(bName)
+            guard hasA || hasB else { return nil }
+            guard hasA && hasB else {
+                throw QWEngineDriverError.weightMissing(hasA ? bName : aName, "incomplete rank-1 adapter pair")
+            }
+            var aFloats = try rawFloats(aName, inDim)
+            let bFloats = try rawFloats(bName, outDim)
+            if hl.weightBasis.rotatesActivations {
+                Self.fwht32OrthoInPlace(&aFloats)
+            }
+            let aTensor = try allocateWeight(QWTensorShape([inDim], .f32))
+            let bTensor = try allocateWeight(QWTensorShape([outDim], .f32))
+            let aBuf = aTensor.region.buffer
+            let bBuf = bTensor.region.buffer
+            let aPtr = aBuf.contents().advanced(by: aTensor.region.base + aTensor.offset)
+            let bPtr = bBuf.contents().advanced(by: bTensor.region.base + bTensor.offset)
+            withExtendedLifetime(aBuf) {
+                aFloats.withUnsafeBytes { raw in
+                    aPtr.copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+                }
+            }
+            withExtendedLifetime(bBuf) {
+                bFloats.withUnsafeBytes { raw in
+                    bPtr.copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+                }
+            }
+            return QWEngineDriver.Rank1AdapterW(
+                a: aTensor, b: bTensor, inDim: inDim, outDim: outDim, alphaOverRank: alphaOverRank
+            )
+        }
+
         mutating func loadGQAAttn(
             _ blk: String, geometry: QWModelGeometry, includeMBSA: Bool,
             layerKind: String = "full_attention"
@@ -393,9 +430,23 @@ extension QWEngineDriver.WeightLoader {
             let gateProj: QWWeightView? = geometry.hasSeparateHeadWiseAttnGate
                 ? try q4(blk + "self_attn.gate_proj.weight", n: geometry.qHeads, k: geometry.hidden)
                 : nil
+            let alphaOverRank = pk?.rank1AdapterProvenance?.alphaOverRank ?? 1.0
+            let oRank1 = try loadRank1AdapterIfPresent(
+                blk + "self_attn.o_proj",
+                inDim: geometry.qHeads * geometry.headDim, outDim: geometry.hidden,
+                alphaOverRank: alphaOverRank
+            )
+            let gateRank1 = geometry.hasPackedAttnOutputGate
+                ? try loadRank1AdapterIfPresent(
+                    blk + "self_attn.gate_proj",
+                    inDim: geometry.hidden, outDim: geometry.qHeads * geometry.headDim,
+                    alphaOverRank: alphaOverRank
+                )
+                : nil
             return AttnW(qkvProj: qkvProj, q: attnSub[0], k: attnSub[1], v: attnSub[2],
                          o: o, wq: wq, wkTiled: wkT, mbsa: mbsaW, qkvBias: qkvBias, oBias: oBias,
-                         gateProj: gateProj, layerKind: layerKind)
+                         gateProj: gateProj, oRank1: oRank1, gateRank1: gateRank1,
+                         layerKind: layerKind)
         }
 
         mutating func loadShortConvLayer(

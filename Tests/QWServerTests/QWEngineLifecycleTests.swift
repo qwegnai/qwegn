@@ -5,6 +5,7 @@
 import XCTest
 @testable import QWServer
 import Foundation
+import QWEngine
 import QWToken
 import Synchronization
 
@@ -321,5 +322,92 @@ final class QWEngineLifecycleTests: XCTestCase {
         _ = try? await waiter.value
         _ = try? await unload.value
         XCTAssertNotEqual(actor.engineState().lifecycle.phase, .loading)
+    }
+
+    func testSweepIdleWarmPrefixesHonorsColdTierGateInFlightGuardAndTelemetryUpdate() async throws {
+        let cfg = makeConfig()
+        let warmOnlyCache = QWPrefixCacheState(
+            isConfigured: true,
+            warmBytes: 512 << 20,
+            ssdBytes: 0,
+            warmEntries: 2,
+            ssdEntries: 0,
+            warmLimitBytes: 2 << 30,
+            ssdLimitBytes: 0
+        )
+        let dualTierBefore = QWPrefixCacheState(
+            isConfigured: true,
+            warmBytes: 512 << 20,
+            ssdBytes: 0,
+            warmEntries: 2,
+            ssdEntries: 0,
+            warmLimitBytes: 2 << 30,
+            ssdLimitBytes: 8 << 30
+        )
+        let dualTierAfter = QWPrefixCacheState(
+            isConfigured: true,
+            warmBytes: 64 << 20,
+            ssdBytes: 448 << 20,
+            warmEntries: 1,
+            ssdEntries: 1,
+            warmLimitBytes: 2 << 30,
+            ssdLimitBytes: 8 << 30
+        )
+        let stubBackend = StubModelBackend(
+            config: cfg,
+            prefixCache: warmOnlyCache,
+            onEvictIdleWarmPrefixes: { _ in (count: 1, nextCache: dualTierAfter) }
+        )
+        var vocab: [String: Int] = [:]
+        for b in 0..<256 { vocab[String(format: "<0x%02X>", b)] = b }
+        let tokObj: [String: Any] = [
+            "model": ["type": "BPE", "byte_fallback": true, "vocab": vocab, "merges": [String]()],
+            "pre_tokenizer": ["type": "Metaspace", "replacement": " ", "prepend_scheme": "never", "split": false],
+            "added_tokens": [
+                ["id": 256, "content": "<|im_start|>", "special": true],
+                ["id": 257, "content": "<|im_end|>", "special": true]
+            ]
+        ]
+        let tok = try QWTokenizer(json: try JSONSerialization.data(withJSONObject: tokObj))
+        let tpl = try QWChatTemplate(source: "{% for m in messages %}{{ m.content }}{% endfor %}")
+        let loaded = QWEngineLifecycleActor.LoadedState(
+            modelBackend: stubBackend,
+            tokenizer: tok,
+            chatTemplate: tpl
+        )
+        let actor = QWEngineLifecycleActor(
+            config: cfg,
+            logger: QWServerLogger(level: .none),
+            load: { _, _, _ in loaded }
+        )
+
+        let t0 = Date(timeIntervalSince1970: 10_000)
+        // 1. Unloaded actor is a no-op.
+        let unloadedSwept = await actor.sweepIdleWarmPrefixes(now: t0, idleTTL: 600)
+        XCTAssertEqual(unloadedSwept, 0)
+        XCTAssertTrue(stubBackend.idleEvictCutoffs.isEmpty)
+
+        _ = try await actor.loadExplicit()
+
+        // 2. When Cold SSD tier is disabled (ssdLimitBytes == 0), requireColdTier: true skips warm eviction.
+        let coldDisabledSwept = await actor.sweepIdleWarmPrefixes(now: t0, idleTTL: 600, requireColdTier: true)
+        XCTAssertEqual(coldDisabledSwept, 0)
+        XCTAssertTrue(stubBackend.idleEvictCutoffs.isEmpty)
+
+        // 3. Enable Cold SSD tier, hold an in-flight request lease, and verify sweep skips while active.
+        stubBackend.prefixCache = dualTierBefore
+        _ = try await actor.beginAdmittedRequest(requestedModel: nil)
+        let inFlightSwept = await actor.sweepIdleWarmPrefixes(now: t0, idleTTL: 600, requireColdTier: true)
+        XCTAssertEqual(inFlightSwept, 0)
+        XCTAssertTrue(stubBackend.idleEvictCutoffs.isEmpty)
+        await actor.endInFlightRequest()
+
+        // 4. Once idle with Cold SSD active, sweep evicts entries older than t0 - 600 and updates cache state.
+        let idleSwept = await actor.sweepIdleWarmPrefixes(now: t0, idleTTL: 600, requireColdTier: true)
+        XCTAssertEqual(idleSwept, 1)
+        XCTAssertEqual(stubBackend.idleEvictCutoffs, [t0.addingTimeInterval(-600)])
+        XCTAssertEqual(stubBackend.prefixCache.warmBytes, 64 << 20)
+        XCTAssertEqual(stubBackend.prefixCache.ssdBytes, 448 << 20)
+        _ = try await actor.unloadExplicit()
     }
 }

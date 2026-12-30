@@ -195,4 +195,82 @@ final class QWDSpineTile16Tests: XCTestCase {
                        xBuf: xBuf, candsBuf: candsBuf, act: act, deqW: d8, cands: cands,
                        mode: 0x2000_0000 | 8 | (64 << 8), label: "W8A8_G64", H: H, D: D, topK: topK)
     }
+
+    private struct DSpineStochasticChainP {
+        var draftCount: UInt32
+        var topK: UInt32
+        var vocab: UInt32
+        var temperature: Float
+        var filterTopK: UInt32
+        var filterTopP: Float
+        var seedHi: UInt32
+        var seedLo: UInt32
+        var philoxBaseLo: UInt32
+        var philoxBaseHi: UInt32
+        var logitScale: Float
+        var softcap: Float
+    }
+
+    func testDSpineRefineChainStochasticAppliesLogitScaleAndSoftcap() throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] != "true"
+                && QWDeviceCaps.current?.supportsSimdgroupMMA == true,
+            "Metal DSpine stochastic test requires bare-metal Apple Silicon GPU"
+        )
+        let hal = try QWHal(geometry: QWModelGeometry(descriptor: try Self.makeTarget(vocab: 64, hidden: 128)), weightBasis: .standard)
+        let pso = try hal.pipeline("qwg_dspine_refine_chain_stochastic")
+        let topK = 4, D = 1, vocab = 64
+        var refineTable = [Float](repeating: 0, count: 256)
+        let rawScores: [Float] = [40.0, 32.0, 20.0, 4.0]
+        for k in 0..<topK { refineTable[k] = rawScores[k] }
+        var cands = [Int32](repeating: 0x7fff_ffff, count: 16)
+        for k in 0..<topK { cands[k] = Int32(10 + k) }
+
+        let tableBuf = try sharedBuffer(hal.device, refineTable)
+        let candsBuf = try sharedBuffer(hal.device, cands)
+        let outToksBuf = try zeroBuffer(hal.device, byteCount: 16)
+        let headersBuf = try zeroBuffer(hal.device, byteCount: 64)
+        let idsBuf = try zeroBuffer(hal.device, byteCount: 256 * 4)
+        let probsBuf = try zeroBuffer(hal.device, byteCount: 256 * 4)
+
+        func runProbs(logitScale: Float, softcap: Float) throws -> [Float] {
+            let cb = try XCTUnwrap(hal.queue.makeCommandBuffer())
+            let enc = try XCTUnwrap(cb.makeComputeCommandEncoder())
+            var p = DSpineStochasticChainP(
+                draftCount: UInt32(D), topK: UInt32(topK), vocab: UInt32(vocab),
+                temperature: 1.0, filterTopK: UInt32(topK), filterTopP: 1.0,
+                seedHi: 0, seedLo: 42, philoxBaseLo: 0, philoxBaseHi: 0,
+                logitScale: logitScale, softcap: softcap
+            )
+            enc.setComputePipelineState(pso)
+            enc.setBuffer(tableBuf, offset: 0, index: 0)
+            enc.setBuffer(candsBuf, offset: 0, index: 1)
+            enc.setBuffer(outToksBuf, offset: 0, index: 2)
+            enc.setBuffer(headersBuf, offset: 0, index: 3)
+            enc.setBuffer(idsBuf, offset: 0, index: 4)
+            enc.setBuffer(probsBuf, offset: 0, index: 5)
+            enc.setBytes(&p, length: MemoryLayout<DSpineStochasticChainP>.stride, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            let ptr = probsBuf.contents().assumingMemoryBound(to: Float.self)
+            return withExtendedLifetime(probsBuf) { (0..<topK).map { ptr[$0] } }
+        }
+
+        let unscaled = try runProbs(logitScale: 1.0, softcap: 0.0)
+        let scaledCapped = try runProbs(logitScale: 0.25, softcap: 6.0)
+        let transformed = rawScores.map { sc -> Float in
+            let s = sc * 0.25
+            return 6.0 * tanh(max(-15.0, min(15.0, s / 6.0)))
+        }
+        let maxT = transformed.max() ?? 0
+        let exps = transformed.map { exp($0 - maxT) }
+        let sumE = exps.reduce(0, +)
+        let expected = exps.map { $0 / sumE }
+        for k in 0..<topK {
+            XCTAssertEqual(scaledCapped[k], expected[k], accuracy: 1e-4)
+        }
+        XCTAssertGreaterThan(abs(unscaled[0] - scaledCapped[0]), 0.15)
+    }
 }

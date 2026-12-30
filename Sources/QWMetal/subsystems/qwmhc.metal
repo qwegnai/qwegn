@@ -63,7 +63,7 @@ inline void qwg_mhc_router_norm_f16_impl(device float*       mhcStream,
     const bool hasMerge = (iterations & 0x80000000u) != 0u;
     const bool inIsF32 = (iterations & 0x40000000u) != 0u;
     const bool outIsF32 = (iterations & 0x20000000u) != 0u;
-    const uint realIterations = iterations & 0x1FFFFFFFu;
+    const uint realIterations = iterations & 0x0FFFFFFFu;
     const uint activeRows = (realIterations == 0u) ? (2u * C) : NUM_ROWS;
     device float* sBase = mhcStream + (size_t)t * width;
 
@@ -210,60 +210,96 @@ inline void qwg_mhc_router_partial_impl(device float*       mhcStream,
                                         device float*       partials,
                                         uint                hidden,
                                         uint                iterations,
+                                        device const half*  postBranchGamma,
+                                        float               postBranchEps,
                                         uint2               tg,
                                         uint                sg,
                                         uint                lane,
-                                        threadgroup float*  red) {
+                                        threadgroup float*  red,
+                                        threadgroup float*  shV) {
     const uint NUM_CTRL = qwg_mhc_ctrl_stride<C>();
     constexpr uint NUM_ROWS = 2u * C + C * C;
     constexpr uint NUM_GRAM = C * (C + 1u) / 2u;
     constexpr uint NUM_OUT = NUM_ROWS + 1u + NUM_GRAM;
     constexpr uint NUM_SG = QW_MHC_PART_THREADS * QW_MHC_PART_RG / 32u;
     const uint tid = sg * 32u + lane;
-    const uint rg = tid / QW_MHC_PART_THREADS, p = tg.x, t = tg.y;
+    const uint rg = tid / QW_MHC_PART_THREADS, localH = tid % QW_MHC_PART_THREADS;
+    const uint p = tg.x, t = tg.y;
     if (QW_MHC_SHIFTED && p == 0u && tid < C) {
         device float* ct = mhcControls + (size_t)t * NUM_CTRL;
         ct[C + C * C + C + tid] = ct[C + C * C + tid];
     }
     const uint nParts = (hidden + QW_MHC_PART_THREADS - 1u) / QW_MHC_PART_THREADS;
     const uint width = C * hidden;
-    const uint h = p * QW_MHC_PART_THREADS + (tid % QW_MHC_PART_THREADS);
+    const uint h = p * QW_MHC_PART_THREADS + localH;
     const bool hasMerge = (iterations & 0x80000000u) != 0u;
     const bool inIsF32 = (iterations & 0x40000000u) != 0u;
-    const uint activeRows = ((iterations & 0x1FFFFFFFu) == 0u) ? (2u * C) : NUM_ROWS;
+    const bool hasPostBranchNorm = hasMerge && !inIsF32 && ((iterations & 0x10000000u) != 0u);
+    const uint activeRows = ((iterations & 0x0FFFFFFFu) == 0u) ? (2u * C) : NUM_ROWS;
     device float* sBase = mhcStream + (size_t)t * width;
 
-    float v[C];
-    #pragma unroll
-    for (uint c = 0u; c < C; ++c) v[c] = 0.0f;
-    if (h < hidden) {
-        #pragma unroll
-        for (uint c = 0u; c < C; ++c) v[c] = sBase[(size_t)c * hidden + h];
-        if (hasMerge) {
-            device const float* prevCtrl = mhcControls + (size_t)t * NUM_CTRL;
-            const size_t boIdx = (size_t)t * hidden + h;
-            const float b = inIsF32
-                ? ((device const float*)mergeBranchOut)[boIdx]
-                : float(((device const half*)mergeBranchOut)[boIdx]);
-            float nv[C];
-            #pragma unroll
-            for (uint i = 0u; i < C; ++i) {
-                float ns = prevCtrl[i] * b;
-                #pragma unroll
-                for (uint j = 0u; j < C; ++j) ns = fma(prevCtrl[C + i * C + j], v[j], ns);
-                nv[i] = ns;
+    float rstdPB = 1.0f;
+    if (hasPostBranchNorm) {
+        if (sg == 0u) {
+            device const half* boRow = ((device const half*)mergeBranchOut) + (size_t)t * hidden;
+            float accPB = 0.0f;
+            if ((hidden & 7u) == 0u && ((size_t(boRow) & 15u) == 0u)) {
+                const uint hiddenU4 = hidden >> 3u;
+                device const uint4* bo4 = (device const uint4*)boRow;
+                for (uint u = lane; u < hiddenU4; u += 32u) {
+                    half hv[8];
+                    qwg_unpack_u4_h8(bo4[u], hv);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) { const float bv = float(hv[i]); accPB += bv * bv; }
+                }
+            } else {
+                for (uint k = lane; k < hidden; k += 32u) { const float bv = float(boRow[k]); accPB += bv * bv; }
             }
-            #pragma unroll
-            for (uint i = 0u; i < C; ++i) v[i] = nv[i];
+            const float totPB = simd_sum(accPB);
+            if (lane == 0u) red[0] = rsqrt(totPB / float(hidden) + postBranchEps);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        rstdPB = red[0];
     }
-    if (hasMerge) {
-        // Every row group must read the pre-merge stream before group 0 overwrites it.
-        threadgroup_barrier(mem_flags::mem_device);
-        if (rg == 0u && h < hidden) {
+
+    float v[C];
+    if (rg == 0u) {
+        #pragma unroll
+        for (uint c = 0u; c < C; ++c) v[c] = 0.0f;
+        if (h < hidden) {
             #pragma unroll
-            for (uint i = 0u; i < C; ++i) sBase[(size_t)i * hidden + h] = v[i];
+            for (uint c = 0u; c < C; ++c) v[c] = sBase[(size_t)c * hidden + h];
+            if (hasMerge) {
+                device const float* prevCtrl = mhcControls + (size_t)t * NUM_CTRL;
+                const size_t boIdx = (size_t)t * hidden + h;
+                float b = inIsF32
+                    ? ((device const float*)mergeBranchOut)[boIdx]
+                    : float(((device const half*)mergeBranchOut)[boIdx]);
+                if (hasPostBranchNorm) {
+                    b = float(half(b * rstdPB * (float(postBranchGamma[h]) + 1.0f)));
+                }
+                float nv[C];
+                #pragma unroll
+                for (uint i = 0u; i < C; ++i) {
+                    float ns = prevCtrl[i] * b;
+                    #pragma unroll
+                    for (uint j = 0u; j < C; ++j) ns = fma(prevCtrl[C + i * C + j], v[j], ns);
+                    nv[i] = ns;
+                }
+                #pragma unroll
+                for (uint i = 0u; i < C; ++i) {
+                    v[i] = nv[i];
+                    sBase[(size_t)i * hidden + h] = nv[i];
+                }
+            }
         }
+        #pragma unroll
+        for (uint c = 0u; c < C; ++c) shV[c * QW_MHC_PART_THREADS + localH] = v[c];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (rg != 0u) {
+        #pragma unroll
+        for (uint c = 0u; c < C; ++c) v[c] = shV[c * QW_MHC_PART_THREADS + localH];
     }
 
     float ss = 0.0f;
@@ -308,23 +344,26 @@ inline void qwg_mhc_router_partial_impl(device float*       mhcStream,
     }
 }
 
-kernel void qwg_mhc_router_partial_f32(device float*       mhcStream      [[buffer(0)]],
-                                       device const float* routerW        [[buffer(1)]],
-                                       device float*       mhcControls    [[buffer(2)]],
-                                       device const char*  mergeBranchOut [[buffer(3)]],
-                                       device float*       partials       [[buffer(4)]],
-                                       constant uint&      hidden         [[buffer(5)]],
-                                       constant uint&      iterations     [[buffer(6)]],
+kernel void qwg_mhc_router_partial_f32(device float*       mhcStream       [[buffer(0)]],
+                                       device const float* routerW         [[buffer(1)]],
+                                       device float*       mhcControls     [[buffer(2)]],
+                                       device const char*  mergeBranchOut  [[buffer(3)]],
+                                       device float*       partials        [[buffer(4)]],
+                                       constant uint&      hidden          [[buffer(5)]],
+                                       constant uint&      iterations      [[buffer(6)]],
+                                       device const half*  postBranchGamma [[buffer(7)]],
+                                       constant float&     postBranchEps   [[buffer(8)]],
                                        uint2 tg   [[threadgroup_position_in_grid]],
                                        uint  sg   [[simdgroup_index_in_threadgroup]],
                                        uint  lane [[thread_index_in_simdgroup]]) {
     threadgroup float red[(QW_MHC_PART_THREADS * QW_MHC_PART_RG / 32u) * 35u];
+    threadgroup float shV[4u * QW_MHC_PART_THREADS];
     if (QW_MHC_STREAMS == 4u) {
         qwg_mhc_router_partial_impl<4u>(mhcStream, routerW, mhcControls, mergeBranchOut, partials,
-                                        hidden, iterations, tg, sg, lane, red);
+                                        hidden, iterations, postBranchGamma, postBranchEps, tg, sg, lane, red, shV);
     } else {
         qwg_mhc_router_partial_impl<2u>(mhcStream, routerW, mhcControls, mergeBranchOut, partials,
-                                        hidden, iterations, tg, sg, lane, red);
+                                        hidden, iterations, postBranchGamma, postBranchEps, tg, sg, lane, red, shV);
     }
 }
 
@@ -354,7 +393,7 @@ inline void qwg_mhc_router_finalize_impl(device const float* mhcStream,
     const bool skipRot32 = EMIT_MOE && ((hiddenPacked & 0x80000000u) != 0u);
     const uint hidden = hiddenPacked & 0x7FFFFFFFu;
     const bool outIsF32 = (iterations & 0x20000000u) != 0u;
-    const uint realIterations = iterations & 0x1FFFFFFFu;
+    const uint realIterations = iterations & 0x0FFFFFFFu;
     const uint tid = sg * 32u + lane;
     const uint slice = tg.x;
     const uint t = tg.y;
@@ -619,144 +658,6 @@ kernel void qwg_mhc_merge_f16(device float*       mhcStream   [[buffer(0)]],
     } else {
         qwg_mhc_merge_f16_impl<2u>(mhcStream, branchOut, mhcControls, xOut, nextGamma,
                                    nextNormOut, hidden, eps, flags, tg, sg, lane, partSS);
-    }
-}
-
-// Learned C->1 stream contraction (hc_head) with optional fused RMSNorm + H_32 rotation.
-// Reads mhcStream read-only so NextN/ECHO layers can consume the uncontracted multi-stream residual.
-template <uint C>
-inline void qwg_mhc_exit_head_f16_impl(device const float* mhcStream,
-                                       device const float* headW,
-                                       device const float* headB,
-                                       device const half*  normGamma,
-                                       device half*        outNorm,
-                                       device float*       outRot32,
-                                       uint                hidden,
-                                       float               eps,
-                                       float               preScale,
-                                       uint                flags,
-                                       uint                tg,
-                                       uint                sg,
-                                       uint                lane,
-                                       threadgroup float*  partSS,
-                                       threadgroup float*  partDots,
-                                       threadgroup float*  sPre) {
-    const uint tid = sg * 32u + lane;
-    const uint width = C * hidden;
-    const uint width4 = width >> 2u;
-    device const float* sBase = mhcStream + (size_t)tg * width;
-
-    float ss = 0.0f;
-    float acc[C];
-    #pragma unroll
-    for (uint c = 0u; c < C; ++c) acc[c] = 0.0f;
-    device const float4* sr4 = (device const float4*)sBase;
-    for (uint k4 = tid; k4 < width4; k4 += 256u) {
-        const float4 v = sr4[k4];
-        ss += dot(v, v);
-        #pragma unroll
-        for (uint c = 0u; c < C; ++c) {
-            device const float4* wr4 = (device const float4*)(headW + (size_t)c * width);
-            acc[c] += dot(v, wr4[k4]);
-        }
-    }
-    ss = simd_sum(ss);
-    #pragma unroll
-    for (uint c = 0u; c < C; ++c) acc[c] = simd_sum(acc[c]);
-    if (lane == 0u) {
-        partSS[sg] = ss;
-        #pragma unroll
-        for (uint c = 0u; c < C; ++c) partDots[sg * C + c] = acc[c];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tid == 0u) {
-        float totSS = 0.0f;
-        float tot[C];
-        #pragma unroll
-        for (uint c = 0u; c < C; ++c) tot[c] = 0.0f;
-        for (uint i = 0u; i < 8u; ++i) {
-            totSS += partSS[i];
-            #pragma unroll
-            for (uint c = 0u; c < C; ++c) tot[c] += partDots[i * C + c];
-        }
-        const float rstd = rsqrt(totSS / float(width) + eps);
-        const float hcEps = (C == 4u) ? QW_FC_MHC_HC_EPS : 0.0f;
-        #pragma unroll
-        for (uint c = 0u; c < C; ++c) {
-            const float lPre = tot[c] * rstd + headB[c];
-            sPre[c] = (1.0f / (1.0f + exp(-lPre))) * preScale + hcEps;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const bool applyNorm = (flags & 1u) != 0u;
-    const bool writeRot32 = (flags & 2u) != 0u;
-    float pre[C];
-    #pragma unroll
-    for (uint c = 0u; c < C; ++c) pre[c] = sPre[c];
-    device half* dst16 = outNorm + (size_t)tg * hidden;
-    device float* dst32 = outRot32 + (size_t)tg * hidden;
-    if (!applyNorm) {
-        for (uint h = tid; h < hidden; h += 256u) {
-            float bv = 0.0f;
-            #pragma unroll
-            for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
-            dst16[h] = half(bv);
-            if (writeRot32) dst32[h] = bv;
-        }
-        return;
-    }
-
-    float bss = 0.0f;
-    float regB[16];
-    const bool cached = hidden <= 4096u;
-    if (cached) {
-        #pragma unroll
-        for (uint it = 0u; it < 16u; ++it) {
-            const uint h = it * 256u + tid;
-            float bv = 0.0f;
-            if (h < hidden) {
-                #pragma unroll
-                for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
-                bss = fma(bv, bv, bss);
-            }
-            regB[it] = bv;
-        }
-    } else {
-        for (uint h = tid; h < hidden; h += 256u) {
-            float bv = 0.0f;
-            #pragma unroll
-            for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
-            bss = fma(bv, bv, bss);
-        }
-    }
-    bss = simd_sum(bss);
-    if (lane == 0u) partSS[sg] = bss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float totBSS = 0.0f;
-    for (uint i = 0u; i < 8u; ++i) totBSS += partSS[i];
-    const float rstdOut = rsqrt(totBSS / float(hidden) + eps);
-    if (cached) {
-        #pragma unroll
-        for (uint it = 0u; it < 16u; ++it) {
-            if (it * 256u >= hidden) break;
-            const uint h = it * 256u + tid;
-            float v = qwg_fwht32_lane_f32(regB[it] * rstdOut * (1.0f + (h < hidden ? float(normGamma[h]) : 0.0f)), lane);
-            if (h < hidden) { dst16[h] = half(v); if (writeRot32) dst32[h] = v; }
-        }
-    } else {
-        const uint lim = (hidden + 255u) & ~255u;
-        for (uint b0 = 0u; b0 < lim; b0 += 256u) {
-            const uint h = b0 + tid;
-            float bv = 0.0f;
-            if (h < hidden) {
-                #pragma unroll
-                for (uint c = 0u; c < C; ++c) bv = fma(pre[c], sBase[(size_t)c * hidden + h], bv);
-            }
-            float v = qwg_fwht32_lane_f32(bv * rstdOut * (1.0f + (h < hidden ? float(normGamma[h]) : 0.0f)), lane);
-            if (h < hidden) { dst16[h] = half(v); if (writeRot32) dst32[h] = v; }
-        }
     }
 }
 

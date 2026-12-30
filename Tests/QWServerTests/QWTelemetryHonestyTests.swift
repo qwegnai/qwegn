@@ -445,6 +445,7 @@ final class QWTelemetryHonestyTests: XCTestCase {
 
         let denseKernel = try source("Sources/Runtime/QWEngine/Module/QWDenseLayerKernels.swift")
         let hybridKernel = try source("Sources/Runtime/QWEngine/Module/QWHybridLayerKernels.swift")
+            + (try source("Sources/Runtime/QWEngine/Module/QWHybridLayerKernels+Prefill.swift"))
         XCTAssertTrue(denseKernel.contains("profileStage(\"mlp.dense\")"),
                       "DenseLayerKernel must emit mlp.dense stage markers for non-mHC layers")
         XCTAssertTrue(hybridKernel.contains("mark(\"attn.gqa\")") && hybridKernel.contains("profileStage(\"attn.gqa\")"),

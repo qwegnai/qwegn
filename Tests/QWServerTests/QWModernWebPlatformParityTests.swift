@@ -124,6 +124,8 @@ final class QWModernWebPlatformParityTests: XCTestCase {
         let settingsJS = try Self.readResource("js/settings.js")
 
         for tok in [
+            "--border-control: rgba(255, 255, 255, 0.36)",
+            "input::placeholder, textarea::placeholder",
             "--control-h: 28px",
             "--chip-h: 24px",
             "--gap-card: 16px",
@@ -133,6 +135,14 @@ final class QWModernWebPlatformParityTests: XCTestCase {
         ] {
             XCTAssertTrue(baseCSS.contains(tok), "css/base.css missing '\(tok)'")
         }
+        for dotSel in [".dot-active", ".dot-prefill", ".dot-decode", ".dot-error"] {
+            let dotRule = try XCTUnwrap(Self.ruleBlock(in: baseCSS, selector: dotSel), "css/base.css missing '\(dotSel)'")
+            XCTAssertFalse(dotRule.contains("box-shadow"), "css/base.css \(dotSel) must not use glow box-shadow")
+        }
+        XCTAssertFalse(chatCSS.contains("rgba(167, 139, 250"), "css/chat.css must not contain off-palette purple .md-thinking border")
+        XCTAssertFalse(chatCSS.contains(".md-thinking {"), "css/chat.css must not duplicate .md-thinking rules")
+        XCTAssertTrue(panelsCSS.contains(".md-thinking {"), "css/panels.css must define unified .md-thinking rule")
+        XCTAssertTrue(panelsCSS.contains(".md-thinking pre {"), "css/panels.css must define .md-thinking pre rule")
         XCTAssertTrue(Self.ruleBlock(in: baseCSS, selector: ".btn")?.contains("min-height: var(--control-h)") == true)
         XCTAssertTrue(Self.ruleBlock(in: baseCSS, selector: ".panel-head")?.contains("min-height: var(--control-h)") == true)
 
@@ -202,6 +212,52 @@ final class QWModernWebPlatformParityTests: XCTestCase {
         XCTAssertTrue(rowRule.contains("height: auto"))
         XCTAssertTrue(actionsJS.contains("list.scrollTop = 0;"))
         XCTAssertTrue(actionsJS.contains("modelSwitchInFlight"))
+    }
+
+    func testHostShellAndAgentRootAreFullBleedFluid() throws {
+        let baseCSS = try Self.readResource("css/base.css")
+        let panelsCSS = try Self.readResource("css/panels.css")
+
+        for (name, css) in [("css/base.css", baseCSS), ("css/panels.css", panelsCSS)] {
+            XCTAssertFalse(css.contains("max-width: 1320px"), "\(name) must not reintroduce the 1320px shell cap")
+        }
+        let topbar = try XCTUnwrap(Self.ruleBlock(in: baseCSS, selector: ".topbar-inner"))
+        XCTAssertTrue(topbar.contains("width: 100%"))
+        XCTAssertTrue(topbar.contains("max-width: none"))
+        let shell = try XCTUnwrap(Self.ruleBlock(in: baseCSS, selector: ".shell"))
+        XCTAssertTrue(shell.contains("width: 100%"))
+        XCTAssertTrue(shell.contains("max-width: none"))
+        let footer = try XCTUnwrap(Self.ruleBlock(in: panelsCSS, selector: ".footer-bar"))
+        XCTAssertTrue(footer.contains("width: 100%"))
+        XCTAssertTrue(footer.contains("max-width: none"))
+        let agentRoot = try XCTUnwrap(Self.ruleBlock(in: baseCSS, selector: "#agent-root:not([hidden])"))
+        XCTAssertTrue(agentRoot.contains("width: 100%"))
+        XCTAssertTrue(agentRoot.contains("min-width: 0"))
+    }
+
+    func testSettingsRedesignMeasureRowGridStickyAndA11yContracts() throws {
+        let html = try Self.readResource("controlbar.html")
+        let settingsCSS = try Self.readResource("css/settings.css")
+        let settingsJS = try Self.readResource("js/settings.js")
+
+        XCTAssertTrue(html.contains("<h2 class=\"panel-title settings-page-title\">Engine Settings</h2>"))
+        XCTAssertTrue(html.contains("<code class=\"settings-path-sub mono\">~/.qwg/settings.json</code>"))
+        XCTAssertTrue(html.contains("id=\"settings-synced-badge\""))
+        XCTAssertTrue(html.contains("aria-current=\"true\""))
+
+        let shellCard = try XCTUnwrap(Self.ruleBlock(in: settingsCSS, selector: ".settings-shell-card"))
+        XCTAssertTrue(shellCard.contains("max-width: 940px"))
+        let rowRule = try XCTUnwrap(Self.ruleBlock(in: settingsCSS, selector: ".settings-row"))
+        XCTAssertTrue(rowRule.contains("grid-template-columns: minmax(0, 1fr) minmax(0, 420px)"))
+        XCTAssertTrue(settingsCSS.contains("font-variant-numeric: tabular-nums"))
+        XCTAssertTrue(settingsCSS.contains("@media (forced-colors: active)"))
+        XCTAssertTrue(settingsCSS.contains(".settings-mem-summary-grid"))
+        XCTAssertTrue(settingsCSS.contains(".settings-readonly-chip"))
+
+        XCTAssertTrue(settingsJS.contains("<span class=\"restart-tag\" aria-hidden=\"true\">"))
+        XCTAssertTrue(settingsJS.contains("aria-current"))
+        XCTAssertTrue(settingsJS.contains("initSettingsScrollSpy"))
+        XCTAssertTrue(settingsJS.contains("formatNumericSetting"))
     }
 
     private static func ruleBlock(in css: String, selector: String) -> String? {

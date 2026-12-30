@@ -96,7 +96,162 @@ METAL_FUNC OutT qwg_aq_cast_out(float v) {
     return OutT(v);
 }
 
-/// Multi-row (M = 2..8) GEMV over 4 output rows per simdgroup, pairing tokens via word-outer m2 + rowsN tail.
+METAL_FUNC void qwg_aq_accum_pair2_f16(half4 c0, half4 c1, half4 x, thread float2& a) {
+#pragma clang fp contract(off) reassociate(off)
+    a = fma(float2(float(c0.x), float(c1.x)), float2(float(x.x)), a);
+    a = fma(float2(float(c0.y), float(c1.y)), float2(float(x.y)), a);
+    a = fma(float2(float(c0.z), float(c1.z)), float2(float(x.z)), a);
+    a = fma(float2(float(c0.w), float(c1.w)), float2(float(x.w)), a);
+}
+
+template <int BITS>
+METAL_FUNC float2 qwg_aq_finalize_pair2_f32(float2 scale2, float2 bias2, float2 a0, float2 a1, float sumX) {
+#pragma clang fp contract(off) reassociate(off)
+    if constexpr (BITS == 2) {
+        return fma(a0 + a1, scale2, bias2 * sumX);
+    } else {
+        return fma(fma(float2(-1024.0f), float2(sumX), a0 + a1), scale2, bias2 * sumX);
+    }
+}
+
+/// Scalarized (zero C-array alloca) 2-row x 4-token FP16 GEMV (1x weight unpack, 0-ULP with M=1).
+template <int BITS, int GROUP>
+METAL_FUNC void qwg_gemv_aq_rows2_m4_acc(device const char* blocks,
+                                         device const half* x,
+                                         uint row0,
+                                         uint realN,
+                                         uint K,
+                                         uint mRows,
+                                         uint lane,
+                                         thread float2& acc0,
+                                         thread float2& acc1,
+                                         thread float2& acc2,
+                                         thread float2& acc3) {
+#pragma clang fp contract(off) reassociate(off)
+    const uint nBlocks = K >> 5u;
+    constexpr uint groupBytes = GROUP * BITS / 8 + 4u;
+    const uint rowBytes = (K / GROUP) * groupBytes;
+    device const char* r0 = blocks + (size_t)row0 * rowBytes;
+    const uint st1 = (row0 + 1u < realN) ? rowBytes : 0u;
+    device const half* xm0 = x;
+    device const half* xm1 = x + (size_t)min(1u, mRows - 1u) * K;
+    device const half* xm2 = x + (size_t)min(2u, mRows - 1u) * K;
+    device const half* xm3 = x + (size_t)min(3u, mRows - 1u) * K;
+    acc0 = float2(0.0f); acc1 = float2(0.0f); acc2 = float2(0.0f); acc3 = float2(0.0f);
+    for (uint g = lane; g < nBlocks; g += 32u) {
+        const uint col = g << 5u;
+        const size_t groupOff = size_t(col / GROUP) * groupBytes;
+        const uint byteInGroup = (col % GROUP) * BITS / 8u;
+        device const char* gp0 = r0 + groupOff;
+        device const char* gp1 = gp0 + st1;
+        const uint pOff = 4u + byteInGroup;
+        float2 a0_0 = float2(0.0f), a0_1 = float2(0.0f), a0_2 = float2(0.0f), a0_3 = float2(0.0f);
+        float2 a1_0 = float2(0.0f), a1_1 = float2(0.0f), a1_2 = float2(0.0f), a1_3 = float2(0.0f);
+        float4 s0 = float4(0.0f), s1 = float4(0.0f), s2 = float4(0.0f), s3 = float4(0.0f);
+        #pragma clang loop unroll(disable)
+        for (uint w = 0u; w < 4u; ++w) {
+            const uint cOff = col + w * 8u;
+            half4 lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+            qwg_load_half8(xm0 + cOff, lo0, hi0);
+            { const float4 p = float4(lo0) + float4(hi0); s0 = (w == 0u) ? p : (s0 + p); }
+            qwg_load_half8(xm1 + cOff, lo1, hi1);
+            { const float4 p = float4(lo1) + float4(hi1); s1 = (w == 0u) ? p : (s1 + p); }
+            qwg_load_half8(xm2 + cOff, lo2, hi2);
+            { const float4 p = float4(lo2) + float4(hi2); s2 = (w == 0u) ? p : (s2 + p); }
+            qwg_load_half8(xm3 + cOff, lo3, hi3);
+            { const float4 p = float4(lo3) + float4(hi3); s3 = (w == 0u) ? p : (s3 + p); }
+            if constexpr (BITS == 2) {
+                const half4 kScale = half4(1.0h, 0.25h, 0.0625h, 0.015625h);
+                lo0 *= kScale; hi0 *= kScale; lo1 *= kScale; hi1 *= kScale;
+                lo2 *= kScale; hi2 *= kScale; lo3 *= kScale; hi3 *= kScale;
+                const half4 c0Lo = qwg_aq_unpack_word4_half_exact<2>((device const uint*)(gp0 + pOff), w, false);
+                const half4 c1Lo = qwg_aq_unpack_word4_half_exact<2>((device const uint*)(gp1 + pOff), w, false);
+                const half4 c0Hi = qwg_aq_unpack_word4_half_exact<2>((device const uint*)(gp0 + pOff), w, true);
+                const half4 c1Hi = qwg_aq_unpack_word4_half_exact<2>((device const uint*)(gp1 + pOff), w, true);
+                if ((w & 1u) == 0u) {
+                    qwg_aq_accum_pair2_f16(c0Lo, c1Lo, lo0, a0_0); qwg_aq_accum_pair2_f16(c0Hi, c1Hi, hi0, a0_0);
+                    qwg_aq_accum_pair2_f16(c0Lo, c1Lo, lo1, a0_1); qwg_aq_accum_pair2_f16(c0Hi, c1Hi, hi1, a0_1);
+                    qwg_aq_accum_pair2_f16(c0Lo, c1Lo, lo2, a0_2); qwg_aq_accum_pair2_f16(c0Hi, c1Hi, hi2, a0_2);
+                    qwg_aq_accum_pair2_f16(c0Lo, c1Lo, lo3, a0_3); qwg_aq_accum_pair2_f16(c0Hi, c1Hi, hi3, a0_3);
+                } else {
+                    qwg_aq_accum_pair2_f16(c0Lo, c1Lo, lo0, a1_0); qwg_aq_accum_pair2_f16(c0Hi, c1Hi, hi0, a1_0);
+                    qwg_aq_accum_pair2_f16(c0Lo, c1Lo, lo1, a1_1); qwg_aq_accum_pair2_f16(c0Hi, c1Hi, hi1, a1_1);
+                    qwg_aq_accum_pair2_f16(c0Lo, c1Lo, lo2, a1_2); qwg_aq_accum_pair2_f16(c0Hi, c1Hi, hi2, a1_2);
+                    qwg_aq_accum_pair2_f16(c0Lo, c1Lo, lo3, a1_3); qwg_aq_accum_pair2_f16(c0Hi, c1Hi, hi3, a1_3);
+                }
+            } else {
+                const half4 c0Lo = qwg_aq_unpack_word4_half<BITS>((device const uint*)(gp0 + pOff), w, false);
+                const half4 c1Lo = qwg_aq_unpack_word4_half<BITS>((device const uint*)(gp1 + pOff), w, false);
+                qwg_aq_accum_pair2_f16(c0Lo, c1Lo, lo0, a0_0);
+                qwg_aq_accum_pair2_f16(c0Lo, c1Lo, lo1, a0_1);
+                qwg_aq_accum_pair2_f16(c0Lo, c1Lo, lo2, a0_2);
+                qwg_aq_accum_pair2_f16(c0Lo, c1Lo, lo3, a0_3);
+                const half4 c0Hi = qwg_aq_unpack_word4_half<BITS>((device const uint*)(gp0 + pOff), w, true);
+                const half4 c1Hi = qwg_aq_unpack_word4_half<BITS>((device const uint*)(gp1 + pOff), w, true);
+                qwg_aq_accum_pair2_f16(c0Hi, c1Hi, hi0, a1_0);
+                qwg_aq_accum_pair2_f16(c0Hi, c1Hi, hi1, a1_1);
+                qwg_aq_accum_pair2_f16(c0Hi, c1Hi, hi2, a1_2);
+                qwg_aq_accum_pair2_f16(c0Hi, c1Hi, hi3, a1_3);
+            }
+        }
+        const half2 sb0 = *(device const half2*)gp0;
+        const half2 sb1 = *(device const half2*)gp1;
+        const float2 sc2 = float2(float(sb0.x), float(sb1.x));
+        const float2 bi2 = float2(float(sb0.y), float(sb1.y));
+        acc0 += qwg_aq_finalize_pair2_f32<BITS>(sc2, bi2, a0_0, a1_0, (s0.x + s0.y) + (s0.z + s0.w));
+        acc1 += qwg_aq_finalize_pair2_f32<BITS>(sc2, bi2, a0_1, a1_1, (s1.x + s1.y) + (s1.z + s1.w));
+        acc2 += qwg_aq_finalize_pair2_f32<BITS>(sc2, bi2, a0_2, a1_2, (s2.x + s2.y) + (s2.z + s2.w));
+        acc3 += qwg_aq_finalize_pair2_f32<BITS>(sc2, bi2, a0_3, a1_3, (s3.x + s3.y) + (s3.z + s3.w));
+    }
+    acc0 += simd_shuffle_down(acc0, 16); acc0 += simd_shuffle_down(acc0, 8);
+    acc0 += simd_shuffle_down(acc0, 4);  acc0 += simd_shuffle_down(acc0, 2); acc0 += simd_shuffle_down(acc0, 1);
+    acc1 += simd_shuffle_down(acc1, 16); acc1 += simd_shuffle_down(acc1, 8);
+    acc1 += simd_shuffle_down(acc1, 4);  acc1 += simd_shuffle_down(acc1, 2); acc1 += simd_shuffle_down(acc1, 1);
+    acc2 += simd_shuffle_down(acc2, 16); acc2 += simd_shuffle_down(acc2, 8);
+    acc2 += simd_shuffle_down(acc2, 4);  acc2 += simd_shuffle_down(acc2, 2); acc2 += simd_shuffle_down(acc2, 1);
+    acc3 += simd_shuffle_down(acc3, 16); acc3 += simd_shuffle_down(acc3, 8);
+    acc3 += simd_shuffle_down(acc3, 4);  acc3 += simd_shuffle_down(acc3, 2); acc3 += simd_shuffle_down(acc3, 1);
+}
+
+template <int BITS, int GROUP, typename OutT = float, bool ROUND_BF16 = false>
+METAL_FUNC void qwg_gemv_aq_rows2_m(device const char* blocks,
+                                    device const half* x,
+                                    device OutT* y,
+                                    uint row0,
+                                    uint realN,
+                                    uint K,
+                                    uint mRows,
+                                    uint lane) {
+#pragma clang fp contract(off) reassociate(off)
+    for (uint mBase = 0u; mBase < mRows; mBase += 4u) {
+        const uint subM = min(4u, mRows - mBase);
+        float2 acc0, acc1, acc2, acc3;
+        qwg_gemv_aq_rows2_m4_acc<BITS, GROUP>(
+            blocks, x + (size_t)mBase * K, row0, realN, K, subM, lane, acc0, acc1, acc2, acc3);
+        if (lane == 0u) {
+            device OutT* y0 = y + (size_t)mBase * realN;
+            if (row0 < realN)      y0[row0]      = qwg_aq_cast_out<OutT, ROUND_BF16>(acc0.x);
+            if (row0 + 1u < realN) y0[row0 + 1u] = qwg_aq_cast_out<OutT, ROUND_BF16>(acc0.y);
+            if (subM > 1u) {
+                device OutT* y1 = y + (size_t)(mBase + 1u) * realN;
+                if (row0 < realN)      y1[row0]      = qwg_aq_cast_out<OutT, ROUND_BF16>(acc1.x);
+                if (row0 + 1u < realN) y1[row0 + 1u] = qwg_aq_cast_out<OutT, ROUND_BF16>(acc1.y);
+            }
+            if (subM > 2u) {
+                device OutT* y2 = y + (size_t)(mBase + 2u) * realN;
+                if (row0 < realN)      y2[row0]      = qwg_aq_cast_out<OutT, ROUND_BF16>(acc2.x);
+                if (row0 + 1u < realN) y2[row0 + 1u] = qwg_aq_cast_out<OutT, ROUND_BF16>(acc2.y);
+            }
+            if (subM > 3u) {
+                device OutT* y3 = y + (size_t)(mBase + 3u) * realN;
+                if (row0 < realN)      y3[row0]      = qwg_aq_cast_out<OutT, ROUND_BF16>(acc3.x);
+                if (row0 + 1u < realN) y3[row0 + 1u] = qwg_aq_cast_out<OutT, ROUND_BF16>(acc3.y);
+            }
+        }
+    }
+}
+
+/// Multi-row (M = 2..8) GEMV over 4 output rows per simdgroup (m4 chunks on >=128-GPR GPUs).
 template <int BITS, int GROUP, typename OutT = float, bool ROUND_BF16 = false>
 METAL_FUNC void qwg_gemv_aq_rows4_m(device const char* blocks,
                                     device const half* x,
@@ -107,6 +262,13 @@ METAL_FUNC void qwg_gemv_aq_rows4_m(device const char* blocks,
                                     uint mRows,
                                     uint lane) {
 #pragma clang fp contract(off) reassociate(off)
+    if (!QW_LOW_GPR && mRows >= 3u && mRows <= 8u) {
+        qwg_gemv_aq_rows2_m<BITS, GROUP, OutT, ROUND_BF16>(blocks, x, y, row0, realN, K, mRows, lane);
+        if (row0 + 2u < realN) {
+            qwg_gemv_aq_rows2_m<BITS, GROUP, OutT, ROUND_BF16>(blocks, x, y, row0 + 2u, realN, K, mRows, lane);
+        }
+        return;
+    }
     for (uint mBase = 0u; mBase < mRows; mBase += 2u) {
         const bool hasSecond = (mBase + 1u) < mRows;
         float4 acc0, acc1;

@@ -462,17 +462,16 @@ public struct QWDFlashConfig: Sendable, Equatable {
             ?? 10_000_000.0)
         let softcapVal = (dflash["final_logit_softcapping"] as? NSNumber)?.floatValue
             ?? (json["final_logit_softcapping"] as? NSNumber)?.floatValue
-            ?? target?.finalLogitSoftcapping
             ?? 0.0
         let logitScaleVal = (dflash["output_multiplier"] as? NSNumber)?.floatValue
             ?? (json["output_multiplier"] as? NSNumber)?.floatValue
-            ?? target?.normScaleConfig?.logitOutputMultiplier
             ?? 1.0
         let softcapRaw = (dflash["selector_softcap_mode"] as? String)
             ?? (json["selector_softcap_mode"] as? String)
         let softcapMode: SelectorSoftcapMode = switch softcapRaw {
         case "before_correction": .beforeCorrection
         case "after_correction": .afterCorrection
+        case "none": .none
         default: softcapVal > 0 ? .beforeCorrection : .none
         }
 

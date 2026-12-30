@@ -12,8 +12,10 @@ public enum QWModelCapabilities {
     ) -> Set<QWKnobCapability> {
         let _ = weightFormat
         guard descriptor.role != .speculativeDrafter else { return [] }
+        let hasMZF = QWMZFPolicy.supportsAnyMZF(descriptor: descriptor)
         if case .recurrentLoop(_, let ink) = descriptor.executionTopology, ink != nil {
             var caps: Set<QWKnobCapability> = [.prefixCache, .kvQuantQ8, .kvQuantQ4, .lsa, .mtpAdaptive]
+            if hasMZF { caps.insert(.mzf) }
             if ink?.dspark != nil { caps.insert(.speculative) }
             if descriptor.vocab <= 393_216 && descriptor.hidden > 0 { caps.insert(.dflash) }
             if hasVisionWeights { caps.insert(.vision) }
@@ -21,6 +23,7 @@ public enum QWModelCapabilities {
         }
         if descriptor.wideResidualConfig != nil {
             var caps: Set<QWKnobCapability> = [.prefixCache, .kvQuantQ8, .kvQuantQ4, .speculative]
+            if hasMZF { caps.insert(.mzf) }
             if hasVisionWeights { caps.insert(.vision) }
             return caps
         }
@@ -32,6 +35,9 @@ public enum QWModelCapabilities {
             .lsa,
             .speculative,
         ]
+        if hasMZF {
+            caps.insert(.mzf)
+        }
         if descriptor.vocab <= 393_216 && descriptor.hidden > 0 {
             caps.insert(.dflash)
         }

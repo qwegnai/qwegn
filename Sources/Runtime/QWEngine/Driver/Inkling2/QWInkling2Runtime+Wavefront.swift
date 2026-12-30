@@ -46,14 +46,173 @@ extension QWInkling2Runtime {
         return nil
     }
 
-    private func isWavefrontEligible(_ req: QWGenerationRequest, slotCap: Int) -> Bool {
+    func sharedBatchModeSelector() -> QWBatchExecutionModeSelector {
+        if let existing = batchModeSelector { return existing }
+        let numE = descriptor.numExperts ?? 0
+        let topK = descriptor.expertsPerTok ?? 0
+        let headBytes: Double = {
+            switch weights.lmHeadStorage {
+            case .f16(let t), .bf16(let t): return Double(t.bytes)
+            case .q4g(let w): return Double(w.blocks.bytes)
+            }
+        }()
+        let loopPasses = max(1, ink2.loopNumPasses)
+        let loopedCount = max(0, ink2.loopCoreEnd - ink2.loopCoreStart)
+        let effectiveLayers = descriptor.numLayers + loopedCount * (loopPasses - 1)
+        var sharedBytes: Double = headBytes
+        var perExpBytes: Double = 0
+        var globalWeightedLayers: Double = 0
+        for (i, lw) in weights.layers.enumerated() {
+            let mult = (i >= ink2.loopCoreStart && i < ink2.loopCoreEnd) ? Double(loopPasses) : 1.0
+            let attnBytes = lw.qProjW.residentBytes + lw.kProjW.residentBytes + lw.vProjW.residentBytes
+                + lw.oProjW.residentBytes + lw.gateProjW.residentBytes
+                + lw.rProjW.residentBytes + lw.sinkProjW.residentBytes
+            let ctrlBytes: Int = lw.controllers.map { c in
+                c.attn.downW.residentBytes + c.attn.forgetGainW.residentBytes
+                    + c.k.downW.residentBytes + c.k.forgetGainW.residentBytes
+                    + c.v.downW.residentBytes + c.v.forgetGainW.residentBytes
+                    + c.mlp.downW.residentBytes + c.mlp.forgetGainW.residentBytes
+            } ?? 0
+            sharedBytes += Double(attnBytes + ctrlBytes + lw.routerGate.length) * mult
+            if numE > 0 {
+                let expBytes = lw.experts.gateUpBank.residentBytes + lw.experts.downBank.residentBytes
+                perExpBytes += (Double(expBytes) / Double(numE)) * mult
+            }
+            if !lw.isSliding { globalWeightedLayers += mult }
+        }
+        let kvBytesPerTok = globalWeightedLayers * Double(2 * descriptor.kvHeads * descriptor.headDim)
+            * (Double(kvMode.bitsPerElement) / 8.0)
+        let kind: QWBatchDrafterKind
+        let drafterBytes: Double
+        if activeMtpDrafts <= 0 {
+            kind = .none
+            drafterBytes = 0
+        } else if let df = dflash, dflashTapBuf != nil {
+            kind = .blockDiffusion
+            drafterBytes = Double(df.weightBytes)
+        } else if let ds = dspark {
+            kind = .dspark
+            drafterBytes = Double(ds.totalBytes)
+        } else {
+            kind = .none
+            drafterBytes = 0
+        }
+        let bw = hal.caps.measuredReadBWBps
+            ?? QWLSARooflineHardware.estimatedBandwidthBps(gpuCores: hal.caps.gpuCores)
+        let geom = QWBatchRooflineGeometry(
+            sharedTrunkBytes: sharedBytes,
+            numExperts: numE,
+            expertsPerTok: topK,
+            perExpertBytes: perExpBytes,
+            kvBytesPerToken: kvBytesPerTok,
+            drafterStepBytes: drafterBytes,
+            lmHeadBytes: headBytes,
+            vocabSize: ink2.unpaddedVocabSize,
+            numLayers: effectiveLayers,
+            dramBandwidthBps: bw,
+            drafterKind: kind,
+            maxDrafts: activeMtpDrafts
+        )
+        let created = QWBatchExecutionModeSelector(geometry: geom)
+        batchModeSelector = created
+        return created
+    }
+
+    /// Global-equivalent attended KV tokens (matches `kvBytesPerTok` summed across global visits only).
+    func effectiveLSAKVTokens(pos rawPos: Int) -> Int {
+        let pos = max(0, rawPos)
+        let numVisits = descriptor.executionPlan.count
+        guard pos > 0, numVisits > 0 else { return 0 }
+        let fullEff: Int
+        if let lsa = lsaOperator {
+            let thr = lsa.decodeSparseThreshold(kvBits: kvMode.bitsPerElement, sequenceLength: pos)
+            fullEff = pos >= thr ? min(pos, lsa.config.effectiveBudget(forSequenceLength: pos)) : pos
+        } else {
+            fullEff = pos
+        }
+        var sumEff = 0
+        var globalVisits = 0
+        for layer in descriptor.executionPlan {
+            if ink2.isSlidingLayer(layer) {
+                sumEff += min(pos, ink2.slidingWindowSize)
+            } else {
+                sumEff += fullEff
+                globalVisits += 1
+            }
+        }
+        return sumEff / max(1, globalVisits)
+    }
+
+    static func shouldPreferSequentialSpeculation(
+        activeMtpDrafts: Int,
+        request req: QWGenerationRequest,
+        effectiveMaxNew effNew: Int,
+        hasDFlash: Bool,
+        hasDSpark: Bool,
+        expectedWaveSize: Int = 2,
+        selector: QWBatchExecutionModeSelector? = nil,
+        effectiveKVTokens: Int? = nil,
+        mutateHysteresis: Bool = true
+    ) -> Bool {
+        guard activeMtpDrafts > 0, req.speculative.enabled, effNew >= 2, effNew <= 512,
+              !req.collectLogprobs, req.constraint == nil,
+              !(req.sampling.hasExplicitSeed && !req.sampling.isGreedy) else {
+            return false
+        }
+        let hasDSparkSpec = hasDSpark
+        guard hasDFlash || hasDSparkSpec else { return false }
+        guard let selector else { return expectedWaveSize < 2 }
+        let waveSize = max(2, expectedWaveSize)
+        let effKV = max(0, effectiveKVTokens ?? req.prompt.count)
+        return selector.selectMode(
+            slotIDs: Array(0..<waveSize),
+            packedDraftsPerSlot: Array(repeating: 0, count: waveSize),
+            isStochastic: !req.sampling.isGreedy || req.sampling.repetitionPenalty != 1.0,
+            supportsBatched: true,
+            supportsPacked: false,
+            supportsRoundRobin: true,
+            effectiveKVTokens: Array(repeating: effKV, count: waveSize),
+            mutateHysteresis: mutateHysteresis
+        ) == .speculativeRoundRobin
+    }
+
+    private func isWavefrontEligible(
+        _ req: QWGenerationRequest, slotCap: Int, expectedWaveSize: Int = 2,
+        committedStochasticBuckets: inout Set<Bool>
+    ) -> Bool {
         guard req.visualSpans.isEmpty, !req.prompt.isEmpty, req.maxNew > 0 else { return false }
         let effNew = min(req.maxNew, max(0, capacity - req.prompt.count))
         guard effNew > 0 else { return false }
         let maxPos = req.prompt.count + effNew
         if maxPos > slotCap { return false }
-        if let lsa = lsaOperator, maxPos > lsa.config.denseBypassThreshold { return false }
+        if let lsa = lsaOperator, maxPos > lsa.config.denseBypassThreshold(forSequenceLength: maxPos) { return false }
+        let isStoch = !req.sampling.isGreedy || req.sampling.repetitionPenalty != 1.0
+        let firstInBucket = committedStochasticBuckets.insert(isStoch).inserted
+        if Self.shouldPreferSequentialSpeculation(
+            activeMtpDrafts: activeMtpDrafts,
+            request: req,
+            effectiveMaxNew: effNew,
+            hasDFlash: dflash != nil && dflashTapBuf != nil,
+            hasDSpark: dspark != nil,
+            expectedWaveSize: expectedWaveSize,
+            selector: sharedBatchModeSelector(),
+            effectiveKVTokens: effectiveLSAKVTokens(pos: req.prompt.count),
+            mutateHysteresis: firstInBucket
+        ) {
+            return false
+        }
         return true
+    }
+
+    private func isWavefrontEligible(
+        _ req: QWGenerationRequest, slotCap: Int, expectedWaveSize: Int = 2,
+        mutateHysteresis: Bool = false
+    ) -> Bool {
+        var buckets: Set<Bool> = mutateHysteresis ? [] : [true, false]
+        return isWavefrontEligible(
+            req, slotCap: slotCap, expectedWaveSize: expectedWaveSize,
+            committedStochasticBuckets: &buckets
+        )
     }
 
     private func runSequentialJob(_ job: QWBatchScheduledJob) {
@@ -102,28 +261,34 @@ extension QWInkling2Runtime {
         for retainLen in retainTargets where retainLen > pos && retainLen < req.prompt.count {
             let startPos = pos
             let seg = Array(req.prompt[pos..<retainLen])
-            try forwardPass.forwardOnSlot(
-                slot: slot, tokens: seg, posOffset: startPos, runHeadRows: 0,
-                greedyHead: false, useLSA: false, profiler: prefillProfiler,
-                onPrefillProgress: { done, _ in req.onPrefillProgress?(startPos + done, req.prompt.count) }
-            )
+            _ = try withGPUTurn {
+                try forwardPass.forwardOnSlot(
+                    slot: slot, tokens: seg, posOffset: startPos, runHeadRows: 0,
+                    greedyHead: false, useLSA: false, profiler: prefillProfiler,
+                    onPrefillProgress: { done, _ in req.onPrefillProgress?(startPos + done, req.prompt.count) }
+                )
+            }
             pos = retainLen
             storePrefixSnapshot(slot: slot, tokens: Array(req.prompt.prefix(retainLen)),
                                 salt: req.cacheSalt, isBranchCheckpoint: true)
         }
         if let normRow = prefix.restoredExactFinalNorm {
-            try forwardPass.runHeadFromFinalNorm(
-                finalNormRow: normRow, greedyHead: canUseGreedyHead, profiler: prefillProfiler
-            )
+            try withGPUTurn {
+                try forwardPass.runHeadFromFinalNorm(
+                    finalNormRow: normRow, greedyHead: canUseGreedyHead, profiler: prefillProfiler
+                )
+            }
             req.onPrefillProgress?(pos, req.prompt.count)
         } else if pos < req.prompt.count {
             let startPos = pos
             let seg = Array(req.prompt[pos..<req.prompt.count])
-            let lastChunkRows = try forwardPass.forwardOnSlot(
-                slot: slot, tokens: seg, posOffset: startPos, runHeadRows: 1,
-                greedyHead: canUseGreedyHead, useLSA: false, profiler: prefillProfiler,
-                onPrefillProgress: { done, _ in req.onPrefillProgress?(startPos + done, req.prompt.count) }
-            )
+            let lastChunkRows = try withGPUTurn {
+                try forwardPass.forwardOnSlot(
+                    slot: slot, tokens: seg, posOffset: startPos, runHeadRows: 1,
+                    greedyHead: canUseGreedyHead, useLSA: false, profiler: prefillProfiler,
+                    onPrefillProgress: { done, _ in req.onPrefillProgress?(startPos + done, req.prompt.count) }
+                )
+            }
             pos = req.prompt.count
             if retainTargets.contains(pos) {
                 storePrefixSnapshot(
@@ -257,10 +422,16 @@ extension QWInkling2Runtime {
             let waveSlotCap = waveSlots.dropFirst().first?.capacity ?? waveSlots[0].capacity
             var eligible: [QWBatchScheduledJob] = []
             var sequential: [QWBatchScheduledJob] = []
+            let expectedWave = max(2, min(waveSlots.count, initialJobs.count))
+            // Advance hysteresis at most once per (isStochastic) bucket for this wave so identical jobs stay unified.
+            var committedStochasticBuckets: Set<Bool> = []
             for job in initialJobs {
                 if let err = validateWaveRequest(job.request) {
                     job.complete(.failure(err))
-                } else if isWavefrontEligible(job.request, slotCap: waveSlotCap) {
+                } else if isWavefrontEligible(
+                    job.request, slotCap: waveSlotCap, expectedWaveSize: expectedWave,
+                    committedStochasticBuckets: &committedStochasticBuckets
+                ) {
                     eligible.append(job)
                 } else {
                     sequential.append(job)
@@ -315,11 +486,12 @@ extension QWInkling2Runtime {
                 if !freeSlotIndices.isEmpty && !active.isEmpty {
                     let polled = pollPending(freeSlotIndices.count)
                     var delayed: [QWBatchScheduledJob] = []
+                    let polledWave = max(2, min(waveSlots.count, active.count + polled.count))
                     for job in polled {
                         if let err = validateWaveRequest(job.request) {
                             job.complete(.failure(err))
                         } else if !freeSlotIndices.isEmpty,
-                                  isWavefrontEligible(job.request, slotCap: waveSlotCap) {
+                                  isWavefrontEligible(job.request, slotCap: waveSlotCap, expectedWaveSize: polledWave) {
                             tryAdmit(job)
                         } else {
                             delayed.append(job)
@@ -341,12 +513,18 @@ extension QWInkling2Runtime {
                     let stepStart = clock.now
                     let useGreedy = active[0].canUseGreedyHead
                     do {
-                        try forwardPass.forwardOnSlot(
-                            slot: active[0].slot, tokens: [active[0].pendingToken],
-                            posOffset: active[0].pos, runHeadRows: 1,
-                            greedyHead: useGreedy, useLSA: false, profiler: decodeProfiler
-                        )
+                        _ = try withGPUTurn {
+                            try forwardPass.forwardOnSlot(
+                                slot: active[0].slot, tokens: [active[0].pendingToken],
+                                posOffset: active[0].pos, runHeadRows: 1,
+                                greedyHead: useGreedy, useLSA: false, profiler: decodeProfiler
+                            )
+                        }
                         let elapsedMs = elapsedSeconds(stepStart.duration(to: clock.now)) * 1000.0
+                        sharedBatchModeSelector().observeBatchStep(
+                            rows: active.count, isStochastic: !useGreedy, ms: elapsedMs,
+                            totalKVTokens: effectiveLSAKVTokens(pos: active[0].pos)
+                        )
                         active[0].pos += 1
                         consumeDecodedRow(
                             state: &active[0], row: 0, elapsedMs: elapsedMs, usedGreedyHead: useGreedy,
@@ -361,14 +539,21 @@ extension QWInkling2Runtime {
                     let allGreedy = active.allSatisfy(\.canUseGreedyHead)
                     let stepStart = clock.now
                     do {
-                        try forwardPass.forwardWavefrontStep(
-                            slots: active.map(\.slot),
-                            positions: active.map(\.pos),
-                            tokens: active.map(\.pendingToken),
-                            greedyHead: allGreedy,
-                            profiler: decodeProfiler
-                        )
+                        try withGPUTurn {
+                            try forwardPass.forwardWavefrontStep(
+                                slots: active.map(\.slot),
+                                positions: active.map(\.pos),
+                                tokens: active.map(\.pendingToken),
+                                greedyHead: allGreedy,
+                                profiler: decodeProfiler
+                            )
+                        }
                         let elapsedMs = elapsedSeconds(stepStart.duration(to: clock.now)) * 1000.0
+                        let totalKV = active.reduce(0) { $0 + effectiveLSAKVTokens(pos: $1.pos) }
+                        sharedBatchModeSelector().observeBatchStep(
+                            rows: active.count, isStochastic: !allGreedy, ms: elapsedMs,
+                            totalKVTokens: totalKV
+                        )
                         for b in 0..<active.count {
                             active[b].pos += 1
                             consumeDecodedRow(

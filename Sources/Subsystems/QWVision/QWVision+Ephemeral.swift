@@ -15,6 +15,8 @@ public protocol QWVisionBackend: Sendable {
     func prepareForPrompt(hasImages: Bool) throws
     /// Dynamically loads or unloads the vision tower weights in memory without restarting the LLM.
     func setVisionLoaded(_ loaded: Bool) throws
+    /// Releases transiently loaded vision weights while preserving non-resident on-demand availability.
+    func unloadTransient()
     /// True when vision tower weights are currently resident in memory.
     var isLoaded: Bool { get }
     /// True when vision tower weights are configured to stay resident across prompts.
@@ -30,6 +32,7 @@ public protocol QWVisionBackend: Sendable {
 extension QWVisionBackend {
     public func prepareForPrompt(hasImages: Bool) throws {}
     public func setVisionLoaded(_ loaded: Bool) throws {}
+    public func unloadTransient() {}
     public var isLoaded: Bool { true }
     public var keepResident: Bool { isLoaded }
     public var allowOnDemand: Bool { true }
@@ -49,9 +52,11 @@ extension QWVisionWeights {
             blockFloats += b.l1W.count + b.l1B.count
             blockFloats += b.l2W.count + b.l2B.count
         }
-        var topFloats: Int = posEmbed.count + patchW.count + patchB.count
-        topFloats += mergerGamma.count + mergerBeta.count
-        topFloats += fc1W.count + fc1B.count + fc2W.count + fc2B.count + invFreq.count
+        var topFloats: Int = posEmbed.count + patchW.count
+        topFloats += patchB.count + mergerGamma.count
+        topFloats += mergerBeta.count + invFreq.count
+        topFloats += fc1W.count + fc1B.count
+        topFloats += fc2W.count + fc2B.count
         return (blockFloats + topFloats) * MemoryLayout<Float>.stride
     }
 }
@@ -66,6 +71,19 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
     }
 
     public let source: Source
+    public let estimatedOnDemandBytes: UInt64
+    public let availableMemoryProvider: (@Sendable () -> Int?)?
+    public let osReserveBytes: UInt64
+    private static let onDemandScratchHeadroomBytes: UInt64 = 256 * 1_048_576
+    private static let minGuardedFootprintBytes: UInt64 = 128 * 1_048_576
+
+    /// Returns currently available memory via the injected provider (honoring explicit `nil`) or host admission.
+    public func currentAvailableMemoryBytes() -> Int? {
+        if let provider = availableMemoryProvider {
+            return provider()
+        }
+        return QWAdmission.reclaimableMemoryBytes()
+    }
     private let lock = NSLock()
     private let preferredHal: QWHal?
     private var resolvedConfig: QWVisionConfig
@@ -112,23 +130,35 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
         source: Source,
         keepResident: Bool = false,
         allowOnDemand: Bool = true,
-        hal: QWHal? = nil
+        hal: QWHal? = nil,
+        estimatedOnDemandBytes: UInt64? = nil,
+        availableMemoryProvider: (@Sendable () -> Int?)? = nil,
+        osReserveBytes: UInt64 = 8 * 1_073_741_824
     ) throws {
         self.source = source
         self.preferredHal = hal
+        self.availableMemoryProvider = availableMemoryProvider
+        self.osReserveBytes = osReserveBytes
         self.keepResidentFlag = keepResident
         self.allowOnDemandFlag = allowOnDemand
         switch source {
         case .pack(let packPath):
             let ck = try QWVisionCheckpoint(pack: packPath)
+            let estWeights = ck.estimatedWeightBytes
             try Self.validate(checkpoint: ck)
             self.resolvedConfig = ck.config
+            self.estimatedOnDemandBytes = estimatedOnDemandBytes
+                ?? (estWeights &+ Self.onDemandScratchHeadroomBytes)
         case .directory(let dir):
             let ck = try QWVisionCheckpoint(dir: dir)
+            let estWeights = ck.estimatedWeightBytes
             try Self.validate(checkpoint: ck)
             self.resolvedConfig = ck.config
+            self.estimatedOnDemandBytes = estimatedOnDemandBytes
+                ?? (estWeights &+ Self.onDemandScratchHeadroomBytes)
         case .custom:
             self.resolvedConfig = .qwen3VLReference
+            self.estimatedOnDemandBytes = estimatedOnDemandBytes ?? 0
         }
         if keepResident {
             try loadResidentLocked()
@@ -140,24 +170,47 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
         modelPath: String,
         keepResident: Bool = false,
         allowOnDemand: Bool = true,
-        hal: QWHal? = nil
+        hal: QWHal? = nil,
+        estimatedOnDemandBytes: UInt64? = nil,
+        availableMemoryProvider: (@Sendable () -> Int?)? = nil,
+        osReserveBytes: UInt64 = 8 * 1_073_741_824
     ) throws {
         let url = URL(fileURLWithPath: modelPath)
         let root = QWModelRoot(url: url)
         switch root.kind {
         case .qwp1:
-            try self.init(source: .pack(root.weights.path), keepResident: keepResident, allowOnDemand: allowOnDemand, hal: hal)
+            try self.init(
+                source: .pack(root.weights.path),
+                keepResident: keepResident, allowOnDemand: allowOnDemand, hal: hal,
+                estimatedOnDemandBytes: estimatedOnDemandBytes,
+                availableMemoryProvider: availableMemoryProvider, osReserveBytes: osReserveBytes
+            )
         case .safetensorsSingle, .safetensorsSharded:
             let dir = root.weights.hasDirectoryPath
                 ? root.weights.path
                 : root.weights.deletingLastPathComponent().path
-            try self.init(source: .directory(dir), keepResident: keepResident, allowOnDemand: allowOnDemand, hal: hal)
+            try self.init(
+                source: .directory(dir),
+                keepResident: keepResident, allowOnDemand: allowOnDemand, hal: hal,
+                estimatedOnDemandBytes: estimatedOnDemandBytes,
+                availableMemoryProvider: availableMemoryProvider, osReserveBytes: osReserveBytes
+            )
         case .coreAIModel, nil:
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: modelPath, isDirectory: &isDir), isDir.boolValue {
-                try self.init(source: .directory(modelPath), keepResident: keepResident, allowOnDemand: allowOnDemand, hal: hal)
+                try self.init(
+                    source: .directory(modelPath),
+                    keepResident: keepResident, allowOnDemand: allowOnDemand, hal: hal,
+                    estimatedOnDemandBytes: estimatedOnDemandBytes,
+                    availableMemoryProvider: availableMemoryProvider, osReserveBytes: osReserveBytes
+                )
             } else {
-                try self.init(source: .pack(modelPath), keepResident: keepResident, allowOnDemand: allowOnDemand, hal: hal)
+                try self.init(
+                    source: .pack(modelPath),
+                    keepResident: keepResident, allowOnDemand: allowOnDemand, hal: hal,
+                    estimatedOnDemandBytes: estimatedOnDemandBytes,
+                    availableMemoryProvider: availableMemoryProvider, osReserveBytes: osReserveBytes
+                )
             }
         }
     }
@@ -304,6 +357,18 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
         if metalBackend != nil || residentWeights != nil || fallbackRef != nil {
             return
         }
+        if !keepResidentFlag && estimatedOnDemandBytes >= Self.minGuardedFootprintBytes {
+            if let rawAvail = currentAvailableMemoryBytes() {
+                let avail = UInt64(max(0, rawAvail))
+                let required = estimatedOnDemandBytes &+ osReserveBytes
+                if avail < required {
+                    throw QWVisionError.insufficientMemoryForOnDemandVision(
+                        requiredBytes: required,
+                        availableBytes: avail
+                    )
+                }
+            }
+        }
         let forceCPU = ProcessInfo.processInfo.environment["QWG_VISION_CPU"] == "1"
         let canTryMetal = !forceCPU && Self.shouldUseMetal(hal: preferredHal)
         switch source {
@@ -362,6 +427,14 @@ public final class QWVisionOnDemandBackend: QWVisionBackend, @unchecked Sendable
             } else {
                 metalBackend?.releaseScratch()
             }
+        }
+    }
+
+    /// Releases transiently loaded vision weights when resident pinning (`keepResident`) is off.
+    public func unloadTransient() {
+        lock.withLock {
+            guard !keepResidentFlag else { return }
+            unloadLocked()
         }
     }
 

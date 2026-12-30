@@ -169,17 +169,17 @@ extension FNGPULayerPasses {
             let rGate = view(c.gateF, byteOffset: b * NH * D * 4, count: NH * D, dtype: .f32)
             let cosP = view(c.cos, byteOffset: pos * ROT * 4, count: ROT, dtype: .f32)
             let sinP = view(c.sin, byteOffset: pos * ROT * 4, count: ROT, dtype: .f32)
-            let idxKView: QWTensorValue? = hasQSA ? view(c.indexK, byteOffset: pos * ID * 2, count: ID, dtype: .f16) : nil
             let kv = c.kvViews(pos: pos, count: 1, kvHeads: NKV, headDim: D)
-            try QWQSAEncoders.encodeAttnPrepF32(enc, hal: hal, src: rSrc, qNorm: a.qNorm, kNorm: a.kNorm, cos: cosP, sin: sinP,
-                                           q: rQ, k: kv.k, v: kv.v,
-                                           gate: rGate, rows: 1, heads: NH, kvHeads: NKV, rowStride: a.bankRows,
-                                           idxK: needSelect ? nil : idxKView, ikOff: hasQSA ? a.ikOff : 0,
-                                           kvMode: c.kvMode, kMeta: kv.kMeta, vMeta: kv.vMeta)
-            if needSelect, let iqNorm = a.iqNorm, let idxK = idxKView {
+            try QWQSAEncoders.encodeStateAttnPrepF32(
+                enc, hal: hal, state: c, src: rSrc, qNorm: a.qNorm, kNorm: a.kNorm, cos: cosP, sin: sinP,
+                q: rQ, k: kv.k, v: kv.v, gate: rGate, rows: 1, pos0: pos, heads: NH, kvHeads: NKV,
+                rowStride: a.bankRows, writeIdxK: hasQSA && !needSelect, rawIkOff: hasQSA ? a.ikOff : 0,
+                kMeta: kv.kMeta, vMeta: kv.vMeta)
+            if needSelect, let iqNorm = a.iqNorm {
                 let rIdxQ = view(c.idxQ, byteOffset: b * NI * ID * 4, count: NI * ID, dtype: .f32)
-                try QWQSAEncoders.encodeIndexPrep(enc, hal: hal, src: rSrc, iqNorm: iqNorm, cos: cosP, sin: sinP, idxQ: rIdxQ,
-                                             idxK: idxK, rows: 1, rowStride: a.bankRows, iqOff: a.iqOff, ikOff: a.ikOff)
+                try QWQSAEncoders.encodeStateIndexPrep(
+                    enc, hal: hal, state: c, src: rSrc, iqNorm: iqNorm, cos: cosP, sin: sinP,
+                    idxQ: rIdxQ, rows: 1, pos0: pos, rowStride: a.bankRows, iqOff: a.iqOff, ikOff: a.ikOff)
             }
         }
         barrier(enc)
@@ -189,15 +189,18 @@ extension FNGPULayerPasses {
                 guard (pos + 1) % a.compress == 0 else { continue }
                 c.selectPartition(slot: activeSlots[b], totalSlots: totalSlots, mixer: a)
                 let blk = (pos + 1) / a.compress - 1
-                try QWQSAEncoders.encodeIndexPool(enc, hal: hal,
-                                             idxK: view(c.indexK, byteOffset: blk * a.compress * ID * 2, count: a.compress * ID, dtype: .f16),
-                                             ikNorm: ikNorm,
-                                             bcos: view(c.bcos, byteOffset: blk * ROT * 4, count: ROT, dtype: .f32),
-                                             bsin: view(c.bsin, byteOffset: blk * ROT * 4, count: ROT, dtype: .f32),
-                                             pooled: view(c.pooled, byteOffset: blk * ID * 2, count: ID, dtype: .f16),
-                                             blocks: 1, compress: a.compress)
+                try QWQSAEncoders.encodeStateIndexPool(
+                    enc, hal: hal, state: c, ikNorm: ikNorm,
+                    startBlock: blk, blocks: 1, compress: a.compress, rotaryDim: ROT)
             }
             if anySelect { barrier(enc) }
+        }
+        if hasQSA && c.mzfMode.usesFMSA2 {
+            for b in 0..<B {
+                c.selectPartition(slot: activeSlots[b], totalSlots: totalSlots, mixer: a)
+                try QWQSAEncoders.encodeStateUpdateMultipoles(
+                    enc, hal: hal, state: c, kvHeads: NKV, pos0: positions[b], count: 1)
+            }
         }
         if anySelect {
             let maxBlocks = max(1, c.qsaScores.shape.elementCount / max(1, c.rows))
@@ -212,9 +215,11 @@ extension FNGPULayerPasses {
                     ? view(c.qsaTopKPartScores, byteOffset: b * 4096 * 4, count: 4096, dtype: .i32) : nil
                 let rPartI: QWTensorValue? = b < min(c.rows, 8)
                     ? view(c.qsaTopKPartIdx, byteOffset: b * 4096 * 4, count: 4096, dtype: .i32) : nil
-                try QWQSAEncoders.encodeQSASelect(enc, hal: hal, idxQ: rIdxQ, pooled: c.pooled, list: rList, rows: 1,
-                                             blockTopK: a.blockTopK, pos0: pos, scores: rScores,
-                                             partScores: rPartS, partIdx: rPartI)
+                try QWQSAEncoders.encodeQSASelect(
+                    enc, hal: hal, idxQ: rIdxQ, pooled: c.pooled, list: rList, rows: 1,
+                    blockTopK: a.blockTopK, pos0: pos, scores: rScores,
+                    partScores: rPartS, partIdx: rPartI,
+                    mzfMode: c.mzfMode, polarRmsByteOff: c.pooledPolarRmsByteOff)
             }
             barrier(enc)
         }
@@ -231,11 +236,13 @@ extension FNGPULayerPasses {
             let rPartML: QWTensorValue? = b < min(c.rows, 8)
                 ? view(c.splitPartML, byteOffset: b * NH * c.maxSplits * 2 * 4, count: NH * c.maxSplits * 2, dtype: .f32)
                 : nil
-            try QWQSAEncoders.encodeAttnSparseGatedF32(enc, hal: hal, q: rQ, k: c.k, v: c.v, gate: rGate, list: rList,
-                                                  out: rAttn, rows: 1, heads: NH, kvHeads: NKV, pos0: pos,
-                                                  kvMode: c.kvMode, kMeta: c.kMeta, vMeta: c.vMeta,
-                                                  splitPartO: rPartO, splitPartML: rPartML,
-                                                  maxSplits: c.maxSplits)
+            try QWQSAEncoders.encodeAttnSparseGatedF32(
+                enc, hal: hal, q: rQ, k: c.k, v: c.v, gate: rGate, list: rList,
+                out: rAttn, rows: 1, heads: NH, kvHeads: NKV, pos0: pos,
+                kvMode: c.kvMode, kMeta: c.kMeta, vMeta: c.vMeta,
+                splitPartO: rPartO, splitPartML: rPartML,
+                maxSplits: c.maxSplits, blockTopK: a.blockTopK, compress: a.compress,
+                multipoleState: c.multipoleState)
         }
         barrier(enc)
         try QWGemm.encodeHQ4F32V4(enc, hal: hal, weight: a.oProj, x: c.attnOut, y: out, rows: B)

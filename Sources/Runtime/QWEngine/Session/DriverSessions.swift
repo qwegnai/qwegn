@@ -17,6 +17,25 @@ import QWMTP
 import QWQuant
 
 extension QWEngineDriver {
+    var denseVerifyMaxPairRows: Int {
+        guard let lw = layersW.first else {
+            return QWGemm.denseVerifySinglePassRows(caps: hal.caps, weight: nil)
+        }
+        let trunkWeight: QWWeightView
+        if let gdn = lw.gdn {
+            trunkWeight = gdn.inProj
+        } else if let attn = lw.attn {
+            trunkWeight = attn.qkvProj
+        } else if let hca = lw.hca, let fused = hca.wFusedIn {
+            trunkWeight = fused
+        } else if let shortConv = lw.shortConv {
+            trunkWeight = shortConv.inProj
+        } else {
+            trunkWeight = lw.down
+        }
+        return QWGemm.denseVerifySinglePassRows(caps: hal.caps, weight: trunkWeight)
+    }
+
     public func makeSession(promptTokens: Int) throws -> QWEngineSession {
         if standardState == nil {
             throw QWEngineDriverError.state("runtime manages sessions via generate(request:)")
@@ -97,6 +116,14 @@ extension QWEngineDriver {
                     draftVocab: df.effectiveDraftVocab(fullVocab: geometry.vocab)
                 )
             }
+            let headMaxRows = headStorage.singlePassMaxRows(vocab: geometry.vocab)
+            let trunkSinglePass16 = denseVerifyMaxPairRows >= 16
+                && layersW.first.map { !QWMTPBatchedMLP.usesQ4GMKernel($0.down) } ?? false
+            let isFlatDense16 = hal.caps.isMetal4TensorCapable
+                && geometry.numExperts <= 1
+                && trunkSinglePass16
+                && headMaxRows >= 16
+                && (attnDecode == nil || attnDecode!.supportsVerifyNAX)
             let s = QWEngineSession(kv: h, mtpKV: mtpH, rec: slot.rec, ring: slot.ring,
                                     recSlab: slot.recSlab, ringSlab: slot.ringSlab,
                                     trunkHidden: slot.trunkHidden, dflashSlot: slot.dflashSlot,
@@ -107,7 +134,11 @@ extension QWEngineDriver {
                                     isSparseMoE: geometry.numExperts > 1,
                                     geometry: geometry,
                                     drafterWeightBytes: drafterBytes,
-                                    flatNAXTile16: hal.caps.isMetal4TensorCapable && geometry.numExperts <= 1)
+                                    flatNAXTile16: isFlatDense16,
+                                    denseMaxPairRows: denseVerifyMaxPairRows,
+                                    headBits: headStorage.bitsPerWeight,
+                                    headMaxPairRows: headMaxRows)
+            s.rank1AdapterScale = activeRank1AdapterScale
             s.attnKVViews = try kvCache.layerViewsAll(h, layers: attnLayers)
             if let mtpCache, let mtpH {
                 s.mtpKVViews = [try mtpCache.layerViews(mtpH, layer: 0)]
@@ -148,6 +179,7 @@ extension QWEngineDriver {
         session.mlaIndexerStash = nil
         session.mlaLiveStash = nil
         session.mlaBatchState = nil
+        session.lsaBatchState = nil
         session.engramState.reset()
         if let cb = session.lastCommitCB {
             cb.waitUntilCompleted()
@@ -198,9 +230,14 @@ extension QWEngineDriver {
         guard !syncCommitFailure(for: session, cb: cb) else {
             throw commitFailureError(for: session, cb: cb, context: "commit GPU failure before snapshotSession")
         }
+        let sparseState = captureMLAIndexerState(session)
+        if session.position > 0, activeSparseIndexerStateBytes(position: session.position) > 0, sparseState == nil {
+            throw QWEngineDriverError.state(
+                "Cannot snapshot session: missing sparse indexer state at position \(session.position)")
+        }
         return try QWEngineSessionState.snapshot(
             session, cache: kvCache, mtpCache: mtpCache,
-            sparseStateData: captureMLAIndexerState(session))
+            sparseStateData: sparseState)
     }
 
     /// Roll back session state to an exact snapshot (destructive rewind).
@@ -226,6 +263,8 @@ extension QWEngineDriver {
         } else {
             session.engramState.truncate(to: snapshot.position)
         }
+        session.lsaWasSparseDecode = false
+        session.lsaWasSparseVerifyMask = 0
         session.tokenRecycler.reset()
         session.suffixCopyIndex.reset()
         if !session.tokenHistory.isEmpty {
@@ -248,9 +287,14 @@ extension QWEngineDriver {
         guard !syncCommitFailure(for: session, cb: cb) else {
             throw commitFailureError(for: session, cb: cb, context: "commit GPU failure before captureSharedPrefix")
         }
+        let sparseState = captureMLAIndexerState(session)
+        if session.position > 0, activeSparseIndexerStateBytes(position: session.position) > 0, sparseState == nil {
+            throw QWEngineDriverError.state(
+                "Cannot capture shared prefix: missing sparse indexer state at position \(session.position)")
+        }
         return try QWEngineSessionState.captureSharedPrefix(session, cache: kvCache,
                                                            mtpCache: mtpCache, maxBytes: maxBytes,
-                                                           mlaIndexerData: captureMLAIndexerState(session))
+                                                           mlaIndexerData: sparseState)
     }
 
     private static let qhmsMagic: UInt32 = 0x534D_4851 // "QHMS"
@@ -340,46 +384,51 @@ extension QWEngineDriver {
     /// out and adoption writes them back; the session's GPU work must be done.
     func captureMLAIndexerState(_ session: QWEngineSession) -> Data? {
         if hcaOperator != nil || engramRuntime != nil {
+            if let mla = mlaOperator,
+               session.mlaBatchState != nil || (mla.stateOwner !== session && session.mlaLiveStash != nil) {
+                do { try claimMLAIndexerState(session) } catch { return nil }
+            } else if lsaOperator != nil, session.lsaBatchState != nil {
+                do { try claimMLAIndexerState(session) } catch { return nil }
+            }
             let owner = hcaOperator?.stateOwner ?? mlaOperator?.stateOwner ?? lsaOperator?.stateOwner ?? mbsaOperator?.stateOwner
             if owner !== session {
                 if let stash = session.mlaIndexerStash, stash.position == session.position {
                     return stash.data
                 }
-                if hcaOperator == nil, mlaOperator != nil,
-                   session.mlaBatchState != nil || session.mlaLiveStash != nil {
-                    do { try claimMLAIndexerState(session) } catch { return nil }
-                } else {
-                    return nil
-                }
-            } else if hcaOperator == nil, mlaOperator != nil, session.mlaBatchState != nil {
-                do { try claimMLAIndexerState(session) } catch { return nil }
+                return nil
             }
             return captureLiveCompositeState(position: session.position, engramState: session.engramState)
         }
         if let mla = mlaOperator {
-            if let batchState = session.mlaBatchState {
-                if mla.isDecoupledDSA {
-                    return mla.captureLiveSessionStash(
-                        from: batchState, trunkPosition: session.position,
-                        mtpLayerIndex: mlaMTPLayerIndex ?? -1, mtpPosition: 0)
-                }
-                try? claimMLAIndexerState(session)
-                return mla.captureIndexerState(position: session.position)
+            if session.mlaBatchState != nil || (mla.stateOwner !== session && session.mlaLiveStash != nil) {
+                do { try claimMLAIndexerState(session) } catch { return nil }
             }
-            if mla.stateOwner !== session, let stash = session.mlaIndexerStash, stash.position == session.position {
-                return stash.data
+            if mla.stateOwner !== session {
+                if let stash = session.mlaIndexerStash, stash.position == session.position {
+                    return stash.data
+                }
+                return nil
             }
             return mla.captureIndexerState(position: session.position)
         }
         if let lsa = lsaOperator {
-            if lsa.stateOwner !== session, let stash = session.mlaIndexerStash, stash.position == session.position {
-                return stash.data
+            if let batchState = session.lsaBatchState {
+                return lsa.captureIndexerState(from: batchState, position: session.position)
+            }
+            if lsa.stateOwner !== session {
+                if let stash = session.mlaIndexerStash, stash.position == session.position {
+                    return stash.data
+                }
+                return nil
             }
             return lsa.captureIndexerState(position: session.position)
         }
         if let mbsa = mbsaOperator {
-            if mbsa.stateOwner !== session, let stash = session.mlaIndexerStash, stash.position == session.position {
-                return stash.data
+            if mbsa.stateOwner !== session {
+                if let stash = session.mlaIndexerStash, stash.position == session.position {
+                    return stash.data
+                }
+                return nil
             }
             return mbsa.captureIndexerState(position: session.position)
         }
@@ -481,17 +530,60 @@ extension QWEngineDriver {
     /// flight lock, before encoding any of the session's MLA/LSA/HCA work.
     func claimMLAIndexerState(_ session: QWEngineSession, restoring: Bool = true) throws {
         if let hca = hcaOperator {
+            let mlaNeedsBatchReclaim = mlaOperator != nil
+                && (session.mlaBatchState != nil || (mlaOperator!.stateOwner !== session && session.mlaLiveStash != nil))
             let needsClaim = (hca.stateOwner !== session)
                 || (mlaOperator != nil && mlaOperator!.stateOwner !== session)
+                || mlaNeedsBatchReclaim
                 || (lsaOperator != nil && lsaOperator!.stateOwner !== session)
                 || (mbsaOperator != nil && mbsaOperator!.stateOwner !== session)
             guard needsClaim else { return }
+            let mtpLayer = mlaMTPLayerIndex
+            if hca.stateOwner === session, mlaNeedsBatchReclaim, let mla = mlaOperator {
+                if let batchState = session.mlaBatchState {
+                    let mtpPos = session.roundRecord.mtpPhysicalRows
+                    let liveData = mla.captureLiveSessionStash(
+                        from: batchState, trunkPosition: session.position,
+                        mtpLayerIndex: mtpLayer, mtpPosition: mtpPos)
+                    session.mlaBatchState = nil
+                    mla.stateOwner = session
+                    session.mlaLiveStash = nil
+                    guard !restoring || session.position <= 0 || mla.restoreLiveSessionStash(
+                        liveData, trunkPosition: session.position,
+                        mtpLayerIndex: mtpLayer, mtpPosition: mtpPos) else {
+                        session.stateFailed = true
+                        throw QWEngineDriverError.state("failed to reclaim MLA batch session state")
+                    }
+                    return
+                }
+                if let live = session.mlaLiveStash, live.trunkPosition == session.position {
+                    session.mlaLiveStash = nil
+                    mla.stateOwner = session
+                    guard !restoring || session.position <= 0 || mla.restoreLiveSessionStash(
+                        live.data, trunkPosition: live.trunkPosition,
+                        mtpLayerIndex: mtpLayer, mtpPosition: live.mtpPosition) else {
+                        session.stateFailed = true
+                        throw QWEngineDriverError.state("failed to restore MLA live session stash")
+                    }
+                    return
+                }
+            }
             if let prev = (hca.stateOwner ?? mlaOperator?.stateOwner ?? lsaOperator?.stateOwner ?? mbsaOperator?.stateOwner) as? QWEngineSession,
-               !prev.sessionFinished, prev.position > 0 {
+               prev !== session, !prev.sessionFinished, prev.position > 0 {
                 let prevCB = prev.lastCommitCB
                 prevCB?.waitUntilCompleted()
                 prev.lastCommitCB = nil
                 if !syncCommitFailure(for: prev, cb: prevCB) {
+                    if let mla = mlaOperator, let prevBatch = prev.mlaBatchState {
+                        let prevMtpPos = prev.roundRecord.mtpPhysicalRows
+                        let liveData = mla.captureLiveSessionStash(
+                            from: prevBatch, trunkPosition: prev.position,
+                            mtpLayerIndex: mtpLayer, mtpPosition: prevMtpPos)
+                        _ = mla.restoreLiveSessionStash(
+                            liveData, trunkPosition: prev.position,
+                            mtpLayerIndex: mtpLayer, mtpPosition: prevMtpPos)
+                        prev.mlaBatchState = nil
+                    }
                     prev.mlaIndexerStash = (
                         captureLiveCompositeState(position: prev.position, engramState: prev.engramState),
                         prev.position
@@ -504,8 +596,12 @@ extension QWEngineDriver {
             mlaOperator?.stateOwner = session
             lsaOperator?.stateOwner = session
             mbsaOperator?.stateOwner = session
-            defer { session.mlaIndexerStash = nil }
+            defer {
+                session.mlaIndexerStash = nil
+                session.mlaLiveStash = nil
+            }
             guard restoring, session.position > 0 else {
+                session.mlaBatchState = nil
                 mlaOperator?.truncatePosition(session.position)
                 lsaOperator?.truncatePosition(session.position)
                 hca.truncatePosition(session.position)
@@ -517,9 +613,28 @@ extension QWEngineDriver {
                 session.stateFailed = true
                 throw QWEngineDriverError.state("HCA state was not stashed at the session position")
             }
-            if let mla = mlaOperator, !mla.restoreIndexerState(parts.sub, position: stash.position) {
-                session.stateFailed = true
-                throw QWEngineDriverError.state("MLA indexer state was not stashed inside composite frame")
+            if let mla = mlaOperator {
+                if let batchState = session.mlaBatchState {
+                    let mtpPos = session.roundRecord.mtpPhysicalRows
+                    let liveData = mla.captureLiveSessionStash(
+                        from: batchState, trunkPosition: session.position,
+                        mtpLayerIndex: mtpLayer, mtpPosition: mtpPos)
+                    session.mlaBatchState = nil
+                    guard mla.restoreLiveSessionStash(
+                        liveData, trunkPosition: session.position,
+                        mtpLayerIndex: mtpLayer, mtpPosition: mtpPos) else {
+                        session.stateFailed = true
+                        throw QWEngineDriverError.state("failed to reclaim MLA batch session state")
+                    }
+                } else if let live = session.mlaLiveStash, live.trunkPosition == session.position,
+                          mla.restoreLiveSessionStash(
+                              live.data, trunkPosition: live.trunkPosition,
+                              mtpLayerIndex: mtpLayer, mtpPosition: live.mtpPosition) {
+                    // Restored from live session stash.
+                } else if !mla.restoreIndexerState(parts.sub, position: stash.position) {
+                    session.stateFailed = true
+                    throw QWEngineDriverError.state("MLA indexer state was not stashed inside composite frame")
+                }
             }
             if let lsa = lsaOperator, !lsa.restoreIndexerState(parts.sub, position: stash.position) {
                 session.stateFailed = true
@@ -592,25 +707,38 @@ extension QWEngineDriver {
         } else if let lsa = lsaOperator {
             guard lsa.stateOwner !== session else { return }
             if let prev = lsa.stateOwner as? QWEngineSession,
-               !prev.sessionFinished, !prev.batchedDecodeTouched, prev.position > 0 {
+               !prev.sessionFinished, prev.position > 0, prev.lsaBatchState == nil {
                 let prevCB = prev.lastCommitCB
                 prevCB?.waitUntilCompleted()
                 prev.lastCommitCB = nil
                 if !syncCommitFailure(for: prev, cb: prevCB) {
-                    prev.mlaIndexerStash = (lsa.captureIndexerState(position: prev.position), prev.position)
+                    prev.mlaIndexerStash = (lsa.captureIndexerState(position: prev.position, forceFull: true), prev.position)
                 } else {
                     prev.mlaIndexerStash = nil
                 }
             }
             lsa.stateOwner = session
             defer { session.mlaIndexerStash = nil }
-            if session.batchedDecodeTouched && session.position < lsaConfig.denseBypassThreshold {
-                lsa.stateOwner = nil
+            guard restoring, session.position > 0 else {
+                session.lsaBatchState = nil
+                lsa.truncatePosition(session.position)
                 return
             }
-            guard restoring, session.position > 0 else { return }
-            guard let stash = session.mlaIndexerStash, stash.position == session.position,
-                  lsa.restoreIndexerState(stash.data, position: stash.position) else {
+            if let batchState = session.lsaBatchState {
+                let fullData = lsa.captureIndexerState(from: batchState, position: session.position)
+                session.lsaBatchState = nil
+                guard lsa.restoreIndexerState(fullData, position: session.position) else {
+                    session.stateFailed = true
+                    throw QWEngineDriverError.state("failed to reclaim LSA batch session state")
+                }
+                return
+            }
+            guard let stash = session.mlaIndexerStash, stash.position == session.position else {
+                session.stateFailed = true
+                throw QWEngineDriverError.state("LSA indexer state was not stashed at the session position")
+            }
+            let subData = Self.unpackCompositeSparseState(stash.data)?.sub ?? stash.data
+            guard lsa.restoreIndexerState(subData, position: stash.position) else {
                 session.stateFailed = true
                 throw QWEngineDriverError.state("LSA indexer state was not stashed at the session position")
             }

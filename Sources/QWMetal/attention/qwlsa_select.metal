@@ -1,6 +1,7 @@
 // qwlsa_select.metal — Hierarchical and parallel 4-stage LSA block selection kernels.
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include "../include/qw_mzf_polar.metalh"
 using namespace metal;
 
 static inline uint lsa_float_to_sortable_u32(float x) {
@@ -56,6 +57,40 @@ static inline float lsa_dot_q_half(threadgroup const float* qShared,
     return dot;
 }
 
+METAL_FUNC float lsa_dot_q_pool(threadgroup const float* qShared,
+                                device const void* pooled,
+                                uint64_t polarRmsOff,
+                                uint poolIdx,
+                                uint dLim,
+                                uint rawDim) {
+    if (polarRmsOff == 0ul) {
+        return lsa_dot_q_half(qShared, (device const half*)pooled + uint64_t(poolIdx) * rawDim, dLim, rawDim);
+    }
+    device const uchar* base = (device const uchar*)pooled;
+    const float rms = float(((device const half*)(base + polarRmsOff))[poolIdx]);
+    if ((dLim & 3u) == 0u && (rawDim & 3u) == 0u) {
+        device const ushort* rowU16 = (device const ushort*)(base + uint64_t(poolIdx) * (rawDim >> 1u));
+        threadgroup const float4* q4 = (threadgroup const float4*)qShared;
+        float dotAcc = 0.0f;
+        for (uint d4 = 0u; d4 < (dLim >> 2u); d4++) {
+            const ushort p4 = rowU16[d4];
+            const float4 kv = float4(float(kGaussianLM4[(p4 >>  0u) & 0xFu]),
+                                     float(kGaussianLM4[(p4 >>  4u) & 0xFu]),
+                                     float(kGaussianLM4[(p4 >>  8u) & 0xFu]),
+                                     float(kGaussianLM4[(p4 >> 12u) & 0xFu]));
+            dotAcc += dot(q4[d4], kv);
+        }
+        return dotAcc * rms;
+    }
+    float dotAcc = 0.0f;
+    for (uint d = 0u; d < dLim; d++) {
+        const uchar b = base[uint64_t(poolIdx) * (rawDim >> 1u) + (d >> 1u)];
+        const uint nib = ((d & 1u) == 0u) ? (b & 0xFu) : (b >> 4u);
+        dotAcc = fma(qShared[d], float(kGaussianLM4[nib]), dotAcc);
+    }
+    return dotAcc * rms;
+}
+
 // Single-TG hierarchical LSA block selector (sink block 0 + top-k middle + local window).
 // Shared with `qwg_lsa_select_finalize` fallback for bit-exact parity.
 static inline void lsa_select_blocks_body(device const half*   qIdx,
@@ -91,9 +126,11 @@ static inline void lsa_select_blocks_body(device const half*   qIdx,
 
     const uint sg = tid >> 5u;
     const uint lane = tid & 31u;
-    const uint dLim = min(indexDim, 128u);
+    const uint64_t polarRmsOff = uint64_t(indexDim >> 9u) << 6u;
+    const uint rawDim = indexDim & 0x1FFu;
+    const uint dLim = min(rawDim, 128u);
     if (tid < dLim) {
-        qShared[tid] = float(qIdx[uint64_t(qRow) * indexDim + tid]);
+        qShared[tid] = float(qIdx[uint64_t(qRow) * rawDim + tid]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -113,7 +150,7 @@ static inline void lsa_select_blocks_body(device const half*   qIdx,
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint b = tid; b < numBuckets; b += 256u) {
-            const float dot = lsa_dot_q_half(qShared, centroids + uint64_t(b) * indexDim, dLim, indexDim);
+            const float dot = lsa_dot_q_half(qShared, centroids + uint64_t(b) * rawDim, dLim, rawDim);
             const uint u = lsa_float_to_sortable_u32(dot);
             atomic_fetch_add_explicit((threadgroup atomic_uint*)&hist[(u >> 24u) & 0xFFu], 1u, memory_order_relaxed);
         }
@@ -127,7 +164,7 @@ static inline void lsa_select_blocks_body(device const half*   qIdx,
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint b = tid; b < numBuckets; b += 256u) {
-            const float dot = lsa_dot_q_half(qShared, centroids + uint64_t(b) * indexDim, dLim, indexDim);
+            const float dot = lsa_dot_q_half(qShared, centroids + uint64_t(b) * rawDim, dLim, rawDim);
             const uint u = lsa_float_to_sortable_u32(dot);
             if ((u & 0xFF000000u) == topByte) {
                 atomic_fetch_add_explicit((threadgroup atomic_uint*)&hist[(u >> 16u) & 0xFFu], 1u, memory_order_relaxed);
@@ -150,7 +187,7 @@ static inline void lsa_select_blocks_body(device const half*   qIdx,
         }
 
         for (uint b = tid; b < numBuckets; b += 256u) {
-            const float cDot = lsa_dot_q_half(qShared, centroids + uint64_t(b) * indexDim, dLim, indexDim);
+            const float cDot = lsa_dot_q_half(qShared, centroids + uint64_t(b) * rawDim, dLim, rawDim);
             if (cDot >= centroidThresh) {
                 const uint baseBlk = (b >> 6u) * 128u;
                 const uint memBits = as_type<uint>(bucketMembers[b]);
@@ -158,7 +195,7 @@ static inline void lsa_select_blocks_body(device const half*   qIdx,
                 for (uint k = 0u; k < nMem; k++) {
                     const uint m = baseBlk + ((memBits >> (k << 3u)) & 0xFFu);
                     if (m >= 1u && m < middleEnd) {
-                        const float kDot = lsa_dot_q_half(qShared, pooledKeys + uint64_t(m) * indexDim, dLim, indexDim);
+                        const float kDot = lsa_dot_q_pool(qShared, pooledKeys, polarRmsOff, m, dLim, rawDim);
                         const uint su = lsa_float_to_sortable_u32(kDot);
                         if (useSram) tgScores[m - 1u] = su;
                         else atomic_store_explicit(&rowScores[m - 1u], su, memory_order_relaxed);
@@ -167,14 +204,14 @@ static inline void lsa_select_blocks_body(device const half*   qIdx,
             }
         }
         for (uint m = max(1u, numClusters * 128u) + tid; m < middleEnd; m += 256u) {
-            const float kDot = lsa_dot_q_half(qShared, pooledKeys + uint64_t(m) * indexDim, dLim, indexDim);
+            const float kDot = lsa_dot_q_pool(qShared, pooledKeys, polarRmsOff, m, dLim, rawDim);
             const uint su = lsa_float_to_sortable_u32(kDot);
             if (useSram) tgScores[m - 1u] = su;
             else atomic_store_explicit(&rowScores[m - 1u], su, memory_order_relaxed);
         }
     } else {
         for (uint m = 1u + tid; m < middleEnd; m += 256u) {
-            const float kDot = lsa_dot_q_half(qShared, pooledKeys + uint64_t(m) * indexDim, dLim, indexDim);
+            const float kDot = lsa_dot_q_pool(qShared, pooledKeys, polarRmsOff, m, dLim, rawDim);
             const uint su = lsa_float_to_sortable_u32(kDot);
             if (useSram) tgScores[m - 1u] = su;
             else atomic_store_explicit(&rowScores[m - 1u], su, memory_order_relaxed);
@@ -288,7 +325,7 @@ kernel void qwg_lsa_select_blocks(device const half*   qIdx          [[buffer(0)
                                   uint t   [[threadgroup_position_in_grid]],
                                   uint tid [[thread_index_in_threadgroup]]) {
     if (t >= T) return;
-    threadgroup float qShared[128];
+    alignas(16) threadgroup float qShared[128];
     threadgroup uint  hist[256];
     threadgroup uint  scanSum[8];
     threadgroup uint  sgTotal;
@@ -354,8 +391,9 @@ static inline float lsa_sortable_to_float(uint u) {
 
 static inline void lsa_load_q(device const half* qIdx, uint qRow, uint indexDim, uint tid,
                               threadgroup float* qShared) {
-    const uint dLim = min(indexDim, 128u);
-    if (tid < dLim) qShared[tid] = float(qIdx[uint64_t(qRow) * indexDim + tid]);
+    const uint rawDim = indexDim & 0x1FFu;
+    const uint dLim = min(rawDim, 128u);
+    if (tid < dLim) qShared[tid] = float(qIdx[uint64_t(qRow) * rawDim + tid]);
 }
 
 // Replays the two-byte centroid threshold from device histograms.
@@ -387,16 +425,17 @@ kernel void qwg_lsa_select_score(device const half* qIdx      [[buffer(0)]],
     if (unit >= p.T) return;
     const LSASelGeom g = lsa_sel_geom(p, unit);
     if (!g.filter || tg.x * 256u >= g.numBuckets) return;
-    threadgroup float qShared[128];
+    alignas(16) threadgroup float qShared[128];
     threadgroup atomic_uint hist[256];
-    lsa_load_q(qIdx, g.qRow, p.indexDim, tid, qShared);
+    const uint rawDim = p.indexDim & 0x1FFu;
+    lsa_load_q(qIdx, g.qRow, rawDim, tid, qShared);
     atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint b = tg.x * 256u + tid;
     if (b < g.numBuckets) {
-        const uint dLim = min(p.indexDim, 128u);
-        const float dot = lsa_dot_q_half(qShared, centroids + uint64_t(b) * p.indexDim, dLim, p.indexDim);
+        const uint dLim = min(rawDim, 128u);
+        const float dot = lsa_dot_q_half(qShared, centroids + uint64_t(b) * rawDim, dLim, rawDim);
         const uint u = lsa_float_to_sortable_u32(dot);
         cScore[uint64_t(unit) * p.bucketStride + b] = u;
         atomic_fetch_add_explicit(&hist[(u >> 24u) & 0xFFu], 1u, memory_order_relaxed);
@@ -469,19 +508,21 @@ kernel void qwg_lsa_select_expand(device const half*   qIdx          [[buffer(0)
     if (unit >= p.T) return;
     const LSASelGeom g = lsa_sel_geom(p, unit);
     if (!g.filter || tg.x * 256u >= g.numBuckets) return;
-    threadgroup float qShared[128];
+    alignas(16) threadgroup float qShared[128];
     threadgroup uint hist[256];
     threadgroup uint scanSum[8];
     threadgroup uint sgTotal, chosenBin, greaterAccum;
     const uint sg = tid >> 5u, lane = tid & 31u;
-    lsa_load_q(qIdx, g.qRow, p.indexDim, tid, qShared);
+    const uint64_t polarRmsOff = uint64_t(p.indexDim >> 9u) << 6u;
+    const uint rawDim = p.indexDim & 0x1FFu;
+    lsa_load_q(qIdx, g.qRow, rawDim, tid, qShared);
     const uint threshSortable = lsa_pick_centroid_bins(uHist + unit * 512u, true, g.targetBuckets,
                                                        tid, sg, lane, hist, scanSum, greaterAccum,
                                                        chosenBin, sgTotal);
     const float centroidThresh = lsa_sortable_to_float(threshSortable);
     if (!(centroidThresh > -1e20f)) return;
 
-    const uint dLim = min(p.indexDim, 128u);
+    const uint dLim = min(rawDim, 128u);
     const uint b = tg.x * 256u + tid;
     if (b < g.numBuckets) {
         const float cDot = lsa_sortable_to_float(cScore[uint64_t(unit) * p.bucketStride + b]);
@@ -492,7 +533,7 @@ kernel void qwg_lsa_select_expand(device const half*   qIdx          [[buffer(0)
             for (uint k = 0u; k < nMem; k++) {
                 const uint m = baseBlk + ((memBits >> (k << 3u)) & 0xFFu);
                 if (m >= 1u && m < g.middleEnd) {
-                    const float kDot = lsa_dot_q_half(qShared, pooledKeys + uint64_t(m) * p.indexDim, dLim, p.indexDim);
+                    const float kDot = lsa_dot_q_pool(qShared, pooledKeys, polarRmsOff, m, dLim, rawDim);
                     lsa_add_candidate(unit, m, kDot, p, marks, candCount, candM, candU);
                 }
             }
@@ -500,7 +541,7 @@ kernel void qwg_lsa_select_expand(device const half*   qIdx          [[buffer(0)
     }
     if (tg.x == 0u) {
         for (uint m = max(1u, g.numClusters * 128u) + tid; m < g.middleEnd; m += 256u) {
-            const float kDot = lsa_dot_q_half(qShared, pooledKeys + uint64_t(m) * p.indexDim, dLim, p.indexDim);
+            const float kDot = lsa_dot_q_pool(qShared, pooledKeys, polarRmsOff, m, dLim, rawDim);
             lsa_add_candidate(unit, m, kDot, p, marks, candCount, candM, candU);
         }
     }
@@ -524,7 +565,7 @@ kernel void qwg_lsa_select_finalize(device const half*   qIdx          [[buffer(
                                     uint tid  [[thread_index_in_threadgroup]]) {
     if (unit >= p.T) return;
     constexpr uint SORT_N = 4096u;
-    threadgroup float qShared[128];
+    alignas(16) threadgroup float qShared[128];
     threadgroup uint  hist[256];
     threadgroup uint  scanSum[8];
     threadgroup uint  sgTotal;

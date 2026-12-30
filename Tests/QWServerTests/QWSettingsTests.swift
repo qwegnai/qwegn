@@ -479,7 +479,7 @@ final class QWSettingsTests: XCTestCase {
 
         // Reset to top-performance defaults for a native-MTP descriptor
         let descriptor = QWModelDescriptor.qwen38_27b
-        decoded.resetToTopPerformanceDefaults(for: descriptor)
+        decoded.resetToTopPerformanceDefaults(for: descriptor, drafters: [])
 
         XCTAssertEqual(decoded.mtpBackend, "variational")
         XCTAssertEqual(decoded.mtpDrafts, 3)

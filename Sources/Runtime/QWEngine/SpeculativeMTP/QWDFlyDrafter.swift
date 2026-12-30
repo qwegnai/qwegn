@@ -34,61 +34,38 @@ final class QWDFlyDrafter: @unchecked Sendable {
     }
 
     struct BlockAttnParams {
-        var B: UInt32
-        var qHeads: UInt32
-        var kvLoraRank: UInt32
-        var ropeDim: UInt32
-        var indexTopK: UInt32
-        var kPeRingMask: UInt32
-        var hasSink: UInt32
-        var denseCtxLen: UInt32
+        var B, qHeads, kvLoraRank, ropeDim, indexTopK, kPeRingMask, hasSink, denseCtxLen: UInt32
         var scale: Float
+        var kPePolarScaleByteOff: UInt32 = 0
+    }
+
+    struct SplitAttnParams {
+        var B, qHeads, kvLoraRank, ropeDim, indexTopK, kPeRingMask, hasSink, denseCtxLen: UInt32
+        var scale: Float
+        var kPePolarScaleByteOff: UInt32 = 0
+        var splits: UInt32
+        var reserved: UInt32 = 0
     }
 
     struct MLAAbsorbParams {
-        var T: UInt32
-        var qHeads: UInt32
-        var nopeDim: UInt32
-        var vHeadDim: UInt32
-        var kvLoraRank: UInt32
-        var qFullStride: UInt32
-        var bits: UInt32
-        var group: UInt32
-        var isIncumbent: UInt32
+        var T, qHeads, nopeDim, vHeadDim, kvLoraRank, qFullStride, bits, group, isIncumbent: UInt32
     }
 
     struct HeadTopKChunkParams {
-        var B: UInt32
-        var V: UInt32
-        var K: UInt32
-        var topK: UInt32
-        var startSlot: UInt32
-        var numChunks: UInt32
-        var chunkTopK: UInt32
+        var B, V, K, topK, startSlot, numChunks, chunkTopK: UInt32
     }
 
     struct LCPrepZParams {
-        var slot: UInt32
-        var H: UInt32
-        var embedIsBF16: UInt32
+        var slot, H, embedIsBF16: UInt32
         var rmsEps: Float
     }
 
     struct LCScoreSlotParams {
-        var slot: UInt32
-        var H: UInt32
-        var rank: UInt32
-        var topK: UInt32
-        var outMode: UInt32
-        var hasConf: UInt32
+        var slot, H, rank, topK, outMode, hasConf: UInt32
     }
 
     struct CaptureIndexParams {
-        var srcRowOffset: UInt32
-        var dstSlotOffset: UInt32
-        var rows: UInt32
-        var listStride: UInt32
-        var topK: UInt32
+        var srcRowOffset, dstSlotOffset, rows, listStride, topK: UInt32
     }
 
     let weights: QWDFlyWeights
@@ -110,6 +87,8 @@ final class QWDFlyDrafter: @unchecked Sendable {
     let psoAbsorbQ: any MTLComputePipelineState
     let psoProjUV: any MTLComputePipelineState
     let psoBlockAttn: any MTLComputePipelineState
+    let psoBlockAttnSplit: any MTLComputePipelineState
+    let psoBlockAttnCombine: any MTLComputePipelineState
     let psoHeadTopKChunks: any MTLComputePipelineState
     let psoHeadTopKMerge: any MTLComputePipelineState
     let psoLCPrepZ: any MTLComputePipelineState
@@ -130,6 +109,8 @@ final class QWDFlyDrafter: @unchecked Sendable {
     let qAbsBuf: QWTensorValue
     let qRopeBuf: QWTensorValue
     let attLatBuf: QWTensorValue
+    let attPartOBuf: QWTensorValue
+    let attPartMLBuf: QWTensorValue
     let attOutBuf: QWTensorValue
     let gateBuf: QWTensorValue
     let projOutBuf: QWTensorValue
@@ -151,11 +132,21 @@ final class QWDFlyDrafter: @unchecked Sendable {
     let invFreqBuf: QWTensorValue
     let zeroF32Buf: QWTensorValue
 
+    static let maxAttnSplits = 8
+
     static func attnKernelName(kvMode: QWKVMode) -> String {
         switch kvMode {
         case .f16: return "qwg_dfly_mla_block_attn_f16"
         case .q8: return "qwg_dfly_mla_block_attn_q8"
         case .q4: return "qwg_dfly_mla_block_attn_q4"
+        }
+    }
+
+    static func attnSplitKernelName(kvMode: QWKVMode) -> String {
+        switch kvMode {
+        case .f16: return "qwg_dfly_mla_block_attn_split_f16"
+        case .q8: return "qwg_dfly_mla_block_attn_split_q8"
+        case .q4: return "qwg_dfly_mla_block_attn_split_q4"
         }
     }
 
@@ -167,6 +158,8 @@ final class QWDFlyDrafter: @unchecked Sendable {
             QWHalPipelineSpec(name: "qwg_mla_absorb_q"),
             QWHalPipelineSpec(name: "qwg_mla_proj_uv"),
             QWHalPipelineSpec(name: attnKernelName(kvMode: kvMode)),
+            QWHalPipelineSpec(name: attnSplitKernelName(kvMode: kvMode)),
+            QWHalPipelineSpec(name: "qwg_dfly_mla_block_attn_combine"),
             QWHalPipelineSpec(name: "qwg_head_w4a8_g128_topk_chunks"),
             QWHalPipelineSpec(name: "qwg_head_w4a8_g128_topk_merge"),
             QWHalPipelineSpec(name: "qwg_dfly_lc_prep_z"),
@@ -229,6 +222,8 @@ final class QWDFlyDrafter: @unchecked Sendable {
         self.psoAbsorbQ = try hal.pipeline("qwg_mla_absorb_q")
         self.psoProjUV = try hal.pipeline("qwg_mla_proj_uv")
         self.psoBlockAttn = try hal.pipeline(Self.attnKernelName(kvMode: kvMode))
+        self.psoBlockAttnSplit = try hal.pipeline(Self.attnSplitKernelName(kvMode: kvMode))
+        self.psoBlockAttnCombine = try hal.pipeline("qwg_dfly_mla_block_attn_combine")
         self.psoHeadTopKChunks = try hal.pipeline("qwg_head_w4a8_g128_topk_chunks")
         self.psoHeadTopKMerge = try hal.pipeline("qwg_head_w4a8_g128_topk_merge")
         self.psoLCPrepZ = try hal.pipeline("qwg_dfly_lc_prep_z")
@@ -270,6 +265,9 @@ final class QWDFlyDrafter: @unchecked Sendable {
         let oKVA = carve(B * (kvLora + rope) * 2), oDCKV = carve(B * kvLora * 2), oDKPe = carve(B * rope * 2)
         let oQAbs = carve(B * qH * kvLora * 2), oQRope = carve(B * qH * rope * 2)
         let oAttLat = carve(B * qH * kvLora * 2), oAttOut = carve(B * qH * vd * 2)
+        let splitElems = kvLora == 512 ? (Self.maxAttnSplits * B * qH) : 1
+        let oPartO = carve(splitElems * (kvLora == 512 ? 512 * 4 : 4))
+        let oPartML = carve(splitElems * 8)
         let oGate = carve(B * qH * vd * 2), oProj = carve(B * H * 2)
         let oMlpIn = carve(B * H * 2), oMlpG = carve(B * I * 2), oMlpU = carve(B * I * 2), oMlpD = carve(B * H * 2)
         let oCIds = carve(B * topKShortlist * 4), oCVals = carve(B * topKShortlist * 4)
@@ -308,6 +306,8 @@ final class QWDFlyDrafter: @unchecked Sendable {
         self.qAbsBuf = QWTensorValue(region: r, offset: oQAbs, shape: QWTensorShape([B, qH * kvLora], .f16))
         self.qRopeBuf = QWTensorValue(region: r, offset: oQRope, shape: QWTensorShape([B, qH * rope], .f16))
         self.attLatBuf = QWTensorValue(region: r, offset: oAttLat, shape: QWTensorShape([B, qH * kvLora], .f16))
+        self.attPartOBuf = QWTensorValue(region: r, offset: oPartO, shape: QWTensorShape([splitElems, kvLora == 512 ? 512 : 1], .f32))
+        self.attPartMLBuf = QWTensorValue(region: r, offset: oPartML, shape: QWTensorShape([splitElems, 2], .f32))
         self.attOutBuf = QWTensorValue(region: r, offset: oAttOut, shape: QWTensorShape([B, qH * vd], .f16))
         self.gateBuf = QWTensorValue(region: r, offset: oGate, shape: QWTensorShape([B, qH * vd], .f16))
         self.projOutBuf = QWTensorValue(region: r, offset: oProj, shape: QWTensorShape([B, H], .f16))
@@ -576,28 +576,52 @@ final class QWDFlyDrafter: @unchecked Sendable {
 
             let snapSlice = slot.layerSnapshotSlice(layer: li)
             let cntSlice = slot.layerCountSlice(layer: li)
-            var ap = BlockAttnParams(
-                B: UInt32(B), qHeads: UInt32(qH), kvLoraRank: UInt32(kvLora), ropeDim: UInt32(rope),
-                indexTopK: UInt32(config.targetIndexTopK),
-                kPeRingMask: UInt32(max(0, ls.kPeRingCap - 1)),
-                hasSink: lw.sinkParam != nil ? 1 : 0, denseCtxLen: denseCtx, scale: invScale)
-            enc.setComputePipelineState(psoBlockAttn)
-            qAbsBuf.bind(enc, index: 0)
-            qRopeBuf.bind(enc, index: 1)
-            enc.setBuffer(kv.k.pool.buffer, offset: kv.k.pool.base, index: 2)
-            enc.setBuffer(kv.v.pool.buffer, offset: kv.v.pool.base, index: 3)
-            kv.k.table.bind(enc, index: 4)
-            kv.v.table.bind(enc, index: 5)
-            kPe.bind(enc, index: 6)
-            snapSlice.bind(enc, index: 7)
-            cntSlice.bind(enc, index: 8)
-            (lw.sinkParam ?? zeroF32Buf).bind(enc, index: 9)
-            draftCKV.bind(enc, index: 10)
-            draftKPe.bind(enc, index: 11)
-            attLatBuf.bind(enc, index: 12)
-            enc.setBytes(&ap, length: MemoryLayout<BlockAttnParams>.stride, index: 13)
-            enc.dispatchThreadgroups(MTLSize(width: qH, height: kvLora <= 512 ? ((B + 3) / 4) : B, depth: 1),
-                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            if kvLora == 512 && rope <= 64 {
+                let effCtx = denseCtx > 0 ? Int(denseCtx) : config.targetIndexTopK
+                let splits = min(Self.maxAttnSplits, max(1, (effCtx + 127) / 128))
+                var sp = SplitAttnParams(
+                    B: UInt32(B), qHeads: UInt32(qH), kvLoraRank: UInt32(kvLora), ropeDim: UInt32(rope),
+                    indexTopK: UInt32(config.targetIndexTopK),
+                    kPeRingMask: UInt32(max(0, ls.kPeRingCap - 1)),
+                    hasSink: lw.sinkParam != nil ? 1 : 0, denseCtxLen: denseCtx, scale: invScale,
+                    kPePolarScaleByteOff: UInt32(ls.kPePolarScaleByteOff), splits: UInt32(splits))
+                enc.setComputePipelineState(psoBlockAttnSplit)
+                qAbsBuf.bind(enc, index: 0); qRopeBuf.bind(enc, index: 1)
+                enc.setBuffer(kv.k.pool.buffer, offset: kv.k.pool.base, index: 2)
+                enc.setBuffer(kv.v.pool.buffer, offset: kv.v.pool.base, index: 3)
+                kv.k.table.bind(enc, index: 4); kv.v.table.bind(enc, index: 5); kPe.bind(enc, index: 6)
+                snapSlice.bind(enc, index: 7); cntSlice.bind(enc, index: 8)
+                attPartOBuf.bind(enc, index: 9); attPartMLBuf.bind(enc, index: 10)
+                enc.setBytes(&sp, length: MemoryLayout<SplitAttnParams>.stride, index: 11)
+                enc.dispatchThreadgroups(MTLSize(width: qH, height: splits, depth: (B + 4) / 5),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                enc.setComputePipelineState(psoBlockAttnCombine)
+                qAbsBuf.bind(enc, index: 0); qRopeBuf.bind(enc, index: 1)
+                (lw.sinkParam ?? zeroF32Buf).bind(enc, index: 2)
+                draftCKV.bind(enc, index: 3); draftKPe.bind(enc, index: 4)
+                attPartOBuf.bind(enc, index: 5); attPartMLBuf.bind(enc, index: 6); attLatBuf.bind(enc, index: 7)
+                enc.setBytes(&sp, length: MemoryLayout<SplitAttnParams>.stride, index: 8)
+                enc.dispatchThreadgroups(MTLSize(width: qH, height: B, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            } else {
+                var ap = BlockAttnParams(
+                    B: UInt32(B), qHeads: UInt32(qH), kvLoraRank: UInt32(kvLora), ropeDim: UInt32(rope),
+                    indexTopK: UInt32(config.targetIndexTopK),
+                    kPeRingMask: UInt32(max(0, ls.kPeRingCap - 1)),
+                    hasSink: lw.sinkParam != nil ? 1 : 0, denseCtxLen: denseCtx, scale: invScale,
+                    kPePolarScaleByteOff: UInt32(ls.kPePolarScaleByteOff))
+                enc.setComputePipelineState(psoBlockAttn)
+                qAbsBuf.bind(enc, index: 0); qRopeBuf.bind(enc, index: 1)
+                enc.setBuffer(kv.k.pool.buffer, offset: kv.k.pool.base, index: 2)
+                enc.setBuffer(kv.v.pool.buffer, offset: kv.v.pool.base, index: 3)
+                kv.k.table.bind(enc, index: 4); kv.v.table.bind(enc, index: 5); kPe.bind(enc, index: 6)
+                snapSlice.bind(enc, index: 7); cntSlice.bind(enc, index: 8)
+                (lw.sinkParam ?? zeroF32Buf).bind(enc, index: 9)
+                draftCKV.bind(enc, index: 10); draftKPe.bind(enc, index: 11); attLatBuf.bind(enc, index: 12)
+                enc.setBytes(&ap, length: MemoryLayout<BlockAttnParams>.stride, index: 13)
+                enc.dispatchThreadgroups(MTLSize(width: qH, height: B, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            }
 
             enc.setComputePipelineState(psoProjUV)
             attLatBuf.bind(enc, index: 0)

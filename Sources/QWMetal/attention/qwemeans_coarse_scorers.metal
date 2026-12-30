@@ -103,6 +103,33 @@ static inline void emeans_run_flat_fallback(device int*                  blockLi
     if (tid < 2u) candState[unit * 2u + tid] = 0u;
 }
 
+METAL_FUNC float emeans_lsa_dot_pool(threadgroup const float* qShared,
+                                     device const void*       pooled,
+                                     uint64_t                 polarRmsOff,
+                                     uint                     poolIdx,
+                                     uint                     dLim,
+                                     uint                     rawDim) {
+    if ((dLim & 3u) == 0u && (rawDim & 3u) == 0u) {
+        threadgroup const float4* q4 = (threadgroup const float4*)qShared;
+        float dotAcc = 0.0f;
+        if (polarRmsOff == 0ul) {
+            device const half4* h4 = (device const half4*)(((device const half*)pooled) + uint64_t(poolIdx) * rawDim);
+            for (uint d4 = 0u; d4 < (dLim >> 2u); d4++) dotAcc += dot(q4[d4], float4(h4[d4]));
+            return dotAcc;
+        }
+        const float rms = emeans_pool_rms(pooled, polarRmsOff, poolIdx);
+        for (uint d4 = 0u; d4 < (dLim >> 2u); d4++) {
+            dotAcc += dot(q4[d4], emeans_read_pool_f4(pooled, polarRmsOff, poolIdx, d4, rawDim, 1.0f));
+        }
+        return dotAcc * rms;
+    }
+    float dotAcc = 0.0f;
+    for (uint d = 0u; d < dLim; d++) {
+        dotAcc = fma(qShared[d], emeans_read_pool_elem(pooled, polarRmsOff, poolIdx, d, rawDim), dotAcc);
+    }
+    return dotAcc;
+}
+
 // 1a. Coarse centroid scoring for LSA (cosine similarity).
 kernel void qwg_emeans_lsa_score_coarse(device const half*        qIdx         [[buffer(0)]],
                                         device const half*        centroids    [[buffer(1)]],
@@ -116,10 +143,11 @@ kernel void qwg_emeans_lsa_score_coarse(device const half*        qIdx         [
     if (unit >= p.T) return;
     const EmeansSelGeom g = emeans_sel_geom(p, unit);
     if (g.dense || tg.x * 256u >= g.numClusters) return;
-    threadgroup float qShared[128];
+    alignas(16) threadgroup float qShared[128];
     threadgroup atomic_uint hist[256];
-    const uint dLim = min(p.indexDim, 128u);
-    if (tid < dLim) qShared[tid] = float(qIdx[uint64_t(g.qRow) * p.indexDim + tid]);
+    const uint rawDim = p.indexDim & 0x1FFu;
+    const uint dLim = min(rawDim, 128u);
+    if (tid < dLim) qShared[tid] = float(qIdx[uint64_t(g.qRow) * rawDim + tid]);
     atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -128,9 +156,7 @@ kernel void qwg_emeans_lsa_score_coarse(device const half*        qIdx         [
         const uint spanCnt = uint(clusterSpans[b].y);
         uint u = 0u;
         if (spanCnt > 0u) {
-            device const half* cPtr = centroids + uint64_t(b) * p.indexDim;
-            float dot = 0.0f;
-            for (uint d = 0u; d < dLim; d++) dot = fma(qShared[d], float(cPtr[d]), dot);
+            const float dot = emeans_lsa_dot_pool(qShared, centroids, 0ul, b, dLim, rawDim);
             u = emeans_nonzero_score_u32(dot);
             atomic_fetch_add_explicit(&hist[(u >> 24u) & 0xFFu], spanCnt, memory_order_relaxed);
         }
@@ -141,7 +167,7 @@ kernel void qwg_emeans_lsa_score_coarse(device const half*        qIdx         [
     if (c != 0u) atomic_fetch_add_explicit(&uHist[unit * 512u + tid], c, memory_order_relaxed);
 }
 
-// 1b. Dense coalesced candidate scoring for LSA (cosine similarity).
+// 1b. Dense coalesced candidate scoring for LSA (cosine similarity, FP16 or Split-SoA Polar-LM4).
 kernel void qwg_emeans_lsa_score_cands(device const half*        qIdx      [[buffer(0)]],
                                        device const half*        pooled    [[buffer(1)]],
                                        device const uint*        candState [[buffer(2)]],
@@ -159,21 +185,21 @@ kernel void qwg_emeans_lsa_score_cands(device const half*        qIdx      [[buf
     const uint nCand = flatContig ? g.numMiddle : min(candState[unit * 2u], p.candCap);
     const uint idx = tg.x * 256u + tid;
     if (tg.x * 256u >= nCand) return;
-    threadgroup float qShared[128];
-    const uint dLim = min(p.indexDim, 128u);
-    if (tid < dLim) qShared[tid] = float(qIdx[uint64_t(g.qRow) * p.indexDim + tid]);
+    alignas(16) threadgroup float qShared[128];
+    const uint rawDim = p.indexDim & 0x1FFu;
+    const uint dLim = min(rawDim, 128u);
+    if (tid < dLim) qShared[tid] = float(qIdx[uint64_t(g.qRow) * rawDim + tid]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (idx < nCand) {
         const uint m = flatContig ? (g.minPool + idx) : candPools[uint64_t(unit) * p.candCap + idx];
-        device const half* kPtr = pooled + uint64_t(m) * p.indexDim;
-        float dot = 0.0f;
-        for (uint d = 0u; d < dLim; d++) dot = fma(qShared[d], float(kPtr[d]), dot);
+        const uint64_t polarRmsOff = emeans_polar_rms_byte_off(p.flags);
+        const float dot = emeans_lsa_dot_pool(qShared, pooled, polarRmsOff, m, dLim, rawDim);
         candU[uint64_t(unit) * p.candCap + idx] = emeans_float_to_u32(dot);
     }
 }
 
-// 1c. Exact flat overflow fallback for LSA.
+// 1c. Exact flat overflow fallback for LSA (FP16 or Split-SoA Polar-LM4).
 kernel void qwg_emeans_lsa_flat_fallback(device const half*        qIdx       [[buffer(0)]],
                                          device const half*        pooled     [[buffer(1)]],
                                          device uint*              candState  [[buffer(2)]],
@@ -187,27 +213,28 @@ kernel void qwg_emeans_lsa_flat_fallback(device const half*        qIdx       [[
     if (g.dense) return;
     const bool forceFlat = (p.probeClusters == 0u && g.numMiddle > p.candCap);
     if (!forceFlat && candState[unit * 2u + 1u] == 0u) return;
-    threadgroup float qShared[128];
+    alignas(16) threadgroup float qShared[128];
     threadgroup EmeansFallbackTG fb;
-    const uint dLim = min(p.indexDim, 128u);
-    if (tid < dLim) qShared[tid] = float(qIdx[uint64_t(g.qRow) * p.indexDim + tid]);
+    const uint rawDim = p.indexDim & 0x1FFu;
+    const uint dLim = min(rawDim, 128u);
+    if (tid < dLim) qShared[tid] = float(qIdx[uint64_t(g.qRow) * rawDim + tid]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint64_t polarRmsOff = emeans_polar_rms_byte_off(p.flags);
 
     emeans_run_flat_fallback(blockList, blockCount, candState, p, g, fb, unit, tid, [&](uint m) -> uint {
-        device const half* kPtr = pooled + uint64_t(m) * p.indexDim;
-        float dot = 0.0f;
-        for (uint d = 0u; d < dLim; d++) dot = fma(qShared[d], float(kPtr[d]), dot);
+        const float dot = emeans_lsa_dot_pool(qShared, pooled, polarRmsOff, m, dLim, rawDim);
         return emeans_float_to_u32(dot);
     });
 }
 
 template <typename QPtr>
-static inline float emeans_qsa_relu_dot(QPtr qBase, device const half4* kb, uint heads, uint dim4) {
+static inline float emeans_qsa_relu_dot_any(QPtr qBase, device const void* pooled, uint64_t polarRmsByteOff, uint poolIdx, uint heads, uint dim4) {
+    const uint indexDim = dim4 << 2u;
     if (heads == 4u) {
         QPtr q0 = qBase, q1 = qBase + dim4, q2 = qBase + 2u * dim4, q3 = qBase + 3u * dim4;
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         for (uint d4 = 0u; d4 < dim4; d4++) {
-            const float4 cv = float4(kb[d4]);
+            const float4 cv = float4(emeans_read_pool_vec4(pooled, polarRmsByteOff, poolIdx, d4, indexDim));
             const float4 v0 = q0[d4], v1 = q1[d4], v2 = q2[d4], v3 = q3[d4];
             d0 += v0.x * cv.x + v0.y * cv.y + v0.z * cv.z + v0.w * cv.w;
             d1 += v1.x * cv.x + v1.y * cv.y + v1.z * cv.z + v1.w * cv.w;
@@ -221,7 +248,8 @@ static inline float emeans_qsa_relu_dot(QPtr qBase, device const half4* kb, uint
         QPtr qh = qBase + h * dim4;
         float dot = 0.0f;
         for (uint d4 = 0u; d4 < dim4; d4++) {
-            const float4 qv = qh[d4], cv = float4(kb[d4]);
+            const float4 qv = qh[d4];
+            const float4 cv = float4(emeans_read_pool_vec4(pooled, polarRmsByteOff, poolIdx, d4, indexDim));
             dot += qv.x * cv.x + qv.y * cv.y + qv.z * cv.z + qv.w * cv.w;
         }
         sumReLU += max(dot, 0.0f);
@@ -260,11 +288,10 @@ kernel void qwg_emeans_qsa_score_coarse(device const float*       idxQ         [
         const uint spanCnt = uint(clusterSpans[b].y);
         uint u = 0u;
         if (spanCnt > 0u) {
-            device const half4* cb = (device const half4*)(centroids + uint64_t(b) * DI);
             const uint dim4 = DI >> 2u;
             const float sumReLU = useTGQ
-                ? emeans_qsa_relu_dot((threadgroup const float4*)qs, cb, NI, dim4)
-                : emeans_qsa_relu_dot((device const float4*)(idxQ + uint64_t(g.qRow) * totalQ), cb, NI, dim4);
+                ? emeans_qsa_relu_dot_any((threadgroup const float4*)qs, centroids, 0ul, b, NI, dim4)
+                : emeans_qsa_relu_dot_any((device const float4*)(idxQ + uint64_t(g.qRow) * totalQ), centroids, 0ul, b, NI, dim4);
             u = emeans_nonzero_score_u32(sumReLU * rsqrt(float(DI)));
             atomic_fetch_add_explicit(&hist[(u >> 24u) & 0xFFu], spanCnt, memory_order_relaxed);
         }
@@ -306,11 +333,11 @@ kernel void qwg_emeans_qsa_score_cands(device const float*       idxQ      [[buf
     const uint idx = tg.x * 256u + tid;
     if (idx < nCand) {
         const uint m = flatContig ? (g.minPool + idx) : candPools[uint64_t(unit) * p.candCap + idx];
-        device const half4* pb = (device const half4*)(pooled + uint64_t(m) * DI);
+        const uint64_t polarRmsOff = emeans_polar_rms_byte_off(p.flags);
         const uint dim4 = DI >> 2u;
         const float sumReLU = useTGQ
-            ? emeans_qsa_relu_dot((threadgroup const float4*)qs, pb, NI, dim4)
-            : emeans_qsa_relu_dot((device const float4*)(idxQ + uint64_t(g.qRow) * totalQ), pb, NI, dim4);
+            ? emeans_qsa_relu_dot_any((threadgroup const float4*)qs, pooled, polarRmsOff, m, NI, dim4)
+            : emeans_qsa_relu_dot_any((device const float4*)(idxQ + uint64_t(g.qRow) * totalQ), pooled, polarRmsOff, m, NI, dim4);
         candU[uint64_t(unit) * p.candCap + idx] = emeans_float_to_u32(sumReLU * rsqrt(float(DI)));
     }
 }
@@ -342,12 +369,12 @@ kernel void qwg_emeans_qsa_flat_fallback(device const float*       idxQ       [[
     }
     const float scale = rsqrt(float(DI));
     const uint dim4 = DI >> 2u;
+    const uint64_t polarRmsOff = emeans_polar_rms_byte_off(p.flags);
 
     emeans_run_flat_fallback(blockList, blockCount, candState, p, g, fb, unit, tid, [&](uint m) -> uint {
-        device const half4* pb = (device const half4*)(pooled + uint64_t(m) * DI);
         const float sumReLU = useTGQ
-            ? emeans_qsa_relu_dot((threadgroup const float4*)qs, pb, NI, dim4)
-            : emeans_qsa_relu_dot((device const float4*)(idxQ + uint64_t(g.qRow) * totalQ), pb, NI, dim4);
+            ? emeans_qsa_relu_dot_any((threadgroup const float4*)qs, pooled, polarRmsOff, m, NI, dim4)
+            : emeans_qsa_relu_dot_any((device const float4*)(idxQ + uint64_t(g.qRow) * totalQ), pooled, polarRmsOff, m, NI, dim4);
         return emeans_float_to_u32(sumReLU * scale);
     });
 }
@@ -465,12 +492,13 @@ kernel void qwg_emeans_mla_score_cands(device const half*        mlaQFull   [[bu
 
     device const half* qRow = mlaQFull + uint64_t(g.qRow) * (p.qChannels + p.idxHeads * p.indexDim) + p.qChannels;
     const uint tileCnt = min(64u, nCand - i0);
+    const uint64_t polarRmsOff = emeans_polar_rms_byte_off(p.flags);
     for (uint v = tid; v < 64u * (DIM / 4u); v += 256u) {
         const uint kSlot = v / (DIM / 4u), d4 = (v % (DIM / 4u)) * 4u;
         half4 val = half4(0.0h);
         if (kSlot < tileCnt) {
             const uint m = flatContig ? (g.minPool + i0 + kSlot) : candPools[uint64_t(unit) * p.candCap + i0 + kSlot];
-            val = *(device const half4*)(pooled + uint64_t(m) * DIM + d4);
+            val = emeans_read_pool_vec4(pooled, polarRmsOff, m, d4 >> 2u, DIM);
         }
         *(threadgroup half4*)(shK + kSlot * DIM + d4) = val;
     }
@@ -557,15 +585,16 @@ kernel void qwg_emeans_mla_flat_fallback(device const half*        mlaQFull   [[
     if (tid < nHeads) shW[tid] = idxWeights[uint64_t(g.qRow) * p.idxHeads + tid];
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float scale = rsqrt(float(DIM));
+    const uint64_t polarRmsOff = emeans_polar_rms_byte_off(p.flags);
 
     emeans_run_flat_fallback(blockList, blockCount, candState, p, g, fb, unit, tid, [&](uint m) -> uint {
-        device const half4* pb = (device const half4*)(pooled + uint64_t(m) * DIM);
         float sumVal = 0.0f;
         for (uint h = 0u; h < nHeads; h++) {
             threadgroup const half4* qh = (threadgroup const half4*)(shQ + h * DIM);
             float dot = 0.0f;
             for (uint d4 = 0u; d4 < DIM / 4u; d4++) {
-                const float4 qv = float4(qh[d4]), pv = float4(pb[d4]);
+                const float4 qv = float4(qh[d4]);
+                const float4 pv = float4(emeans_read_pool_vec4(pooled, polarRmsOff, m, d4, DIM));
                 dot += qv.x * pv.x + qv.y * pv.y + qv.z * pv.z + qv.w * pv.w;
             }
             sumVal = fma(shW[h], max(0.0f, dot * scale), sumVal);

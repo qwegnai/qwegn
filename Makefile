@@ -21,6 +21,7 @@ PY          := $(VENV)/bin/python
 PIP         := $(VENV)/bin/pip
 STAMP       := $(VENV)/.requirements.stamp
 BUILD       ?= debug
+QW_GPU_TEST_WORKERS ?= 4
 TORCH_INDEX ?= https://download.pytorch.org/whl/cpu
 
 # ------------------------------------------------------------------ help --
@@ -56,9 +57,7 @@ goldens: ## Regenerate the synthetic golden fixtures the tests read (needs the v
 # ---------------------------------------------------------------- build --
 
 build: metallib ## Build the qwg CLI, fan helper, and Qwegn.app menu bar bundle (release)
-	@swift build -c release --product qwg
-	@swift build -c release --product qwg-menu
-	@swift build -c release --product qwg-smc-helper
+	@swift build -c release
 	@./Scripts/build_app.sh --skip-build >/dev/null
 	@echo "built: .build/release/qwg, .build/release/qwg-smc-helper, .build/release/Qwegn.app"
 
@@ -73,10 +72,12 @@ metallib: ## Compile Sources/QWMetal/*.metal into kernel.metallib
 
 # ----------------------------------------------------------------- test --
 
-test: ## Run the XCTest suite (parallel host/CPU/UI + serial GPU bundles)
-	@swift test --parallel --filter QWCoreTests --filter QWQuantTests --filter QWTokenTests --filter QWDecisionTests --filter QWCliTests --filter QWServerTests --filter QWMenuBarTests
+test: ## Run the XCTest suite (parallel host/CPU/UI + bounded-parallel GPU parity + serial isolation tail)
+	@swift build --build-tests
+	@swift test --skip-build --parallel --filter QWCoreTests --filter QWQuantTests --filter QWTokenTests --filter QWDecisionTests --filter QWCliTests --filter QWServerTests --filter QWMenuBarTests
 ifneq ($(GITHUB_ACTIONS),true)
-	@swift test --no-parallel --filter QWAllocTests --filter QWAttnTests --filter QWEngineTests --filter QWFlashNextMetalTests --filter QWFlashNextTests --filter QWGDNTests --filter QWGEMMTests --filter QWHALTests --filter QWHeadTests --filter QWKVTests --filter QWLoadTests --filter QWMLPTests --filter QWMMTests --filter QWMTPTests --filter QWNormTests --filter QWRopeTests --filter QWStateTests
+	@swift test --skip-build --parallel --num-workers $(QW_GPU_TEST_WORKERS) --skip QWMemorySemanticVaultTests --skip testVaultV2RecallLazyDiskLoadingPerformance --filter QWAttnTests --filter QWEngineTests --filter QWFlashNextMetalTests --filter QWFlashNextTests --filter QWGDNTests --filter QWGEMMTests --filter QWHeadTests --filter QWKVTests --filter QWLoadTests --filter QWMLPTests --filter QWMMTests --filter QWMTPTests --filter QWNormTests --filter QWRopeTests
+	@swift test --skip-build --no-parallel --filter "QWHALTests|QWAllocTests|QWStateTests|QWMemorySemanticVaultTests|testVaultV2RecallLazyDiskLoadingPerformance"
 endif
 
 lint: ## Style, geometry, DAG, capability-seam, skill, test-determinism, and kernel-reachability gates

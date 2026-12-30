@@ -46,6 +46,54 @@ struct MLADSASparseAttnParams {
     uint kPeRingMask;
 };
 
+METAL_FUNC uint qw_mla_dsa_rope_dim(constant MLADSASparseAttnParams& p) {
+    return p.ropeDim & 0xFFu;
+}
+
+METAL_FUNC uint qw_mla_dsa_near_ml_byte_off(constant MLADSASparseAttnParams& p) {
+    return p.ropeDim & ~0xFFu;
+}
+
+METAL_FUNC bool qw_mla_dsa_has_sink(constant MLADSASparseAttnParams& p) {
+    return (p.hasSink & 1u) != 0u;
+}
+
+METAL_FUNC uint qw_mla_dsa_kpe_polar_scale_off(constant MLADSASparseAttnParams& p) {
+    return p.hasSink & ~0xFFu;
+}
+
+METAL_FUNC half4 qw_mla_dsa_load_kpe_half4(
+    device const half* kPeCache,
+    uint kpIdx,
+    uint ropeDim,
+    uint col,
+    uint polarScaleOff
+) {
+    if (polarScaleOff == 0u) {
+        return *(device const half4*)(kPeCache + (size_t)kpIdx * ropeDim + col);
+    }
+    device const uchar* base = (device const uchar*)kPeCache;
+    const char4 q4 = *(device const char4*)(base + (size_t)kpIdx * 64ul + col);
+    const half sc = *((device const half*)(base + polarScaleOff) + kpIdx);
+    return half4(q4) * sc;
+}
+
+METAL_FUNC float qw_mla_dsa_load_kpe_scalar(
+    device const half* kPeCache,
+    uint kpIdx,
+    uint ropeDim,
+    uint col,
+    uint polarScaleOff
+) {
+    if (polarScaleOff == 0u) {
+        return float(kPeCache[(size_t)kpIdx * ropeDim + col]);
+    }
+    device const uchar* base = (device const uchar*)kPeCache;
+    const char qv = *((device const char*)(base + (size_t)kpIdx * 64ul) + col);
+    const half sc = *((device const half*)(base + polarScaleOff) + kpIdx);
+    return float(qv) * float(sc);
+}
+
 struct MLAKeyCompressParams {
     uint startGroup;
     uint numGroups;
@@ -56,4 +104,5 @@ struct MLAKeyCompressParams {
     uint ropeFlags;
     float rmsEps;
     float mscale;
+    uint polarRmsByteOff;
 };

@@ -71,7 +71,8 @@ extension QWMLAAttnOperator {
             let numBlocks = ((slot.position + 1) / 4) - (slot.position / 4)
             if numBlocks > 0, let ape = mlaW.ape, let psoPoolKeys {
                 enc.memoryBarrier(scope: .buffers)
-                var sB = UInt32(slot.position / 4), nB = UInt32(numBlocks), dU = UInt32(idxDim), rM = UInt32(ringCap - 1)
+                var sB = UInt32(slot.position / 4), nB = UInt32(numBlocks), dU = UInt32(idxDim)
+                var rM = UInt32(ringCap - 1), rmsOffU = UInt32(ls.pooledPolarRmsByteOff)
                 enc.setComputePipelineState(psoPoolKeys)
                 ls.kPending.bind(enc, index: 0)
                 ls.gatePending.bind(enc, index: 1)
@@ -81,6 +82,7 @@ extension QWMLAAttnOperator {
                 enc.setBytes(&nB, length: 4, index: 5)
                 enc.setBytes(&dU, length: 4, index: 6)
                 enc.setBytes(&rM, length: 4, index: 7)
+                enc.setBytes(&rmsOffU, length: 4, index: 8)
                 enc.dispatchThreadgroups(MTLSize(width: numBlocks, height: 1, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: min(128, idxDim), height: 1, depth: 1))
             }
@@ -127,17 +129,38 @@ extension QWMLAAttnOperator {
                 let idxWRow = idxWeightsScratch.slice(byteOffset: b * max(1, idxHeads) * 4, count: max(1, idxHeads), dtype: .f32)
                 let listRow = blockListScratch.slice(byteOffset: b * listStride * 4, count: listStride, dtype: .i32)
                 let countRow = blockCountScratch.slice(byteOffset: b * 4, count: 1, dtype: .i32)
+                if mzfMode.usesPolarSidecars, slot.state.pooledPolarRmsByteOff > 0, let psoH = psoQRopeIdxPrep {
+                    var qrP = QRopeIdxPrepParams(
+                        T: 1, pos0: UInt32(slot.position), qHeads: 0, idxHeads: UInt32(idxHeads),
+                        ropeDim: 0, idxDim: UInt32(idxDim), qRopeOffset: 0,
+                        qChannels: UInt32(qChannels), qFullStride: UInt32(callQFullStride),
+                        mscale: 1.0, useHadamard: 1, ropeFlags: 0
+                    )
+                    enc.setComputePipelineState(psoH)
+                    qFullRow.bind(enc, index: 0); invFreqBuf.bind(enc, index: 1)
+                    enc.setBytes(&qrP, length: MemoryLayout<QRopeIdxPrepParams>.stride, index: 2)
+                    mropePosScratch.bind(enc, index: 3); ropeAxisMapBuf.bind(enc, index: 4)
+                    enc.dispatchThreadgroups(MTLSize(width: idxHeads, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+                    enc.memoryBarrier(scope: .buffers)
+                }
                 var idxP = IndexerParams(
                     T: 1, pos0: UInt32(slot.position), qChannels: UInt32(qChannels),
                     idxHeads: UInt32(idxHeads), idxDim: UInt32(idxDim),
                     topKPools: UInt32(topKPools), listStride: UInt32(listStride), scoreStride: UInt32(maxBlocks)
                 )
-                encodeBatchSlotIndexerSelect(
-                    enc, qFullRow: qFullRow, idxWRow: idxWRow, pooledKeys: slot.state.pooledKeys,
-                    listRow: listRow, countRow: countRow,
-                    midPools: ((slot.position + 1) >> poolShift) - windowTokens,
+                let midPools = ((slot.position + 1) >> poolShift) - windowTokens
+                if !encodeMZFBatchSlotIndexerSelect(
+                    enc, qFullRow: qFullRow, idxWRow: idxWRow, ls: slot.state,
+                    listRow: listRow, countRow: countRow, midPools: midPools,
                     effIdxHeads: idxHeads, idxP: &idxP
-                )
+                ) {
+                    encodeBatchSlotIndexerSelect(
+                        enc, qFullRow: qFullRow, idxWRow: idxWRow, pooledKeys: slot.state.pooledKeys,
+                        listRow: listRow, countRow: countRow, midPools: midPools,
+                        effIdxHeads: idxHeads, idxP: &idxP
+                    )
+                }
             }
         }
         let disjointNoPE = slotPartials(slot: B - 1) != nil
@@ -154,8 +177,14 @@ extension QWMLAAttnOperator {
                 kvLoraRank: UInt32(kvLoraRank), topKPools: UInt32(topKPools), listStride: UInt32(listStride),
                 kvMode: kvCode
             )
-            let split = (sparseAttnMMAEnabled && kvCode <= 2 && qHeads % 16 == 0) ? psoSparseAttnSplit : nil
-            guard let attendPSO = split?.attend ?? psoSparseAttn else { return }
+            let rawSplitAttend = psoSparseAttnSplit?.attend.forMode(kvCode)
+            let splitTptgOk = psoSparseAttnSplit.map {
+                (rawSplitAttend?.effectiveMaxThreadsPerThreadgroup ?? 0) >= $0.attendThreads
+            } ?? false
+            let split = (sparseAttnMMAEnabled && kvCode <= 2 && qHeads % 16 == 0 && splitTptgOk)
+                ? psoSparseAttnSplit : nil
+            let splitAttend = split != nil ? rawSplitAttend : nil
+            guard let attendPSO = splitAttend ?? psoSparseAttn else { return }
             let slotParts = split != nil ? (disjointNoPE ? slotPartials(slot: b) : (partOScratch, partMLScratch)) : nil
             enc.setComputePipelineState(attendPSO)
             qAbsRow.bind(enc, index: 0)
@@ -164,12 +193,12 @@ extension QWMLAAttnOperator {
             listRow.bind(enc, index: 5)
             (slotParts?.partO ?? uLatRow).bind(enc, index: 6)
             enc.setBytes(&attnP, length: MemoryLayout<SparseAttnParams>.stride, index: 7)
-            if let split, let parts = slotParts {
+            if let split, let splitAttend, let parts = slotParts {
                 parts.partML.bind(enc, index: 8)
-                let tpg = split.attend.clampedPowerOfTwoThreads(split.attendThreads, unit: 128)
+                let tpg = splitAttend.clampedPowerOfTwoThreads(split.attendThreads, unit: split.attendThreads)
                 enc.dispatchCheckedThreadgroups(
                     MTLSize(width: 1, height: qHeads / 16, depth: attnSplits),
-                    threadsPerThreadgroup: MTLSize(width: tpg, height: 1, depth: 1), pipeline: split.attend)
+                    threadsPerThreadgroup: MTLSize(width: tpg, height: 1, depth: 1), pipeline: splitAttend)
                 if disjointNoPE {
                     nopeCombines.append((b, attnP, parts.partO, parts.partML))
                 } else {

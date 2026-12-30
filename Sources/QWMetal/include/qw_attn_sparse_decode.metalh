@@ -125,9 +125,13 @@ METAL_FUNC void lsa_decode_sparse_impl(
     const device half* qgateQ = BATCHED ? (qgate + uint64_t(qi) * QW_QPROJ_OUT) : qgate;
     const device half* knewQ  = BATCHED ? (knew + uint64_t(qi) * QW_ROW) : knew;
     const device half* vnewQ  = BATCHED ? (vnew + uint64_t(qi) * QW_ROW) : vnew;
-    const device int*  bList  = BATCHED ? (blockList + uint64_t(qi) * listStride) : blockList;
-    const uint totalCompleteBlocks = (C + 1u) >> 2u;
-    const uint uCount = min(BATCHED ? blockCountBuf[qi] : blockCountBuf[0], totalCompleteBlocks);
+    const bool sharedList = BATCHED && (listStride == 0u);
+    const device int*  bList  = (BATCHED && !sharedList) ? (blockList + uint64_t(qi) * listStride) : blockList;
+    const uint totalCompleteBlocks = sharedList ? ((cBase + 1u) >> 2u) : ((C + 1u) >> 2u);
+    uint uCount = min((BATCHED && !sharedList) ? blockCountBuf[qi] : blockCountBuf[0], totalCompleteBlocks);
+    if (sharedList) {
+        while (uCount > 0u && uint(bList[uCount - 1u]) >= totalCompleteBlocks) { --uCount; }
+    }
     const uint tailStart = totalCompleteBlocks * 4u;
     const uint nTailPool = (C > tailStart) ? (C - tailStart) : 0u;
     const uint totalSelectedKeys = uCount * 4u + nTailPool + 1u;

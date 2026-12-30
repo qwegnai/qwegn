@@ -18,13 +18,16 @@ extension FNGPUBatchScheduler {
                 }
             }
 
+            let sCap4 = slotCapacity(totalSlots: Self.maxSlots)
             if let pollExternalPending, !externalPollBlocked {
                 let activeNow = coordinator.activeSlotIndices()
                 let slot0Unbatched = activeNow.count == 1
                     && activeNow[0] == 0
                     && coordinator.job(at: 0)?.inBatchMode == false
+                let slot0Promotable = slot0Unbatched
+                    && coordinator.job(at: 0).map { canPromoteSlot0($0, sCap4: sCap4) } == true
                 let freeSlots = Self.maxSlots - activeNow.count
-                if !activeNow.isEmpty && !slot0Unbatched && freeSlots > 0 && !coordinator.hasPending {
+                if !activeNow.isEmpty && (!slot0Unbatched || slot0Promotable) && freeSlots > 0 && !coordinator.hasPending {
                     let polled = pollExternalPending(freeSlots)
                     if !polled.isEmpty {
                         let converted = convertScheduledJobs(polled)
@@ -37,7 +40,6 @@ extension FNGPUBatchScheduler {
                 }
             }
 
-            let sCap4 = slotCapacity(totalSlots: Self.maxSlots)
             let newlyAdmitted = admitWaitingJobs(sCap4: sCap4)
 
             if let requeueExternalDelayed, coordinator.hasPending {
@@ -62,6 +64,7 @@ extension FNGPUBatchScheduler {
                     || allActiveSlots.contains(where: { $0 > 0 })
                     || (coordinator.job(at: allActiveSlots[0])?.inBatchMode == true)
                 if useMultiSlot {
+                    flushActiveSpecRoundSlotIfNeeded()
                     flushSingleSlot0IfNeeded()
                     do {
                         try ensureBatchResources()
@@ -74,7 +77,26 @@ extension FNGPUBatchScheduler {
                     if let job0 = coordinator.job(at: 0), job0.session.deferredPrefixSave != nil {
                         engine.finalizeDeferredPrefixSave(&job0.session)
                     }
+                    let promotedSlot0 = !newlyAdmitted.contains(0)
+                        && coordinator.job(at: 0)?.inBatchMode == false
                     for s in allActiveSlots { coordinator.job(at: s)?.inBatchMode = true }
+                    if promotedSlot0, let job0 = coordinator.job(at: 0) {
+                        if supportsMultiSlotSpeculation {
+                            engine.flushPendingDFlashContextSync(&job0.session, slot: engine.dflash?.sessionSlots.first)
+                            job0.session.useSpec = job0.useSpec
+                        } else {
+                            job0.session.useSpec = false
+                            job0.session.dflashPendingCtxPos = 0
+                            job0.session.dflashPendingCtxCount = 0
+                            job0.session.dflashPreprojGen = 0
+                            engine.dflash?.invalidatePreprojectedContext()
+                            if engine.mtp != nil {
+                                engine.residentKVWatermark.hasMTPBySlot[0] = false
+                            }
+                        }
+                        job0.session.headToken = -1
+                        promoteSlot0ToBatchPartitions(usedTokens: job0.session.history.count)
+                    }
                 }
 
                 let hadDecodingPeer = allActiveSlots.contains { slotIdx in
@@ -107,6 +129,7 @@ extension FNGPUBatchScheduler {
             let activeSlots = coordinator.activeSlotIndices()
             if activeSlots.isEmpty {
                 let parked = coordinator.tryParkDriverIfIdle {
+                    flushActiveSpecRoundSlotIfNeeded()
                     flushSingleSlot0IfNeeded()
                     cleanupExtraSlotsBeforeSingleMode()
                     activateSlot(0, totalSlots: 1)
@@ -115,30 +138,65 @@ extension FNGPUBatchScheduler {
                 continue
             }
 
-            // Recover Slot 0 to full-capacity single-stream mode once other batch slots drain.
-            if activeSlots.count == 1 && activeSlots[0] == 0,
-               let job0 = coordinator.job(at: 0), job0.inBatchMode,
+            // Recover lone surviving job to full-capacity single-stream Slot 0 once other batch slots drain.
+            if activeSlots.count == 1,
+               let loneSlot = activeSlots.first,
+               let loneJob = coordinator.job(at: loneSlot),
+               loneJob.inBatchMode, !loneJob.isPrefilling,
+               !hasLegacyWardClusters,
                !coordinator.hasPending && QWBatchAdmissionCounter.preparingCount == 0 {
-                cleanupExtraSlotsBeforeSingleMode()
-                job0.inBatchMode = false
-                if job0.generatedTokens.count <= 1
-                    && (engine.dflash == nil || job0.session.dflashCacheOffset == job0.session.history.count) {
-                    job0.session.useSpec = job0.useSpec
+                let remaining = loneJob.maxNew - loneJob.generatedTokens.count
+                let shouldRecover = (loneSlot == 0)
+                    || (remaining >= 16)
+                    || !QWBatchPartitionSelection.fitsSlotCapacity(
+                        usedTokens: loneJob.session.history.count,
+                        remainingTokens: remaining,
+                        slotCapacity: sCap4
+                    )
+                if shouldRecover {
+                    decodeStepsRemainingBeforePrefill = 0
+                    recoverSingleJobToSlot0(fromSlot: loneSlot, job: loneJob)
                 }
             }
 
             // Single-stream fast path on Slot 0 (full capacity + speculative decoding).
-            if activeSlots.count == 1 && activeSlots[0] == 0,
+            if activeSlots.count == 1,
                let job = coordinator.job(at: 0), !job.inBatchMode, !job.isPrefilling {
                 stepSingleStreamJob(job)
                 continue
             }
 
-            let decodingSlots = activeSlots.filter { coordinator.job(at: $0)?.isPrefilling == false }
+            let currentSlots = coordinator.activeSlotIndices()
+            let decodingSlots = currentSlots.filter { coordinator.job(at: $0)?.isPrefilling == false }
+            let pfSlotBeforeDecode = currentSlots.first(where: { coordinator.job(at: $0)?.isPrefilling == true })
             if !decodingSlots.isEmpty {
-                stepMultiSlotBatch(activeSlots: decodingSlots, sCap4: sCap4)
+                if let pfSlot = pfSlotBeforeDecode,
+                   let pfJob = coordinator.job(at: pfSlot),
+                   decodeStepsRemainingBeforePrefill <= 0 {
+                    let effCursor = max(pfJob.prefillCursor, pfJob.session.prefillPos)
+                    decodeStepsRemainingBeforePrefill = QWInterleavedPrefillGate.decodeStepsBeforePrefillSlice(
+                        lastPrefillSliceMs: pfJob.lastPrefillSliceMs,
+                        lastDecodeStepMs: lastBatchDecodeWallMs,
+                        prefillCursor: effCursor
+                    )
+                }
+                if shouldRunMultiSlotSpeculativeRoundRobin(activeSlots: decodingSlots, sCap4: sCap4) {
+                    stepMultiSlotSpeculativeRound(activeSlots: decodingSlots, sCap4: sCap4)
+                } else {
+                    stepMultiSlotBatch(activeSlots: decodingSlots, sCap4: sCap4)
+                }
+                if pfSlotBeforeDecode != nil {
+                    decodeStepsRemainingBeforePrefill -= 1
+                    let stillHasDecode = coordinator.activeSlotIndices().contains {
+                        coordinator.job(at: $0)?.isPrefilling == false
+                    }
+                    if stillHasDecode && decodeStepsRemainingBeforePrefill > 0 {
+                        continue
+                    }
+                }
             }
-            if let pfSlot = activeSlots.first(where: { coordinator.job(at: $0)?.isPrefilling == true }),
+            decodeStepsRemainingBeforePrefill = 0
+            if let pfSlot = coordinator.activeSlotIndices().first(where: { coordinator.job(at: $0)?.isPrefilling == true }),
                let pfJob = coordinator.job(at: pfSlot) {
                 let hasDecodingNow = coordinator.activeSlotIndices().contains {
                     coordinator.job(at: $0)?.isPrefilling == false
@@ -153,18 +211,42 @@ extension FNGPUBatchScheduler {
         }
     }
 
+    private var hasLegacyWardClusters: Bool {
+        guard engine.lsaClusterRegion != nil else { return false }
+        let effectiveBlock = (!engine.lsaConfig.hasExplicitClusterBlockOverride
+            && engine.lsaConfig.clusterBlock == QWLSAConfig.defaultClusterBlock)
+            ? QWLSAConfig.emeansClusterBlock
+            : engine.lsaConfig.alignedClusterBlock
+        return effectiveBlock < QWLSAConfig.emeansClusterBlock
+    }
+
+    private func canPromoteSlot0(_ job0: FNBatchJob, sCap4: Int) -> Bool {
+        guard !hasLegacyWardClusters,
+              !job0.inBatchMode,
+              !job0.isPrefilling,
+              job0.session.pendingTokens.isEmpty else { return false }
+        return QWBatchPartitionSelection.fitsSlotCapacity(
+            usedTokens: job0.session.history.count,
+            remainingTokens: job0.maxNew - job0.generatedTokens.count,
+            slotCapacity: sCap4
+        )
+    }
+
     private func admitWaitingJobs(sCap4: Int) -> [Int] {
         coordinator.withPendingAndSlots { pendingQueue, activeJobs in
             guard !pendingQueue.isEmpty else { return [] }
             let slot0Fits: Bool
+            let slot0Promotable: Bool
             if let j0 = activeJobs[0] {
                 slot0Fits = QWBatchPartitionSelection.fitsSlotCapacity(
                     usedTokens: j0.session.history.count,
                     remainingTokens: j0.maxNew - j0.generatedTokens.count,
                     slotCapacity: sCap4
                 )
+                slot0Promotable = canPromoteSlot0(j0, sCap4: sCap4)
             } else {
                 slot0Fits = true
+                slot0Promotable = false
             }
             let demands = pendingQueue.map {
                 QWBatchPartitionSelection.SlotAdmissionDemand(promptCount: $0.prompt.count, maxNew: $0.maxNew)
@@ -174,6 +256,7 @@ extension FNGPUBatchScheduler {
                 slotCapacity: sCap4,
                 slot0ActiveInBatchMode: activeJobs[0]?.inBatchMode == true,
                 slot0FitsInBatch: slot0Fits,
+                canPromoteSlot0ToBatch: slot0Promotable,
                 occupiedSlots: activeJobs.map { $0 != nil },
                 pendingDemands: demands
             )
@@ -201,6 +284,9 @@ extension FNGPUBatchScheduler {
         }
         do {
             let prevRounds = job.session.roundTokenCounts.count
+            let prevLast = job.session.roundTokenCounts.last ?? 0
+            let prevProp = job.session.specProposals
+            let prevAcc = job.session.specAccepted
             let remainingMaxNew = max(1, min(job.maxNew, capLimit) - job.generatedTokens.count)
             let started = Date()
             let nextTok = try engine.encodeDecodeToken(
@@ -213,10 +299,27 @@ extension FNGPUBatchScheduler {
             if gpuMs > 0 && reported > 0 {
                 onStepTiming?(gpuMs, reported)
             }
+            let propDelta = job.session.specProposals - prevProp
+            if propDelta > 0 {
+                let cfg = job.session.sampler.config
+                sharedBatchModeSelector().observeSingleSpecStep(
+                    slotID: ObjectIdentifier(job).hashValue,
+                    isStochastic: !cfg.isGreedy || cfg.repetitionPenalty != 1.0,
+                    roundMs: measured, accepted: job.session.specAccepted - prevAcc, proposed: propDelta,
+                    kvTokens: effectiveKVTokens(for: job)
+                )
+            }
             job.stepMs.append(reported)
-            if job.session.roundTokenCounts.count > prevRounds || !job.session.roundTokenCounts.isEmpty {
-                job.stepTokenCounts = job.session.roundTokenCounts
-            } else {
+            let curRounds = job.session.roundTokenCounts.count
+            if curRounds > prevRounds {
+                job.stepTokenCounts.append(contentsOf: job.session.roundTokenCounts[prevRounds...])
+            } else if curRounds > 0, let curLast = job.session.roundTokenCounts.last, curLast != prevLast {
+                if !job.stepTokenCounts.isEmpty {
+                    job.stepTokenCounts[job.stepTokenCounts.count - 1] = curLast
+                } else {
+                    job.stepTokenCounts.append(curLast)
+                }
+            } else if job.session.roundTokenCounts.isEmpty {
                 job.stepTokenCounts.append(1)
             }
             singleSlot0Dirty = true
@@ -232,6 +335,7 @@ extension FNGPUBatchScheduler {
     }
 
     private func stepMultiSlotBatch(activeSlots: [Int], sCap4: Int) {
+        flushActiveSpecRoundSlotIfNeeded()
         flushSingleSlot0IfNeeded()
         currentActiveSlot = -1
         currentTotalSlots = Self.maxSlots
@@ -251,10 +355,22 @@ extension FNGPUBatchScheduler {
             if engine.residentKVHistoryBySlot[s]?.count == prevCount {
                 engine.residentKVHistoryBySlot[s]?.append(Int64(tok))
             }
+            // Non-speculative batched forward advances trunk KV without updating MTP/DFlash KV;
+            // keep touched slots out of multi-slot neural speculation until single-slot recovery resyncs.
+            job.session.useSpec = false
+            job.session.headToken = -1
+            job.session.mtpGPUProposalsValidOnSlot = false
+            job.session.dflashPendingCtxPos = 0
+            job.session.dflashPendingCtxCount = 0
+            job.session.dflashPreprojGen = 0
+            if engine.mtp != nil {
+                engine.residentKVWatermark.hasMTPBySlot[s] = false
+            }
             slotStates[s].highWaterPos = max(slotStates[s].highWaterPos, job.session.history.count)
             validSlots.append(s)
             histories.append(job.session.history)
         }
+        if engine.dflash != nil { engine.dflash?.invalidatePreprojectedContext() }
         guard !validSlots.isEmpty, let bStack = batchStack else { return }
 
         let allGreedy = validSlots.allSatisfy { s in
@@ -277,6 +393,14 @@ extension FNGPUBatchScheduler {
                 skipLogits: allGreedy
             )
             wallMs = Date().timeIntervalSince(started) * 1000.0
+            lastBatchDecodeWallMs = wallMs
+            let totalKV = validSlots.reduce(0) { acc, s in
+                guard let job = coordinator.job(at: s) else { return acc }
+                return acc + effectiveKVTokens(for: job)
+            }
+            sharedBatchModeSelector().observeBatchStep(
+                rows: validSlots.count, isStochastic: !allGreedy, ms: wallMs, totalKVTokens: totalKV
+            )
             let gpuMs = bStack.lastGPUMillis
             if gpuMs > 0 && wallMs > 0 {
                 onStepTiming?(gpuMs, wallMs)
@@ -325,7 +449,7 @@ extension FNGPUBatchScheduler {
     private func prefillAdmittedJob(slot s: Int, job: FNBatchJob, sCap4: Int) throws {
         if job.inBatchMode {
             activateSlot(s, totalSlots: Self.maxSlots)
-            job.session.useSpec = (s == 0) ? job.useSpec : false
+            job.session.useSpec = (supportsMultiSlotSpeculation || s == 0) ? job.useSpec : false
         } else {
             cleanupExtraSlotsBeforeSingleMode()
             activateSlot(0, totalSlots: 1)
@@ -357,8 +481,11 @@ extension FNGPUBatchScheduler {
             chunkStart = end
         }
         job.prefillSeconds = Date().timeIntervalSince(prefillStart)
-        if job.inBatchMode { job.session.useSpec = false }
+        if job.inBatchMode && !supportsMultiSlotSpeculation { job.session.useSpec = false }
         let syncSlot = job.inBatchMode ? s : 0
+        if job.inBatchMode && supportsMultiSlotSpeculation {
+            engine.flushPendingDFlashContextSync(&job.session, slot: engine.activeDFlashSlot)
+        }
         syncSlotFromEngine(syncSlot)
         slotStates[syncSlot].highWaterPos = engine.highWaterPos
         job.position = job.prompt.count
@@ -380,7 +507,7 @@ extension FNGPUBatchScheduler {
 
     private func beginInterleavedPrefillJob(slot s: Int, job: FNBatchJob, sCap4: Int) throws {
         activateSlot(s, totalSlots: Self.maxSlots)
-        job.session.useSpec = false
+        job.session.useSpec = supportsMultiSlotSpeculation ? job.useSpec : false
         let activeCap = min(sCap4, engine.activeCapacity)
         guard job.prompt.count < activeCap else {
             throw FNGPUError.contextDoesNotFit(requested: job.prompt.count + 1,
@@ -397,27 +524,54 @@ extension FNGPUBatchScheduler {
         job.effectiveMaxNew = effectiveMaxNew
         job.prefillCursor = 0
         job.prefillWallAcc = 0
+        job.prefillSliceEMAmsPerTok = nil
+        job.lastPrefillSliceMs = nil
         job.isPrefilling = true
     }
 
     private func stepInterleavedPrefillSlice(slot s: Int, job: FNBatchJob, hasDecodingPeers: Bool) throws {
+        flushActiveSpecRoundSlotIfNeeded()
         activateSlot(s, totalSlots: Self.maxSlots)
         job.session.plePrecomputed = false
         let fullChunk = engine.dynamicPrefillChunkRows(forTotalTokens: job.prompt.count)
-        let configuredSlice = QWInterleavedPrefillGate.sliceTokens
-        let stepRows = hasDecodingPeers && configuredSlice > 0 ? min(configuredSlice, fullChunk) : fullChunk
-        let start = job.prefillCursor
+        let effectiveCursor = max(job.prefillCursor, job.session.prefillPos)
+        let stepRows = (hasDecodingPeers && QWInterleavedPrefillGate.isEnabled)
+            ? QWInterleavedPrefillGate.adaptiveSliceTokens(
+                prefillCursor: effectiveCursor,
+                measuredMsPerToken: job.prefillSliceEMAmsPerTok,
+                maxChunkRows: fullChunk
+            )
+            : fullChunk
+        let start = effectiveCursor
         let end = min(start + max(1, stepRows), job.prompt.count)
-        let isFirst = (start == 0)
+        let isFirst = (job.prefillCursor == 0 && !job.session.restoreDone)
         let isLast = (end == job.prompt.count)
+        let posBefore = job.session.prefillPos
         let t0 = Date()
-        let firstTok = try engine.encodePrefillChunk(&job.session, chunk: start..<end, runsHead: isLast)
-        job.prefillWallAcc += Date().timeIntervalSince(t0)
+        let firstTok = try engine.encodePrefillChunk(
+            &job.session, chunk: start..<end, runsHead: isLast, strictSliceLimit: hasDecodingPeers && !isLast
+        )
+        let sliceSec = Date().timeIntervalSince(t0)
+        job.prefillWallAcc += sliceSec
         if isFirst {
             onCacheEvaluated?(job.session)
         }
-        syncSlotFromEngine(s)
-        slotStates[s].highWaterPos = engine.highWaterPos
+        let prefillBase = isFirst ? max(posBefore, job.session.prefillProgressBasePos) : posBefore
+        let computedRows = job.session.prefillPos - prefillBase
+        if computedRows > 0 && !(isFirst && job.session.prefixCacheHit) {
+            let sliceMs = sliceSec * 1000.0
+            job.lastPrefillSliceMs = sliceMs
+            if computedRows >= 32 {
+                let inst = sliceMs / Double(computedRows)
+                job.prefillSliceEMAmsPerTok = job.prefillSliceEMAmsPerTok.map { 0.7 * $0 + 0.3 * inst } ?? inst
+            }
+        }
+        let syncSlot = s
+        if supportsMultiSlotSpeculation {
+            engine.flushPendingDFlashContextSync(&job.session, slot: engine.activeDFlashSlot)
+        }
+        syncSlotFromEngine(syncSlot)
+        slotStates[syncSlot].highWaterPos = engine.highWaterPos
         job.prefillCursor = isLast ? end : max(end, min(max(0, job.prompt.count - 1), job.session.prefillPos))
         guard isLast else { return }
 
@@ -438,8 +592,10 @@ extension FNGPUBatchScheduler {
         }
     }
 
-    private func recoverAfterCommandQueueFault(_ error: any Error) {
+    func recoverAfterCommandQueueFault(_ error: any Error) {
         guard QWHal.isCommandQueuePoisonError(error) else { return }
+        lastSpecRoundSlot = nil
+        specRoundQuantumRemaining = 0
         for s in coordinator.activeSlotIndices() {
             if let activeJob = coordinator.job(at: s) {
                 finishJob(slot: s, job: activeJob, error: error)

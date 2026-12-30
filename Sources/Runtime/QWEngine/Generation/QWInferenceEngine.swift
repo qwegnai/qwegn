@@ -8,6 +8,7 @@ import Foundation
 import QWCore
 import QWHead
 import QWKV
+import QWQuant
 
 /// What an engine can do, what its cache holds, and how it generates.
 /// The engine-neutral surface: it names no family and no concrete type,
@@ -40,6 +41,9 @@ public protocol QWInferenceEngine: AnyObject, Sendable {
     /// engine that does not must refuse a constrained request.
     var supportsTokenConstraints: Bool { get }
 
+    /// Optional embedded rank-1 adapter metadata carried by the loaded pack.
+    var rank1AdapterProvenance: QWRank1AdapterProvenance? { get }
+
     /// Runs one generation.
     func generate(request: QWGenerationRequest, onToken: ((Int) -> Bool)?) throws -> QWGenerationResult
 
@@ -56,6 +60,10 @@ public protocol QWInferenceEngine: AnyObject, Sendable {
 
     /// Unmounts all pinned shared-base prefixes from the warm prefix store.
     func unmountSharedBasePrefixes()
+
+    /// Evicts non-shared-base warm-RAM prefix entries untouched since before `cutoff`, spilling to Cold SSD when active.
+    @discardableResult
+    func evictIdleWarmPrefixes(olderThan cutoff: Date) -> Int
 
     /// Non-mutating probe checking whether `tokens` (plus optional `cacheSalt`) are currently resident.
     func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool
@@ -78,6 +86,7 @@ extension QWInferenceEngine {
     public func hasCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool { false }
     public func configurePrefixCache(_ config: QWCacheConfig) throws {}
     public var supportsTokenConstraints: Bool { false }
+    public var rank1AdapterProvenance: QWRank1AdapterProvenance? { nil }
 
     public func buildStandalonePrefixCache(
         tokens: [Int],
@@ -106,6 +115,8 @@ extension QWInferenceEngine {
     }
 
     public func unmountSharedBasePrefixes() {}
+    @discardableResult
+    public func evictIdleWarmPrefixes(olderThan _: Date) -> Int { 0 }
 
     public func exportPrefillTaps(
         sequences: [[Int]],

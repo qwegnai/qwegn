@@ -49,6 +49,9 @@ public final class QWLSAOperator: @unchecked Sendable {
     public static let emeansProbeClusters = 320
 
     public let config: QWLSAConfig
+    public let mzfMode: QWMZFMode
+    public let pooledPolarRmsByteOff: Int
+    public let isLayerSlidingWindow: [Bool]
     public let isEmeansCoarse: Bool
     public let isMultiHeadDirect: Bool
     public let qIndexStride: Int
@@ -77,17 +80,25 @@ public final class QWLSAOperator: @unchecked Sendable {
     public let loopReusePlan: QWLSALoopReusePlan
     /// Session whose indexer pools and Ward clusters the layers currently hold.
     public weak var stateOwner: AnyObject? {
-        didSet { coarsePipeline?.resetWatermarks() }
+        didSet {
+            coarsePipeline?.resetWatermarks()
+            resetMHCoarseWatermarks()
+        }
     }
 
     public func truncatePosition(_ validPosition: Int) {
         coarsePipeline?.truncatePosition(validPosition, poolShift: 2)
+        let maxCoarse = max(0, validPosition) / 16
+        for i in mhCoarseWatermarks.indices where mhCoarseWatermarks[i] > maxCoarse {
+            mhCoarseWatermarks[i] = maxCoarse
+        }
     }
 
     public let qIdxScratch: QWTensorValue
     public let scoreScratch: QWTensorValue
     public let blockListScratch: QWTensorValue
     public let blockCountScratch: QWTensorValue
+    public let rooflineCalibrator = QWLSARooflineCalibrator()
     let reuseBlockLists: [QWTensorValue]
     let reuseBlockCounts: [QWTensorValue]
 
@@ -98,6 +109,8 @@ public final class QWLSAOperator: @unchecked Sendable {
     let psoWardCluster: any MTLComputePipelineState
     let psoSelectBlocks: any MTLComputePipelineState
     let psoSelectScore: any MTLComputePipelineState
+    let psoSelectScoreNAX: (any MTLComputePipelineState)?
+    let psoSelectScoreMMA: (any MTLComputePipelineState)?
     let psoSelectHist2: any MTLComputePipelineState
     let psoSelectExpand: any MTLComputePipelineState
     let psoSelectFinalize: any MTLComputePipelineState
@@ -106,6 +119,8 @@ public final class QWLSAOperator: @unchecked Sendable {
     let psoPoolKeysMH: any MTLComputePipelineState
     let psoPoolCoarseMH: any MTLComputePipelineState
     let psoMHScoreHeads: any MTLComputePipelineState
+    let psoMHScoreHeadsNAXLM4: (any MTLComputePipelineState)?
+    let psoMHScoreHeadsMMALM4: (any MTLComputePipelineState)?
     let psoMHReduceLSE: any MTLComputePipelineState
     let psoMHAggHist: any MTLComputePipelineState
     let psoMHCollect: any MTLComputePipelineState
@@ -132,6 +147,18 @@ public final class QWLSAOperator: @unchecked Sendable {
     let selMarkStride: Int
     static let selectCandidateCap = 16384
     static let deltaMagic: UInt64 = 0x31544C4441534C51 // "QLSADLT1"
+    static let polarDeltaMagic: UInt64 = 0x32544C4441534C51 // "QLSADLT2"
+    static let mhPolarDeltaMagic: UInt64 = 0x33544C4441534C51 // "QLSADLT3"
+    public var usesPolarPooledKeys: Bool { !isMultiHeadDirect && mzfMode.usesPolarSidecars && pooledPolarRmsByteOff > 0 }
+    public var usesPolarMHKeys: Bool { isMultiHeadDirect && mzfMode.usesPolarSidecars }
+    public var usesZonoCone: Bool { false }
+    var hasCoarseMHPool: Bool { isMultiHeadDirect && (!usesPolarMHKeys || maxBlocks > mhOneStageCap) }
+    var forceScalarMHScoring: Bool = ProcessInfo.processInfo.environment["QW_LSA_MH_SCALAR"] == "1"
+    var mhCoarseWatermarks: [Int]
+    var activeDeltaMagic: UInt64 {
+        usesPolarMHKeys ? Self.mhPolarDeltaMagic : (usesPolarPooledKeys ? Self.polarDeltaMagic : Self.deltaMagic)
+    }
+    var activeSnapshotLeaderIndices: [Int] { loopReusePlan.uniqueLeaderIndices.filter { !isLayerSlidingWindow[$0] } }
     /// Route centroid-filter-regime selections through the multi-threadgroup selector
     /// (bit-identical to `qwg_lsa_select_blocks`). Disabled only by parity tests.
     var useParallelSelect = true
@@ -150,7 +177,9 @@ public final class QWLSAOperator: @unchecked Sendable {
                 layerWeights: [LayerWeights],
                 maxContext: Int,
                 maxPrefillChunk: Int = 512,
-                isMultiHeadDirect: Bool? = nil) throws {
+                isMultiHeadDirect: Bool? = nil,
+                layerSlidingWindows: [Int]? = nil,
+                mzfMode explicitMZFMode: QWMZFMode? = nil) throws {
         self.hal = hal
         self.geometry = geometry
         let strategy = config.resolvingRuntimeStrategy(
@@ -178,17 +207,27 @@ public final class QWLSAOperator: @unchecked Sendable {
                 : strategy.config
         }
         let emeans = !mhDirect && (resolvedConfig.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
+        let resolvedMZF = QWMZFMode.resolved(
+            requested: explicitMZFMode ?? resolvedConfig.mzfMode,
+            capabilities: Self.mzfCapabilities(
+                isMultiHeadDirect: mhDirect, indexDim: indexDim, sliceDim: geometry.lsaHeadSliceDim,
+                isMetal4TensorCapable: hal.caps.isMetal4TensorCapable,
+                supportsSimdgroupMMA: hal.caps.supportsSimdgroupMMA))
         self.config = resolvedConfig
+        self.mzfMode = resolvedMZF
         self.isEmeansCoarse = emeans
         let qIdxStride = mhDirect ? (geometry.qHeads * geometry.lsaHeadSliceDim) : indexDim
         self.isMultiHeadDirect = mhDirect
         self.qIndexStride = qIdxStride
         self.kL2Clip = max(0, geometry.descriptor.inkling2Config?.qkL2ClipThreshold ?? 0)
-        let pMeta = (geometry.kvHeads * 4 + 15) & ~15
+        let usePolarMH = mhDirect && resolvedMZF.usesPolarSidecars
+        let pMeta = (geometry.kvHeads * (usePolarMH ? 2 : 4) + 15) & ~15
         let pRow = (pMeta + ((geometry.kvHeads * geometry.lsaHeadSliceDim) >> 1) + 15) & ~15
+        let usePolar = !mhDirect && resolvedMZF.usesPolarSidecars
         self.pooledMetaBytes = mhDirect ? pMeta : 0
-        self.pooledRowBytes = mhDirect ? pRow : (indexDim * 2)
+        self.pooledRowBytes = mhDirect ? pRow : (usePolar ? (indexDim / 2 + 2) : (indexDim * 2))
         self.pendingRowElems = mhDirect ? (geometry.kvHeads * geometry.lsaHeadSliceDim) : indexDim
+        self.mhCoarseWatermarks = Array(repeating: 0, count: layerWeights.count)
         self.maxContext = max(512, maxContext)
         self.maxPrefillChunk = max(32, maxPrefillChunk)
         self.indexDim = indexDim
@@ -201,6 +240,9 @@ public final class QWLSAOperator: @unchecked Sendable {
         while rc < self.maxPrefillChunk * 2 { rc <<= 1 }
         let ringCap = rc
         let maxBlocks = max(128, (self.maxContext + 3) / 4)
+        self.pooledPolarRmsByteOff = usePolar
+            ? QWPolarSlabLayout.alignedSlab(rows: maxBlocks, dim: indexDim, rowAlignment: 1, byteAlignment: 64).scaleByteOff
+            : 0
         let maxCoarseBlocks = max(1, maxBlocks / 4)
         let mhCoarseCap = min(4096, max(2048, resolvedConfig.budgetBlocks * 2))
         let mhFineCandCap = mhCoarseCap * 4
@@ -226,6 +268,11 @@ public final class QWLSAOperator: @unchecked Sendable {
         self.psoWardCluster = try hal.pipeline("qwg_lsa_ward_cluster_512")
         self.psoSelectBlocks = try hal.pipeline("qwg_lsa_select_blocks")
         self.psoSelectScore = try hal.pipeline("qwg_lsa_select_score")
+        let canWardDim = !mhDirect && (indexDim == 64 || indexDim == 128)
+        self.psoSelectScoreNAX = (canWardDim && hal.caps.isMetal4TensorCapable)
+            ? try hal.pipeline("qwg_lsa_select_score_nax") : nil
+        self.psoSelectScoreMMA = (canWardDim && !hal.caps.isMetal4TensorCapable && hal.caps.supportsSimdgroupMMA)
+            ? try hal.pipeline("qwg_lsa_select_score_mma") : nil
         self.psoSelectHist2 = try hal.pipeline("qwg_lsa_select_hist2")
         self.psoSelectExpand = try hal.pipeline("qwg_lsa_select_expand")
         self.psoSelectFinalize = try hal.pipeline("qwg_lsa_select_finalize")
@@ -234,6 +281,10 @@ public final class QWLSAOperator: @unchecked Sendable {
         self.psoPoolKeysMH = try hal.pipeline("qwg_lsa_pool_keys_mh")
         self.psoPoolCoarseMH = try hal.pipeline("qwg_lsa_pool_coarse_mh")
         self.psoMHScoreHeads = try hal.pipeline("qwg_lsa_mh_score_heads")
+        self.psoMHScoreHeadsNAXLM4 = (usePolarMH && hal.caps.isMetal4TensorCapable)
+            ? try hal.pipeline("qwg_lsa_mh_mzf_score_heads_nax_lm4") : nil
+        self.psoMHScoreHeadsMMALM4 = (usePolarMH && !hal.caps.isMetal4TensorCapable && hal.caps.supportsSimdgroupMMA)
+            ? try hal.pipeline("qwg_lsa_mh_mzf_score_heads_mma_lm4") : nil
         self.psoMHReduceLSE = try hal.pipeline("qwg_lsa_mh_reduce_lse")
         self.psoMHAggHist = try hal.pipeline("qwg_lsa_mh_agg_hist")
         self.psoMHCollect = try hal.pipeline("qwg_lsa_mh_collect")
@@ -244,6 +295,10 @@ public final class QWLSAOperator: @unchecked Sendable {
             : nil
 
         let nAttnLayers = layerWeights.count
+        let swFlags = (0..<nAttnLayers).map { i in
+            (layerSlidingWindows != nil && i < layerSlidingWindows!.count) ? (layerSlidingWindows![i] > 0) : false
+        }
+        self.isLayerSlidingWindow = swFlags
         let reusePlan = QWLSALoopReusePlan.build(
             physicalLayers: layerWeights.map(\.physicalLayer),
             enabled: resolvedConfig.crossLoopReuse,
@@ -258,7 +313,8 @@ public final class QWLSAOperator: @unchecked Sendable {
             emeans: emeans, physicalLayers: layerWeights.map(\.physicalLayer), reusePlan: reusePlan,
             qIndexStride: qIdxStride, isMultiHeadDirect: mhDirect,
             qHeads: geometry.qHeads, kvHeads: geometry.kvHeads, sliceDim: geometry.lsaHeadSliceDim,
-            budgetBlocks: resolvedConfig.budgetBlocks
+            budgetBlocks: resolvedConfig.budgetBlocks,
+            usePolarSidecars: resolvedMZF.usesPolarSidecars, isLayerSlidingWindow: swFlags
         )
         let layerOffsets = layout.layerOffsets
 
@@ -296,28 +352,35 @@ public final class QWLSAOperator: @unchecked Sendable {
             }
         }
         let kPendElems = self.pendingRowElems
+        let polarPoolHalfs = (self.pooledPolarRmsByteOff + maxBlocks * 2 + 1) / 2
+        let hasCoarseMH = mhDirect && (!usePolarMH || maxBlocks > mhOneStageCap)
         for i in 0..<nAttnLayers {
             let offs = layerOffsets[i]
+            let swOnly = swFlags[i]
             builtLayers.append(LayerState(
                 fullAttentionIndex: i,
-                wqIdx: QWTensorValue(region: reg, offset: offs.wqOff, shape: QWTensorShape([mhDirect ? 1 : indexDim, mhDirect ? 1 : inDim], .f16)),
-                wkIdx: QWTensorValue(region: reg, offset: offs.wkOff, shape: QWTensorShape([mhDirect ? 1 : indexDim, mhDirect ? 1 : inDim], .f16)),
-                kPending: QWTensorValue(region: reg, offset: offs.kPendOff, shape: QWTensorShape([ringCap, kPendElems], .f16)),
-                pooledKeys: mhDirect
-                    ? QWTensorValue(region: reg, offset: offs.pooledOff, shape: QWTensorShape([maxBlocks, pRow / 2], .f16))
-                    : QWTensorValue(region: reg, offset: offs.pooledOff, shape: QWTensorShape([maxBlocks, indexDim], .f16)),
-                pooledCoarseKeys: mhDirect
+                wqIdx: QWTensorValue(region: reg, offset: offs.wqOff, shape: QWTensorShape([mhDirect || swOnly ? 1 : indexDim, mhDirect || swOnly ? 1 : inDim], .f16)),
+                wkIdx: QWTensorValue(region: reg, offset: offs.wkOff, shape: QWTensorShape([mhDirect || swOnly ? 1 : indexDim, mhDirect || swOnly ? 1 : inDim], .f16)),
+                kPending: QWTensorValue(region: reg, offset: offs.kPendOff, shape: QWTensorShape([swOnly ? 1 : ringCap, swOnly ? 1 : kPendElems], .f16)),
+                pooledKeys: swOnly
+                    ? QWTensorValue(region: reg, offset: offs.pooledOff, shape: QWTensorShape([1, 1], .f16))
+                    : (mhDirect
+                        ? QWTensorValue(region: reg, offset: offs.pooledOff, shape: QWTensorShape([maxBlocks, pRow / 2], .f16))
+                        : (usePolar
+                            ? QWTensorValue(region: reg, offset: offs.pooledOff, shape: QWTensorShape([polarPoolHalfs], .f16))
+                            : QWTensorValue(region: reg, offset: offs.pooledOff, shape: QWTensorShape([maxBlocks, indexDim], .f16)))),
+                pooledCoarseKeys: (!swOnly && hasCoarseMH)
                     ? QWTensorValue(region: reg, offset: offs.coarsePooledOff, shape: QWTensorShape([maxCoarseBlocks, pRow / 2], .f16))
                     : QWTensorValue(region: reg, offset: offs.coarsePooledOff, shape: QWTensorShape([1, 1], .f16)),
                 centroids: QWTensorValue(
                     region: reg, offset: offs.centOff,
-                    shape: QWTensorShape([mhDirect ? 1 : maxBuckets, mhDirect ? 1 : indexDim], .f16)),
+                    shape: QWTensorShape([mhDirect || swOnly ? 1 : maxBuckets, mhDirect || swOnly ? 1 : indexDim], .f16)),
                 bucketMembers: QWTensorValue(
                     region: reg, offset: offs.memOff,
-                    shape: QWTensorShape([mhDirect ? 1 : (emeans ? maxSuperblocks * 512 : maxBuckets)], .i32)),
+                    shape: QWTensorShape([mhDirect || swOnly ? 1 : (emeans ? maxSuperblocks * 512 : maxBuckets)], .i32)),
                 bucketSizes: QWTensorValue(
                     region: reg, offset: offs.sizeOff,
-                    shape: QWTensorShape([mhDirect ? 1 : (emeans ? maxBuckets : max(1, maxBuckets / 4))], .i32))
+                    shape: QWTensorShape([mhDirect || swOnly ? 1 : (emeans ? maxBuckets : max(1, maxBuckets / 4))], .i32))
             ))
         }
         self.layers = builtLayers
@@ -440,19 +503,26 @@ public final class QWLSAOperator: @unchecked Sendable {
         physicalLayers: [Int], reusePlan: QWLSALoopReusePlan,
         qIndexStride: Int? = nil, isMultiHeadDirect: Bool = false,
         qHeads: Int = 0, kvHeads: Int = 0, sliceDim: Int = 0,
-        budgetBlocks: Int = QWLSAConfig.defaultBudget / QWLSAConfig.poolSize
+        budgetBlocks: Int = QWLSAConfig.defaultBudget / QWLSAConfig.poolSize,
+        usePolarSidecars: Bool = false,
+        isLayerSlidingWindow: [Bool]? = nil
     ) -> LayoutPlan {
         let mhValid = isMultiHeadDirect && qHeads > 0 && kvHeads > 0 && sliceDim > 0
+        let mhPolarValid = mhValid && usePolarSidecars && sliceDim >= 32 && sliceDim <= 256 && (sliceDim % 32) == 0
+        let polarValid = !mhValid && usePolarSidecars && (indexDim == 64 || indexDim == 128)
+        let polarSlab = QWPolarSlabLayout.alignedSlab(rows: maxBlocks, dim: indexDim, rowAlignment: 1, byteAlignment: 64)
         let resolvedQIdxStride = qIndexStride ?? (mhValid ? qHeads * sliceDim : indexDim)
         let pendingRowBytes = mhValid ? (kvHeads * sliceDim * 2) : (indexDim * 2)
-        let pooledMetaBytes = mhValid ? ((kvHeads * 4 + 15) & ~15) : 0
+        let pooledMetaBytes = mhValid ? ((kvHeads * (mhPolarValid ? 2 : 4) + 15) & ~15) : 0
         let pooledRowBytes = mhValid ? ((pooledMetaBytes + ((kvHeads * sliceDim) >> 1) + 15) & ~15) : (indexDim * 2)
+        let pooledPlaneBytes = mhValid ? (maxBlocks * pooledRowBytes) : (polarValid ? polarSlab.totalBytes : (maxBlocks * indexDim * 2))
         let maxCoarseBlocks = max(1, maxBlocks / 4)
         let mhCoarseCap = min(4096, max(2048, budgetBlocks * 2))
         let mhFineCandCap = mhCoarseCap * 4
         let mhOneStageCap = max(mhFineCandCap, 16_384)
+        let hasCoarseMH = mhValid && (!mhPolarValid || maxBlocks > mhOneStageCap)
         let oneStageMaxBlocks = min(maxBlocks, mhOneStageCap + 512)
-        let mhHeadScoreCols = max(oneStageMaxBlocks, maxCoarseBlocks)
+        let mhHeadScoreCols = max(oneStageMaxBlocks, hasCoarseMH ? maxCoarseBlocks : 1)
         var cursor = 0
         func align256(_ x: Int) -> Int { (x + 255) & ~255 }
         func reserve(_ bytes: Int) -> Int {
@@ -460,14 +530,22 @@ public final class QWLSAOperator: @unchecked Sendable {
             cursor = align256(cursor + max(256, bytes))
             return off
         }
+        var swaStubOff: Int? = nil
         var physWeightOffs: [Int: (wqOff: Int, wkOff: Int)] = [:]
         var uniqueWeightIndices: [Int] = []
         var layerOffsets = Array(repeating: LayerOffsets(
             wqOff: 0, wkOff: 0, kPendOff: 0, pooledOff: 0, coarsePooledOff: 0, centOff: 0, memOff: 0, sizeOff: 0
         ), count: physicalLayers.count)
         for (i, physLayer) in physicalLayers.enumerated() {
+            if let sw = isLayerSlidingWindow, i < sw.count, sw[i] {
+                let stub = swaStubOff ?? { let s = reserve(256); swaStubOff = s; return s }()
+                layerOffsets[i] = LayerOffsets(
+                    wqOff: stub, wkOff: stub, kPendOff: stub, pooledOff: stub,
+                    coarsePooledOff: stub, centOff: stub, memOff: stub, sizeOff: stub)
+                continue
+            }
             let leader = reusePlan.sourceForFullAttnLayer[i]
-            if leader != i {
+            if leader != i, !(isLayerSlidingWindow != nil && leader < isLayerSlidingWindow!.count && isLayerSlidingWindow![leader]) {
                 layerOffsets[i] = layerOffsets[leader]
                 continue
             }
@@ -483,8 +561,8 @@ public final class QWLSAOperator: @unchecked Sendable {
             layerOffsets[i] = LayerOffsets(
                 wqOff: wPair.wqOff, wkOff: wPair.wkOff,
                 kPendOff: reserve(ringCap * pendingRowBytes),
-                pooledOff: reserve(maxBlocks * pooledRowBytes),
-                coarsePooledOff: reserve(mhValid ? (maxCoarseBlocks * pooledRowBytes) : 256),
+                pooledOff: reserve(pooledPlaneBytes),
+                coarsePooledOff: reserve(hasCoarseMH ? (maxCoarseBlocks * pooledRowBytes) : 256),
                 centOff: reserve(isMultiHeadDirect ? 256 : maxBuckets * indexDim * 2),
                 memOff: reserve(isMultiHeadDirect ? 256 : (emeans ? maxSuperblocks * 2048 : maxBuckets * 4)),
                 sizeOff: reserve(isMultiHeadDirect ? 256 : (emeans ? maxBuckets * 4 : maxBuckets))
@@ -540,68 +618,6 @@ public final class QWLSAOperator: @unchecked Sendable {
         )
     }
 
-    /// Estimates total Metal region bytes required for LSA at `(maxContext, maxPrefillChunk)`.
-    public static func estimateRegionBytes(
-        geometry: QWModelGeometry,
-        lsaConfig: QWLSAConfig,
-        attnLayers: [Int],
-        maxContext: Int,
-        maxPrefillChunk: Int,
-        indexDim: Int = QWLSAConfig.defaultIndexDim,
-        isMultiHeadDirect: Bool? = nil
-    ) -> Int {
-        guard lsaConfig.isEnabled, !attnLayers.isEmpty else { return 0 }
-        let strategy = lsaConfig.resolvingRuntimeStrategy(
-            qHeads: geometry.qHeads,
-            kvHeads: geometry.kvHeads,
-            sliceDim: geometry.lsaHeadSliceDim,
-            hasSinkRel: geometry.attentionSinkRelConfig != nil,
-            maxContext: maxContext
-        )
-        let supportsGeoMH = QWLSAConfig.supportsFullSliceQ4Direct(
-            qHeads: geometry.qHeads, kvHeads: geometry.kvHeads, sliceDim: geometry.lsaHeadSliceDim)
-        let effCfg: QWLSAConfig
-        let emeans: Bool
-        let mhDirect: Bool
-        if let forcedMH = isMultiHeadDirect {
-            let cfgEmeans = (lsaConfig.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
-            mhDirect = forcedMH && !cfgEmeans && supportsGeoMH
-            effCfg = mhDirect
-                ? lsaConfig.resolvingLoopShareEnvironment().resolvingAdaptiveBudget(forMaxContext: maxContext)
-                : (forcedMH ? lsaConfig.resolvingLoopShareEnvironment() : strategy.config)
-            emeans = !mhDirect && (effCfg.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
-        } else {
-            effCfg = strategy.config
-            emeans = (effCfg.alignedClusterBlock == QWLSAConfig.emeansClusterBlock)
-            mhDirect = strategy.prefersMultiHeadDirect && !emeans && supportsGeoMH
-        }
-        let qIdxStride = mhDirect ? (geometry.qHeads * geometry.lsaHeadSliceDim) : indexDim
-        let clampedCtx = max(512, maxContext)
-        let chunk = max(32, maxPrefillChunk)
-        var rc = 4096
-        while rc < chunk * 2 { rc <<= 1 }
-        let maxBlocks = max(128, (clampedCtx + 3) / 4)
-        let maxSuperblocks = emeans
-            ? QWCoarsePoolIndex.maxMacros(forMaxContext: clampedCtx)
-            : max(1, (clampedCtx + 511) / 512)
-        let plan = geometry.executionPlan
-        let physLayers = attnLayers.map { plan.indices.contains($0) ? plan[$0] : $0 }
-        let reusePlan = QWLSALoopReusePlan.build(
-            physicalLayers: physLayers, enabled: effCfg.crossLoopReuse, stride: effCfg.loopShareStride
-        )
-        let layout = buildLayoutPlan(
-            inDim: geometry.lsaInputDim, indexDim: indexDim, ringCap: rc,
-            maxBlocks: maxBlocks, maxSuperblocks: maxSuperblocks, maxBuckets: maxSuperblocks * 64,
-            listStride: max(512, effCfg.maxTotalSelectedBlocks), maxPrefillChunk: chunk,
-            emeans: emeans, physicalLayers: physLayers, reusePlan: reusePlan,
-            qIndexStride: qIdxStride, isMultiHeadDirect: mhDirect,
-            qHeads: geometry.qHeads, kvHeads: geometry.kvHeads, sliceDim: geometry.lsaHeadSliceDim,
-            budgetBlocks: effCfg.budgetBlocks
-        )
-        let coarseExtra = emeans ? (maxSuperblocks * 4 * physLayers.count) : 0
-        return layout.totalBytes + coarseExtra
-    }
-
     /// True when `fullAttnLayer` reuses its leader's LSA block list instead of indexing/selecting.
     public func isSelectionFollower(fullAttnLayer: Int) -> Bool {
         guard fullAttnLayer >= 0, fullAttnLayer < loopReusePlan.isFollower.count else { return false }
@@ -634,95 +650,115 @@ public final class QWLSAOperator: @unchecked Sendable {
         return blockCountScratch
     }
 
-    /// Context threshold above which sparse LSA prefill beats dense prefill for `kvBits`.
-    public func prefillSparseThreshold(kvBits: Int) -> Int {
-        config.sparseActivationThreshold(
-            phase: .prefill,
-            isMultiHeadDirect: isMultiHeadDirect,
+    /// Effective sparse token budget for the active sequence length (never exceeds load-time scratch).
+    public func effectiveBudget(forSequenceLength sequenceLength: Int) -> Int {
+        config.effectiveBudget(forSequenceLength: sequenceLength)
+    }
+
+    /// Effective sparse 4-token block budget for the active sequence length.
+    public func effectiveBudgetBlocks(forSequenceLength sequenceLength: Int) -> Int {
+        config.effectiveBudgetBlocks(forSequenceLength: sequenceLength)
+    }
+
+    /// Hardware + model roofline descriptor derived from `geometry`, `loopReusePlan`, and `hal.caps`.
+    public func rooflineSpec(kvBits: Int) -> QWLSARooflineSpec {
+        var nonSWLayers = 0
+        var nonSWLeaders = 0
+        for i in 0..<layers.count {
+            let isSW = i < isLayerSlidingWindow.count && isLayerSlidingWindow[i]
+            if !isSW {
+                nonSWLayers += 1
+                if !isSelectionFollower(fullAttnLayer: i) { nonSWLeaders += 1 }
+            }
+        }
+        let loopReuse = nonSWLeaders > 0 ? max(1.0, Double(nonSWLayers) / Double(nonSWLeaders)) : 1.0
+        return QWLSARooflineSpec(
+            qHeads: geometry.qHeads,
+            kvHeads: geometry.kvHeads,
+            headDim: geometry.headDim,
             kvBitsPerElement: kvBits,
-            hasSinkRel: geometry.attentionSinkRelConfig != nil
+            isMultiHeadDirect: isMultiHeadDirect,
+            usesPolarKeys: mzfMode.usesPolarSidecars,
+            indexDim: indexDim,
+            sliceDim: sliceDim,
+            loopReuseCount: loopReuse,
+            hardware: QWLSARooflineHardware(caps: hal.caps)
+        )
+    }
+
+    /// Context threshold above which sparse LSA prefill beats dense prefill for `kvBits` and chunk `rows`.
+    public func prefillSparseThreshold(
+        kvBits: Int,
+        rows: Int = 2048,
+        usesNAX: Bool = true,
+        sequenceLength: Int? = nil,
+        useOnlineKappa: Bool = false
+    ) -> Int {
+        let key = QWLSARooflineCalibrator.Key(phase: .prefill, kvBits: kvBits, rows: rows)
+        let kappa = useOnlineKappa ? rooflineCalibrator.kappa(for: key) : 1.0
+        return config.rooflineSparseThreshold(
+            phase: .prefill(rows: rows, usesNAX: usesNAX),
+            spec: rooflineSpec(kvBits: kvBits),
+            sequenceLength: sequenceLength ?? maxContext,
+            kappa: kappa
         )
     }
 
     /// Context threshold above which sparse LSA decode beats coalesced dense Split-KV decode for `kvBits`.
-    public func decodeSparseThreshold(kvBits: Int) -> Int {
-        config.sparseActivationThreshold(
+    public func decodeSparseThreshold(
+        kvBits: Int,
+        sequenceLength: Int? = nil,
+        useOnlineKappa: Bool = false
+    ) -> Int {
+        let key = QWLSARooflineCalibrator.Key(phase: .decode, kvBits: kvBits, rows: 1)
+        let kappa = useOnlineKappa ? rooflineCalibrator.kappa(for: key) : 1.0
+        return config.rooflineSparseThreshold(
             phase: .decode,
-            isMultiHeadDirect: isMultiHeadDirect,
-            kvBitsPerElement: kvBits,
-            hasSinkRel: geometry.attentionSinkRelConfig != nil
+            spec: rooflineSpec(kvBits: kvBits),
+            sequenceLength: sequenceLength ?? maxContext,
+            kappa: kappa
         )
     }
 
-    /// Context threshold above which sparse batched verify beats dense verify (`verifyNAX` when active).
-    public func verifySparseThreshold(activeRows: Int, supportsVerifyNAX: Bool, kvBits: Int) -> Int {
-        let phase: QWLSAActivationPhase = (supportsVerifyNAX && (9...16).contains(activeRows))
-            ? .verifyNAX(rows: activeRows)
-            : .decode
-        return config.sparseActivationThreshold(
-            phase: phase,
-            isMultiHeadDirect: isMultiHeadDirect,
-            kvBitsPerElement: kvBits,
-            hasSinkRel: geometry.attentionSinkRelConfig != nil
+    /// Context threshold above which sparse batched verify beats dense verify (`verifyNAX` or shared-prefix).
+    public func verifySparseThreshold(
+        activeRows: Int,
+        supportsVerifyNAX: Bool,
+        kvBits: Int,
+        hasTiledSparseVerify: Bool = false,
+        sequenceLength: Int? = nil,
+        useOnlineKappa: Bool = false
+    ) -> Int {
+        let minRows = QWAttnDecode.denseVerifyNAXMinRows(gqaRatio: geometry.gqaRatio)
+        let usesDenseNAX = supportsVerifyNAX && (minRows...16).contains(activeRows)
+        let usesTiledSparse = hasTiledSparseVerify && (QWAttnDecode.verifyNAXMinRows...16).contains(activeRows)
+        let key = QWLSARooflineCalibrator.Key(phase: .verify, kvBits: kvBits, rows: activeRows)
+        let kappa = useOnlineKappa ? rooflineCalibrator.kappa(for: key) : 1.0
+        return config.rooflineSparseThreshold(
+            phase: .verify(rows: activeRows, usesDenseNAX: usesDenseNAX, usesTiledSparse: usesTiledSparse),
+            spec: rooflineSpec(kvBits: kvBits),
+            sequenceLength: sequenceLength ?? maxContext,
+            kappa: kappa
         )
     }
 
-    /// Mirrors `LSASelParams` in qwlsa.metal.
-    struct SelectParams {
-        var T: UInt32
-        var pos0: UInt32
-        var indexDim: UInt32
-        var budgetBlocks: UInt32
-        var windowBlocks: UInt32
-        var listStride: UInt32
-        var scoreStride: UInt32
-        var rowStep: UInt32
-        var maxRow: UInt32
-        var bucketStride: UInt32
-        var candCap: UInt32
-        var markStride: UInt32
+    /// Records a completed non-deterministic GPU step to self-calibrate the roofline `kappa` safeguard.
+    public func observeRooflineStep(
+        phase: QWLSARooflineCalibrator.PhaseBucket,
+        kvBits: Int,
+        effectiveLength: Int,
+        threshold: Int,
+        wasSparse: Bool,
+        gpuSeconds: Double,
+        rows: Int
+    ) {
+        guard rows > 0, gpuSeconds.isFinite, gpuSeconds > 0 else { return }
+        _ = rooflineCalibrator.observe(
+            key: QWLSARooflineCalibrator.Key(phase: phase, kvBits: kvBits, rows: rows),
+            effectiveLength: effectiveLength,
+            threshold: threshold,
+            wasSparse: wasSparse,
+            gpuSecondsPerRow: gpuSeconds / Double(rows)
+        )
     }
-
-    /// Mirrors `LSAMHSelParams` in qwlsa_mh.metal.
-    struct MHSelectParams {
-        var T: UInt32
-        var pos0: UInt32
-        var sliceDim: UInt32
-        var kvHeads: UInt32
-        var qHeads: UInt32
-        var qIndexStride: UInt32
-        var pooledMetaBytes: UInt32
-        var pooledRowBytes: UInt32
-        var budgetBlocks: UInt32
-        var windowBlocks: UInt32
-        var listStride: UInt32
-        var scoreStride: UInt32
-        var headScoreStride: UInt32
-        var rowStep: UInt32
-        var maxRow: UInt32
-        var candCap: UInt32
-        var bqTile: UInt32
-        var scoreTilesX: UInt32
-        var coarseCap: UInt32
-        var hasSink: UInt32
-        var sinkRowStride: UInt32
-        var stageMode: UInt32
-    }
-
-    /// Centroid-bucket count of the last (largest-position) unit when it is in the
-    /// centroid-filter regime of the selector, else nil. Mirrors `lsa_sel_geom`.
-    func filterBuckets(pos0: Int, units: Int, rowStep: Int, maxRow: Int) -> Int? {
-        let lastRow = rowStep > 1 ? min((units - 1) * rowStep + rowStep - 1, maxRow - 1) : units - 1
-        let totalBlocks = (pos0 + lastRow + 1) >> 2
-        let budget = config.budgetBlocks
-        let window = QWLSAConfig.windowTokens / QWLSAConfig.poolSize
-        guard totalBlocks > 1 + budget + window else { return nil }
-        let middleEnd = totalBlocks - window
-        let kEff = min(budget, middleEnd - 1)
-        let numBuckets = (middleEnd >> 7) * 64
-        return numBuckets > max(256, kEff * 2) ? numBuckets : nil
-    }
-
-    /// Encode index Q/K projection (`qwg_lsa_index_prep`), 4-token key pooling (`qwg_lsa_pool_keys`),
-    /// and 512-token dynamic Ward clustering (`qwg_lsa_ward_cluster_512`) for `rows` tokens starting at `pos0`.
 }

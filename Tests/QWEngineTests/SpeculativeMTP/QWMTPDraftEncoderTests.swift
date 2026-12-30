@@ -163,10 +163,33 @@ final class QWMTPDraftEncoderTests: XCTestCase {
         try parity(scratch.mlpIntermediate, reference: "mtpc_h.bin", maxUlp: 96)
         try parity(scratch.postNorm, reference: "mtpc_z_step.bin")
         let z = scratch.postNorm.region.pointer.advanced(by: scratch.postNorm.offset).assumingMemoryBound(to: Float16.self)
+        var zUnrot = (0..<h).map { Float(z[$0]) }
+        if hal.weightBasis.rotatesActivations {
+            var base = 0
+            while base < h {
+                var step = 1
+                while step < 32 {
+                    var i = 0
+                    while i < 32 {
+                        for j in 0..<step {
+                            let a = zUnrot[base + i + j]
+                            let b = zUnrot[base + i + j + step]
+                            zUnrot[base + i + j] = a + b
+                            zUnrot[base + i + j + step] = a - b
+                        }
+                        i += step * 2
+                    }
+                    step *= 2
+                }
+                let inv = Float(1.0 / 32.0.squareRoot())
+                for j in 0..<32 { zUnrot[base + j] = Float(Float16(zUnrot[base + j] * inv)) }
+                base += 32
+            }
+        }
         let logits = scratch.draftLogits.region.pointer.advanced(by: scratch.draftLogits.offset).assumingMemoryBound(to: Float.self)
         for row in 0..<vocabulary {
-            let expected = Float(z[(row * 73) % h]) * (row % 2 == 0 ? 1 : -1)
-            XCTAssertEqual(logits[row], expected, "full FP16 head row \(row)")
+            let expected = zUnrot[(row * 73) % h] * (row % 2 == 0 ? 1 : -1)
+            XCTAssertEqual(logits[row], expected, accuracy: 1e-3, "full FP16 head row \(row)")
         }
         let firstHidden = bytes(scratch.postNorm), firstRope = bytes(scratch.qRope)
         try cache.rollback(handle, by: 1)

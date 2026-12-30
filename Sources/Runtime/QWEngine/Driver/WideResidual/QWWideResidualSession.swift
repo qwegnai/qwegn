@@ -11,12 +11,32 @@ import QWKV
 import QWMTP
 
 struct WRKVPool: @unchecked Sendable {
+    final class WatermarkBox: @unchecked Sendable {
+        var clusteredMacros: Int = 0
+    }
     static let pageSize = 256
+    static let polarIdxPageBytes = 16_896
     let kPool: any MTLBuffer
     let vPool: any MTLBuffer
     let idxKPool: any MTLBuffer
     let kvPageBytes: Int
     let idxPageBytes: Int
+    let emeansCentroids: (any MTLBuffer)?
+    let emeansMembers: (any MTLBuffer)?
+    let emeansSpans: (any MTLBuffer)?
+    let maxEmeansMacros: Int
+    let watermarkBox: WatermarkBox
+
+    func clampWatermark(pos0: Int) {
+        let curMacro = max(0, pos0) >> 10
+        if curMacro < watermarkBox.clusteredMacros {
+            watermarkBox.clusteredMacros = curMacro
+        }
+    }
+
+    func resetWatermark() {
+        watermarkBox.clusteredMacros = 0
+    }
 }
 
 struct WRSlotState: @unchecked Sendable {
@@ -39,6 +59,8 @@ struct WRSlotState: @unchecked Sendable {
     func resetRecurrentStates() {
         for buf in gdpStates { memset(buf.contents(), 0, buf.length) }
         for buf in convStates { memset(buf.contents(), 0, buf.length) }
+        for pool in smqaPools { pool.resetWatermark() }
+        mtpPool?.resetWatermark()
     }
 }
 
@@ -46,7 +68,12 @@ final class QWWideResidualSession: @unchecked Sendable {
     static let maxPrefillChunk = 512
     static let maxVerifySteps = 8
     static let maxSplitAttnRows = 16
+    static let smqaFlatScoreCap = 65_536
+    static let smqaEmeansBatchRows = 32
+    static let smqaEmeansProbeClusters = 512
+    static let smqaEmeansCandCap = 24_576
     let idxScoreChunkT: Int
+    let smqaScoreStride: Int
     let smqaMaxSplits: Int
 
     static func kvPageBytes(kvModeRaw: UInt32, kvDim: Int, kvHeads: Int) -> Int {
@@ -59,10 +86,39 @@ final class QWWideResidualSession: @unchecked Sendable {
         }
     }
 
+    static func supportsMZF(
+        smqaConfig: QWModelDescriptor.SparseMQAConfig?,
+        isMetal4TensorCapable: Bool = true,
+        supportsSimdgroupMMA: Bool = true
+    ) -> Bool {
+        QWMZFPolicy.smqaCapabilities(
+            smqa: smqaConfig,
+            isMetal4TensorCapable: isMetal4TensorCapable,
+            supportsSimdgroupMMA: supportsSimdgroupMMA
+        ).supportsPolar
+    }
+
+    static func resolveMZFMode(
+        smqaConfig: QWModelDescriptor.SparseMQAConfig?,
+        explicit: QWMZFMode? = nil,
+        isMetal4TensorCapable: Bool = QWDeviceCaps.current?.isMetal4TensorCapable == true,
+        supportsSimdgroupMMA: Bool = QWDeviceCaps.current?.supportsSimdgroupMMA == true,
+        m1m4UMAPromote: Bool = false
+    ) -> QWMZFMode {
+        let caps = QWMZFPolicy.smqaCapabilities(
+            smqa: smqaConfig,
+            isMetal4TensorCapable: isMetal4TensorCapable,
+            supportsSimdgroupMMA: supportsSimdgroupMMA,
+            m1m4UMAPromote: m1m4UMAPromote
+        )
+        return QWMZFMode.resolved(requested: explicit ?? .auto, capabilities: caps)
+    }
+
     let capacity: Int
     let maxChunk: Int
     let kvModeRaw: UInt32
     let kvMode: QWKVMode
+    let mzfMode: QWMZFMode
     let descriptor: QWModelDescriptor
     let wrConfig: QWModelDescriptor.WideResidualConfig
     let gdpConfig: QWModelDescriptor.GDPConfig?
@@ -98,6 +154,9 @@ final class QWWideResidualSession: @unchecked Sendable {
     let smqaIdxWRawBuf: any MTLBuffer
     let smqaIdxWBuf: any MTLBuffer
     let smqaIdxScoreBuf: any MTLBuffer
+    let smqaTopKPartScoresBuf: any MTLBuffer
+    let smqaTopKPartIdxBuf: any MTLBuffer
+    let smqaEmeansScratch: QWCoarsePoolIndex.Scratch?
     let smqaIdxTopKBuf: any MTLBuffer
     let smqaIdxCountsBuf: any MTLBuffer
     let smqaPartOBuf: any MTLBuffer
@@ -145,7 +204,10 @@ final class QWWideResidualSession: @unchecked Sendable {
         mtpDrafts: Int,
         capacity: Int,
         kvModeRaw: UInt32,
-        prefillChunkSize: Int
+        prefillChunkSize: Int,
+        mzfMode: QWMZFMode = .auto,
+        isMetal4TensorCapable: Bool = QWDeviceCaps.current?.isMetal4TensorCapable == true,
+        supportsSimdgroupMMA: Bool = QWDeviceCaps.current?.supportsSimdgroupMMA == true
     ) throws {
         self.descriptor = descriptor
         self.wrConfig = wrConfig
@@ -155,6 +217,13 @@ final class QWWideResidualSession: @unchecked Sendable {
         self.maxChunk = min(max(32, min(8192, prefillChunkSize)), max(32, capacity))
         self.kvModeRaw = kvModeRaw
         self.kvMode = switch kvModeRaw { case 0: .f16; case 1: .q8; default: .q4 }
+        let resolvedMZF = Self.resolveMZFMode(
+            smqaConfig: smqaConfig,
+            explicit: mzfMode.isExplicitOverride ? mzfMode : nil,
+            isMetal4TensorCapable: isMetal4TensorCapable,
+            supportsSimdgroupMMA: supportsSimdgroupMMA
+        )
+        self.mzfMode = resolvedMZF
 
         var gMap: [Int: Int] = [:], sMap: [Int: Int] = [:]
         var ng = 0, ns = 0
@@ -168,7 +237,8 @@ final class QWWideResidualSession: @unchecked Sendable {
         self.primarySlot = try Self.allocateSlot(
             device: device, slotIndex: 0, capacity: capacity, descriptor: descriptor,
             gdpCount: ng, smqaCount: ns, gdpConfig: gdpConfig, smqaConfig: smqaConfig,
-            kvModeRaw: kvModeRaw, hasMTP: hasMTP, includeVerifySnaps: hasMTP && mtpDrafts > 0
+            kvModeRaw: kvModeRaw, mzfMode: resolvedMZF, hasMTP: hasMTP,
+            includeVerifySnaps: hasMTP && mtpDrafts > 0
         )
 
         var bufs: [any MTLBuffer] = []
@@ -246,9 +316,44 @@ final class QWWideResidualSession: @unchecked Sendable {
         self.smqaIdxKBuf = try alloc(tMax * idxD * 2, label: "smqaIdxK")
         self.smqaIdxWRawBuf = try alloc(tMax * idxH * 2, label: "smqaIdxWRaw")
         self.smqaIdxWBuf = try alloc(tMax * idxH * 4, label: "smqaIdxW")
-        let idxChunk = min(64, max(8, 8_388_608 / max(1, capacity)))
+        let flatScoreCols = min(max(256, capacity), Self.smqaFlatScoreCap)
+        let idxChunk = min(128, max(32, 8_388_608 / max(1, flatScoreCols)))
         self.idxScoreChunkT = idxChunk
-        self.smqaIdxScoreBuf = try alloc(idxChunk * capacity * 4, label: "smqaIdxScore")
+        self.smqaScoreStride = flatScoreCols
+        self.smqaIdxScoreBuf = try alloc(idxChunk * flatScoreCols * 4, label: "smqaIdxScore")
+        let partBatch = min(8, idxChunk)
+        self.smqaTopKPartScoresBuf = try alloc(partBatch * 8 * max(idxTopK, 256) * 4, label: "smqaTopKPartScores")
+        self.smqaTopKPartIdxBuf = try alloc(partBatch * 8 * max(idxTopK, 256) * 4, label: "smqaTopKPartIdx")
+        if capacity > Self.smqaFlatScoreCap && idxD == 128 && idxH <= 4 {
+            let maxMacros = QWCoarsePoolIndex.maxMacros(forMaxContext: capacity, poolShift: 0)
+            let maxClusters = maxMacros * QWCoarsePoolIndex.clustersPerMacro
+            let scSizes = QWCoarsePoolIndex.scratchByteSizes(
+                maxBatchRows: Self.smqaEmeansBatchRows, maxClusters: maxClusters, candCap: Self.smqaEmeansCandCap)
+            let cScoreB = try alloc(scSizes.cScore, label: "smqaEmCScore")
+            let uHistB = try alloc(scSizes.uHist, label: "smqaEmUHist")
+            let cStateB = try alloc(scSizes.candState, label: "smqaEmCandState")
+            let cPoolsB = try alloc(scSizes.candPools, label: "smqaEmCandPools")
+            let cUB = try alloc(scSizes.candU, label: "smqaEmCandU")
+            memset(uHistB.contents(), 0, uHistB.length)
+            memset(cStateB.contents(), 0, cStateB.length)
+            self.smqaEmeansScratch = QWCoarsePoolIndex.Scratch(
+                cScore: QWTensorValue(region: QWMRegion(buffer: cScoreB, base: 0, length: cScoreB.length), offset: 0,
+                                      shape: QWTensorShape([Self.smqaEmeansBatchRows, maxClusters], .i32)),
+                uHist: QWTensorValue(region: QWMRegion(buffer: uHistB, base: 0, length: uHistB.length), offset: 0,
+                                     shape: QWTensorShape([Self.smqaEmeansBatchRows, 512], .i32)),
+                candState: QWTensorValue(region: QWMRegion(buffer: cStateB, base: 0, length: cStateB.length), offset: 0,
+                                         shape: QWTensorShape([Self.smqaEmeansBatchRows * 2], .i32)),
+                candPools: QWTensorValue(region: QWMRegion(buffer: cPoolsB, base: 0, length: cPoolsB.length), offset: 0,
+                                         shape: QWTensorShape([Self.smqaEmeansBatchRows, Self.smqaEmeansCandCap], .i32)),
+                candU: QWTensorValue(region: QWMRegion(buffer: cUB, base: 0, length: cUB.length), offset: 0,
+                                     shape: QWTensorShape([Self.smqaEmeansBatchRows, Self.smqaEmeansCandCap], .i32)),
+                maxBatchRows: Self.smqaEmeansBatchRows,
+                clusterStride: maxClusters,
+                candCap: Self.smqaEmeansCandCap
+            )
+        } else {
+            self.smqaEmeansScratch = nil
+        }
         self.smqaIdxTopKBuf = try alloc(tMax * max(idxTopK, 256) * 4, label: "smqaIdxTopK")
         self.smqaIdxCountsBuf = try alloc(tMax * 4, label: "smqaIdxCounts")
         let splitRows = min(tMax, Self.maxSplitAttnRows)
@@ -299,6 +404,7 @@ final class QWWideResidualSession: @unchecked Sendable {
         device: any MTLDevice, slotIndex: Int, capacity: Int, descriptor: QWModelDescriptor,
         gdpCount: Int, smqaCount: Int, gdpConfig: QWModelDescriptor.GDPConfig?,
         smqaConfig: QWModelDescriptor.SparseMQAConfig?, kvModeRaw: UInt32,
+        mzfMode: QWMZFMode = .off,
         hasMTP: Bool, includeVerifySnaps: Bool
     ) throws -> WRSlotState {
         var bufs: [any MTLBuffer] = []
@@ -327,22 +433,33 @@ final class QWWideResidualSession: @unchecked Sendable {
         }
         let kvDim = descriptor.kvHeads * descriptor.headDim
         let kvPgBytes = Self.kvPageBytes(kvModeRaw: kvModeRaw, kvDim: kvDim, kvHeads: descriptor.kvHeads)
-        let idxPgBytes = WRKVPool.pageSize * (smqaConfig?.indexHeadDim ?? 128) * 2
+        let idxD = smqaConfig?.indexHeadDim ?? 128
+        let idxH = smqaConfig?.indexNHeads ?? 4
+        let idxPgBytes = mzfMode.usesPolarSidecars
+            ? WRKVPool.polarIdxPageBytes
+            : (WRKVPool.pageSize * idxD * 2)
+        let needEmeansCSR = capacity > Self.smqaFlatScoreCap && idxD == 128 && idxH <= 4
+        let maxMacros = needEmeansCSR ? QWCoarsePoolIndex.maxMacros(forMaxContext: capacity, poolShift: 0) : 0
+        let csrBytes = QWCoarsePoolIndex.csrBytesPerMacro(indexDim: 128)
+        func makePool(_ prefix: String) throws -> WRKVPool {
+            let cent = needEmeansCSR ? try alloc(maxMacros * csrBytes.centroids, label: "\(prefix)EmCent") : nil
+            let mem = needEmeansCSR ? try alloc(maxMacros * csrBytes.members, label: "\(prefix)EmMem") : nil
+            let spn = needEmeansCSR ? try alloc(maxMacros * csrBytes.spans, label: "\(prefix)EmSpans") : nil
+            if let spn { memset(spn.contents(), 0, spn.length) }
+            return WRKVPool(
+                kPool: try alloc(pageCount * kvPgBytes, label: "\(prefix)K"),
+                vPool: try alloc(pageCount * kvPgBytes, label: "\(prefix)V"),
+                idxKPool: try alloc(pageCount * idxPgBytes, label: "\(prefix)IdxK"),
+                kvPageBytes: kvPgBytes, idxPageBytes: idxPgBytes,
+                emeansCentroids: cent, emeansMembers: mem, emeansSpans: spn,
+                maxEmeansMacros: maxMacros, watermarkBox: WRKVPool.WatermarkBox()
+            )
+        }
         var smqaPools: [WRKVPool] = []
         for i in 0..<smqaCount {
-            smqaPools.append(WRKVPool(
-                kPool: try alloc(pageCount * kvPgBytes, label: "smqaK\(i)"),
-                vPool: try alloc(pageCount * kvPgBytes, label: "smqaV\(i)"),
-                idxKPool: try alloc(pageCount * idxPgBytes, label: "smqaIdxK\(i)"),
-                kvPageBytes: kvPgBytes, idxPageBytes: idxPgBytes
-            ))
+            smqaPools.append(try makePool("smqa\(i)"))
         }
-        let mtpPool: WRKVPool? = hasMTP ? WRKVPool(
-            kPool: try alloc(pageCount * kvPgBytes, label: "mtpK"),
-            vPool: try alloc(pageCount * kvPgBytes, label: "mtpV"),
-            idxKPool: try alloc(pageCount * idxPgBytes, label: "mtpIdxK"),
-            kvPageBytes: kvPgBytes, idxPageBytes: idxPgBytes
-        ) : nil
+        let mtpPool: WRKVPool? = hasMTP ? try makePool("mtp") : nil
         let stepGdpSnap = (includeVerifySnaps && gdpCount > 0 && gdpStateBytes > 0)
             ? try alloc(gdpCount * maxVerifySteps * gdpStateBytes, label: "gdpVerifySnap") : nil
         let stepConvSnap = (includeVerifySnaps && gdpCount > 0 && convStateBytes > 0)

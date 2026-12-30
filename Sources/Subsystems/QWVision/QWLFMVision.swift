@@ -264,20 +264,34 @@ public final class QWLFM3VisionBlockW: @unchecked Sendable {
     }
 
     var residentBytes: Int {
-        var n = norm1G.count + (norm1B?.count ?? 0) + norm2G.count + (norm2B?.count ?? 0)
+        var n: Int = norm1G.count + norm2G.count
+        n += norm1B?.count ?? 0
+        n += norm2B?.count ?? 0
         switch mlp {
         case .gelu(let fc1W, let fc1B, let fc2W, let fc2B):
-            n += fc1W.count + (fc1B?.count ?? 0) + fc2W.count + (fc2B?.count ?? 0)
+            n += fc1W.count + fc2W.count
+            n += fc1B?.count ?? 0
+            n += fc2B?.count ?? 0
         case .swiglu(let w1, let w2, let w3):
-            n += w1.count + w2.count + w3.count
+            n += w1.count + w2.count
+            n += w3.count
         }
         switch kind {
         case .conv(let inW, let inB, let cw, let cb, let ow, let ob, _):
-            n += (inW?.count ?? 0) + (inB?.count ?? 0) + cw.count + (cb?.count ?? 0) + ow.count + (ob?.count ?? 0)
+            n += cw.count + ow.count
+            n += inW?.count ?? 0
+            n += inB?.count ?? 0
+            n += cb?.count ?? 0
+            n += ob?.count ?? 0
         case .attention(let qw, let qb, let kw, let kb, let vw, let vb, let ow, let ob, let qn, let kn):
-            n += qw.count + (qb?.count ?? 0) + kw.count + (kb?.count ?? 0)
-            n += vw.count + (vb?.count ?? 0) + ow.count + (ob?.count ?? 0)
-            n += (qn?.count ?? 0) + (kn?.count ?? 0)
+            n += qw.count + kw.count
+            n += qb?.count ?? 0
+            n += kb?.count ?? 0
+            n += vw.count + ow.count
+            n += vb?.count ?? 0
+            n += ob?.count ?? 0
+            n += qn?.count ?? 0
+            n += kn?.count ?? 0
         }
         return n * MemoryLayout<Float>.stride
     }

@@ -46,19 +46,22 @@ extension QWGemm {
         hasMoE: Bool,
         hasHyperConnections: Bool = false,
         hasMoESoftcap: Bool = false,
-        swigluClamps: [QWSwiGLUClampSpec] = []
+        swigluClamps: [QWSwiGLUClampSpec] = [],
+        weightBasis: QWWeightBasis? = nil
     ) -> [QWHalPipelineSpec] {
         var specs: [QWHalPipelineSpec] = []
         let useNAX = halCaps.isMetal4TensorCapable
         let canSG = halCaps.supportsSimdgroupMMA
         for kind in containers where !kind.isIncumbentContainer && kind != .bf16 && kind != .f16 {
+            let cross: Bool? = weightBasis.flatMap { (kind.isRotated != $0.rotatesActivations) ? kind.isRotated : nil }
             if kind.isSWAR {
                 specs.append(contentsOf: QWGemmSWAR.requiredSpecs(
-                    bits: kind.bits, useNAX: useNAX, swigluClamps: swigluClamps
+                    bits: kind.bits, useNAX: useNAX, swigluClamps: swigluClamps, swigluRotated: cross
                 ))
                 if hasMoE {
                     specs.append(contentsOf: QWGemmSWAR.requiredMoESpecs(
-                        bits: kind.bits, useNAX: useNAX, hasMoESoftcap: hasMoESoftcap, swigluClamps: swigluClamps
+                        bits: kind.bits, useNAX: useNAX, hasMoESoftcap: hasMoESoftcap,
+                        swigluClamps: swigluClamps, swigluRotated: cross
                     ))
                 }
                 continue
@@ -66,11 +69,14 @@ extension QWGemm {
             if kind.isInt8NAX {
                 specs.append(contentsOf: QWGemmW4A8.requiredSpecs(
                     group: kind.groupSize, bits: kind.bits, useNAX: useNAX,
-                    hasGDN: hasGDN, hasHyperConnections: hasHyperConnections, swigluClamps: swigluClamps
+                    hasGDN: hasGDN, hasHyperConnections: hasHyperConnections,
+                    swigluClamps: swigluClamps, tile16DirectBias: cross, swigluRotated: cross
                 ))
                 if hasMoE {
                     specs.append(contentsOf: QWGemmW4A8.requiredMoESpecs(
-                        group: kind.groupSize, bits: kind.bits, useNAX: useNAX, hasMoESoftcap: hasMoESoftcap, swigluClamps: swigluClamps
+                        group: kind.groupSize, bits: kind.bits, useNAX: useNAX,
+                        hasMoESoftcap: hasMoESoftcap, swigluClamps: swigluClamps,
+                        tile16DirectBias: cross, swigluRotated: cross
                     ))
                 }
                 continue
@@ -176,19 +182,19 @@ extension QWGemm {
         let useNAX = halCaps.isMetal4TensorCapable
         for name in [
             "qwg_moe_compact_mxfp8_down", "qwg_moe_compact_mxfp8_down_t1",
-            "qwg_moe_compact_mxfp8_gate_up_swiglu", "qwg_moe_compact_mxfp8_gate_up_swiglu_t1",
             "qwg_moe_compact_mxfp4_down", "qwg_moe_compact_mxfp4_down_t1",
             "qwg_moe_compact_mxfp4_down_relu2", "qwg_moe_compact_mxfp4_down_t1_relu2",
             "qwg_moe_compact_bf16_down", "qwg_moe_compact_bf16_down_t1",
             "qwg_moe_compact_nvfp4_down", "qwg_moe_compact_nvfp4_down_t1",
-            "qwg_moe_compact_nvfp4_gate_up_swiglu", "qwg_moe_compact_nvfp4_gate_up_swiglu_t1",
             "qwg_hf_cast_f32_to_bf16", "qwg_hf_cast_f16_to_bf16",
         ] {
             specs.append(QWHalPipelineSpec(name: name))
         }
         for name in [
+            "qwg_moe_compact_mxfp8_gate_up_swiglu", "qwg_moe_compact_mxfp8_gate_up_swiglu_t1",
             "qwg_moe_compact_mxfp4_gate_up_swiglu", "qwg_moe_compact_mxfp4_gate_up_swiglu_t1",
             "qwg_moe_compact_bf16_gate_up_swiglu", "qwg_moe_compact_bf16_gate_up_swiglu_t1",
+            "qwg_moe_compact_nvfp4_gate_up_swiglu", "qwg_moe_compact_nvfp4_gate_up_swiglu_t1",
         ] {
             appendSpec(into: &specs, name, useNAX: useNAX, clamps: swigluClamps)
         }
@@ -335,7 +341,8 @@ extension QWGemm {
             containers: effectiveContainers,
             hasGDN: hasGDN,
             hasMoE: hasMoE,
-            swigluClamps: swigluClamps
+            swigluClamps: swigluClamps,
+            weightBasis: weightFormat.basis
         ))
         return specs
     }

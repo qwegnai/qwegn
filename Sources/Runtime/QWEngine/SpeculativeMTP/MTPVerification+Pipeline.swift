@@ -156,40 +156,16 @@ extension QWEngineDriver {
         count: Int,
         strategy: QWDraftStrategy
     ) -> [Int]? {
-        if let pd = QWContextCopyDrafter.periodicDrafts(
-            history: session.tokenHistory, extraToken: extraPending,
-            maxCount: count, minRepeats: 3),
-           !pd.isEmpty {
-            return pd
-        }
-        let isMoE = geometry.numExperts > 0
-        let minMatch = (strategy == .ngram) ? 3 : (isMoE ? 6 : 5)
-        if let match = QWContextCopyDrafter.drafts(
-            history: session.tokenHistory, extraToken: extraPending,
-            maxCount: count, minMatchLen: minMatch),
-           !match.tokens.isEmpty {
-            let take = match.matchLen >= 6
-                ? count
-                : min(strategy == .ngram ? count : 2, match.tokens.count)
-            var out = Array(match.tokens.prefix(max(1, take)))
-            if strategy == .ngram, out.count < count {
-                session.tokenRecycler.appendDrafts(
-                    into: &out, maxCount: count,
-                    previousToken: previousToken, pendingToken: pending,
-                    maxUnigramFallbacks: isMoE ? 0 : 2)
-            }
-            return out
-        }
-        if strategy == .ngram {
-            var recycled: [Int] = []
-            recycled.reserveCapacity(count)
-            session.tokenRecycler.appendDrafts(
-                into: &recycled, maxCount: count,
-                previousToken: previousToken, pendingToken: pending,
-                maxUnigramFallbacks: isMoE ? 0 : 2)
-            if !recycled.isEmpty { return recycled }
-        }
-        return nil
+        Self.selectWeightFreeDrafts(
+            history: session.tokenHistory,
+            extraPending: extraPending,
+            previousToken: previousToken,
+            pending: pending,
+            count: count,
+            isMoE: geometry.numExperts > 0,
+            strategy: strategy,
+            recycler: session.tokenRecycler
+        )
     }
 
     func executeAsyncNeuralRound(

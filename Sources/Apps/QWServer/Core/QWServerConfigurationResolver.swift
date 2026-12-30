@@ -40,6 +40,7 @@ public enum QWServerConfigurationResolver {
         cliMTPEntropyThreshold: Double? = nil, cliDFlashDraftPack: String? = nil, cliDFlashBlockSize: Int? = nil,
         cliDFlashTopK: Int? = nil, cliDSparkConfidenceSchedule: Bool? = nil, cliGDNPrefill: String? = nil, cliEvictScratch: String? = nil,
         cliPrefillChunkSize: Int? = nil, cliMaxConcurrentSessions: Int? = nil, cliLSAMode: String? = nil,
+        cliMZFMode: String? = nil,
         cliLSABudget: Int? = nil, cliLSAClusterBlock: Int? = nil, cliLSASidecarPath: String? = nil,
         cliLSACrossLoopReuse: Bool? = nil,
         cliWarmRAMLimitGB: Double? = nil, cliSSDCacheLimitGB: Double? = nil, cliCacheDir: String? = nil,
@@ -180,7 +181,7 @@ public enum QWServerConfigurationResolver {
 
         // 4b. Apply per-model profile or model-config defaults when switching models
         // or when no per-model profile exists yet for the selected model.
-        let (fileSettings, configuredSettingKeys): (QWServerSettings, Set<String>) = {
+        let (fileSettings, configuredSettingKeys, profilePinnedMTPDrafts): (QWServerSettings, Set<String>, Bool) = {
             let modelProfile = ignoreProfile ? nil : resolvedConfigFileURL.flatMap {
                 QWSettingsManager.shared.loadProfile(forModel: resolvedModelName, from: $0)
             }
@@ -235,6 +236,7 @@ public enum QWServerConfigurationResolver {
                         case "prefillChunkSize": effective.prefillChunkSize = rawFileSettings.prefillChunkSize
                         case "maxConcurrentSessions": effective.maxConcurrentSessions = rawFileSettings.maxConcurrentSessions
                         case "lsaMode": effective.lsaMode = rawFileSettings.lsaMode
+                        case "mzfMode": effective.mzfMode = rawFileSettings.mzfMode
                         case "lsaBudget": effective.lsaBudget = rawFileSettings.lsaBudget
                         case "lsaClusterBlock": effective.lsaClusterBlock = rawFileSettings.lsaClusterBlock
                         case "lsaSidecarPath": effective.lsaSidecarPath = rawFileSettings.lsaSidecarPath
@@ -255,15 +257,15 @@ public enum QWServerConfigurationResolver {
                         .subtracting(QWServerSettings.modelScopedSettingKeys)
                         .union(profileKeys)
                     : rawConfiguredSettingKeys.union(profileKeys)
-                return (effective, effectiveKeys)
+                return (effective, effectiveKeys, profile.values["mtpDrafts"] != nil)
             } else if fileSpecifiesAnotherModel || isDefaultConfigWithoutProfile {
                 var effective = rawFileSettings
                 effective.applyModelConfigDefaults(packPath: resolvedPack)
                 let effectiveKeys = rawConfiguredSettingKeys
                     .subtracting(QWServerSettings.modelScopedSettingKeys)
-                return (effective, effectiveKeys)
+                return (effective, effectiveKeys, false)
             } else {
-                return (rawFileSettings, rawConfiguredSettingKeys)
+                return (rawFileSettings, rawConfiguredSettingKeys, false)
             }
         }()
 
@@ -459,6 +461,13 @@ public enum QWServerConfigurationResolver {
             if let envStr = environment["QWG_ENABLE_THINKING"] {
                 sources["enableThinking"] = "env"; return envStr == "1" || envStr.lowercased() == "true"
             }
+            if configuredSettingKeys.contains("enableThinking") {
+                sources["enableThinking"] = "config-file"; return fileSettings.enableThinking
+            }
+            if !resolvedPack.isEmpty,
+               let tplDefault = QWChatTemplate.detectDefaultEnableThinking(atPackPath: resolvedPack) {
+                sources["enableThinking"] = "model-template"; return tplDefault
+            }
             sources["enableThinking"] = "config-file"; return fileSettings.enableThinking
         }()
 
@@ -481,10 +490,25 @@ public enum QWServerConfigurationResolver {
             if let envBs = environment["QW_DFLASH_BLOCK_SIZE"] ?? environment["QWG_DFLASH_BLOCK_SIZE"],
                let bs = Int(envBs), (2...16).contains(bs) { sources["mtpDrafts"] = "env (QWG_DFLASH_BLOCK_SIZE=\(bs))"; return bs - 1 }
             if let envStr = environment["QWG_MTP_DRAFTS"], let d = Int(envStr) { sources["mtpDrafts"] = "env"; return d }
-            if let p = cliDFlashDraftPack, !p.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               fileSettings.mtpDrafts <= 0 {
+            let cliAllowsExternalPack = cliMTPBackend.map {
+                QWServerSettings.normalizeExternalDrafterBackend($0) != nil
+            } ?? true
+            if cliAllowsExternalPack,
+               let p = cliDFlashDraftPack, !p.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 sources["mtpDrafts"] = "cli (--dflash-draft-pack)"
                 return QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: p.canonicalPath).maxDrafts
+            }
+            let effectiveRequestedBackend = cliMTPBackend
+                ?? environment["QWG_MTP_BACKEND"]
+                ?? (fileSettings.mtpBackend.isEmpty ? nil : fileSettings.mtpBackend)
+            let envAllowsExternalPack = effectiveRequestedBackend.map {
+                QWServerSettings.normalizeExternalDrafterBackend($0) != nil
+            } ?? true
+            if envAllowsExternalPack,
+               let envPack = environment["QW_DFLASH_DRAFT_PACK"] ?? environment["QWG_DFLASH_DRAFT_PACK"],
+               !envPack.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sources["mtpDrafts"] = "env (QWG_DFLASH_DRAFT_PACK)"
+                return QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: envPack.canonicalPath).maxDrafts
             }
             sources["mtpDrafts"] = "config-file"; return fileSettings.mtpDrafts
         }()
@@ -498,7 +522,7 @@ public enum QWServerConfigurationResolver {
             cliDSparkConfidenceSchedule: cliDSparkConfidenceSchedule,
             cliGDNPrefill: cliGDNPrefill, cliEvictScratch: cliEvictScratch,
             cliPrefillChunkSize: cliPrefillChunkSize, cliMaxConcurrentSessions: cliMaxConcurrentSessions,
-            cliLSAMode: cliLSAMode, cliLSABudget: cliLSABudget,
+            cliLSAMode: cliLSAMode, cliMZFMode: cliMZFMode, cliLSABudget: cliLSABudget,
             cliLSAClusterBlock: cliLSAClusterBlock, cliLSASidecarPath: cliLSASidecarPath,
             cliLSACrossLoopReuse: cliLSACrossLoopReuse,
             cliWarmRAMLimitGB: cliWarmRAMLimitGB, cliSSDCacheLimitGB: cliSSDCacheLimitGB,
@@ -555,7 +579,56 @@ public enum QWServerConfigurationResolver {
             repetitionPenalty: resolvedRepetitionPenalty, seed: resolvedSeed,
             enableThinking: resolvedEnableThinking, reasoningEffort: resolvedReasoningEffort,
             systemPrompt: resolvedSystemPrompt, speculativeDecodingEnabled: extra.speculativeEnabled,
-            mtpDrafts: resolvedMTPDrafts, mtpBackend: extra.mtpBackend,
+            mtpDrafts: {
+                if cliMTPDrafts == nil, cliDFlashBlockSize == nil,
+                   environment["QWG_MTP_DRAFTS"] == nil,
+                   environment["QW_DFLASH_BLOCK_SIZE"] == nil,
+                   environment["QWG_DFLASH_BLOCK_SIZE"] == nil {
+                    let resolvedPackTrimmed = extra.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let filePackTrimmed = fileSettings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isExternalBackend = QWServerSettings.normalizeExternalDrafterBackend(extra.mtpBackend) != nil
+                    let drafterAutoSwitched = isExternalBackend
+                        && extra.speculativeEnabled
+                        && resolvedMTPDrafts != 0
+                        && !resolvedPackTrimmed.isEmpty
+                        && resolvedPackTrimmed != filePackTrimmed.canonicalPath
+                        && ((sources["dflashDraftPackPath"]?.hasPrefix("discovered ") == true)
+                            || (sources["dflashDraftPackPath"]?.hasPrefix("auto ") == true))
+                    if drafterAutoSwitched {
+                        let inferred = QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: resolvedPackTrimmed)
+                        let stalePackReplaced = !filePackTrimmed.isEmpty
+                        if !configuredSettingKeys.contains("mtpDrafts")
+                            || (stalePackReplaced && !profilePinnedMTPDrafts) {
+                            sources["mtpDrafts"] = sources["dflashDraftPackPath"] ?? "auto (drafter pack)"
+                            return inferred.maxDrafts
+                        }
+                        if resolvedMTPDrafts > inferred.maxDrafts {
+                            sources["mtpDrafts"] = "clamped (drafter pack)"
+                            return inferred.maxDrafts
+                        }
+                    }
+                    if !configuredSettingKeys.contains("mtpDrafts") {
+                        if sources["mtpBackend"] == "auto (companion drafter)",
+                           !resolvedPackTrimmed.isEmpty {
+                            sources["mtpDrafts"] = "auto (companion drafter)"
+                            return QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: resolvedPackTrimmed).maxDrafts
+                        }
+                        if sources["mtpBackend"] == "auto (dspark.qwp)",
+                           let ds = QWServerSettings.loadPrimaryDescriptor(packPath: finalModelPackPath)?.dsparkConfig {
+                            sources["mtpDrafts"] = "auto (dspark.qwp)"
+                            return min(7, ds.maxDrafts)
+                        }
+                        if sources["mtpBackend"] == "auto (dfly.qwp)",
+                           let desc = QWServerSettings.loadPrimaryDescriptor(packPath: finalModelPackPath),
+                           let df = desc.dflyConfig {
+                            sources["mtpDrafts"] = "auto (dfly.qwp)"
+                            let cap = (desc.numExperts ?? 0) >= 256 ? 3 : 7
+                            return min(cap, df.maxDrafts)
+                        }
+                    }
+                }
+                return resolvedMTPDrafts
+            }(), mtpBackend: extra.mtpBackend,
             mtpRelaxedMargin: extra.mtpRelaxedMargin, mtpRelaxedMinProb: extra.mtpRelaxedMinProb, mtpDraftStrategy: extra.mtpDraftStrategy,
             mtpQuadraticSeeding: extra.mtpQuadraticSeeding, mtpAdaptiveDepth: extra.mtpAdaptiveDepth,
             mtpEntropyThreshold: extra.mtpEntropyThreshold, dflashDraftPackPath: extra.dflashDraftPackPath,
@@ -564,7 +637,7 @@ public enum QWServerConfigurationResolver {
             gdnPrefill: extra.gdnPrefill,
             evictPrefillScratch: extra.evictPrefillScratch, prefillChunkSize: extra.prefillChunkSize,
             maxConcurrentSessions: extra.maxConcurrentSessions,
-            lsaMode: extra.lsaMode, lsaBudget: extra.lsaBudget,
+            lsaMode: extra.lsaMode, mzfMode: extra.mzfMode, lsaBudget: extra.lsaBudget,
             lsaClusterBlock: extra.lsaClusterBlock, lsaSidecarPath: extra.lsaSidecarPath,
             lsaCrossLoopReuse: extra.lsaCrossLoopReuse, lsaLoopShareStride: extra.lsaLoopShareStride,
             warmRAMLimitGB: extra.warmRAM, ssdCacheEnabled: extra.ssdCacheEnabled,

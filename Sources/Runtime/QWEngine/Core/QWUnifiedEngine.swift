@@ -11,6 +11,11 @@ import QWQuant
 
 /// Single unified inference engine handle capable of loading and serving any supported model architecture.
 public final class QWEngine: QWInferenceEngine, @unchecked Sendable {
+    /// Live Metal host MZF hardware capability flags for admission planners and memory-pack alignment.
+    public static var currentHostMZFHardwareCaps: (isMetal4TensorCapable: Bool, supportsSimdgroupMMA: Bool) {
+        QWEngineDriver.currentHostMZFHardwareCaps
+    }
+
     public let descriptor: QWModelDescriptor
     public let plan: QWEnginePlan
     public let underlying: any QWInferenceEngine
@@ -88,6 +93,7 @@ public final class QWEngine: QWInferenceEngine, @unchecked Sendable {
     public var report: QWEngineReport { underlying.report }
     public var lastTurn: QWGenerationResult? { underlying.lastTurn }
     public var supportsTokenConstraints: Bool { underlying.supportsTokenConstraints }
+    public var rank1AdapterProvenance: QWRank1AdapterProvenance? { underlying.rank1AdapterProvenance }
     public var gpuTurnArbitrator: QWGPUTurnArbitrator? {
         get { batchScheduler.gpuTurnArbitrator }
         set { batchScheduler.gpuTurnArbitrator = newValue }
@@ -154,6 +160,11 @@ public final class QWEngine: QWInferenceEngine, @unchecked Sendable {
         batchScheduler.unmountSharedBasePrefixes()
     }
 
+    @discardableResult
+    public func evictIdleWarmPrefixes(olderThan cutoff: Date) -> Int {
+        underlying.evictIdleWarmPrefixes(olderThan: cutoff)
+    }
+
     public func exportPrefillTaps(
         sequences: [[Int]],
         targetLayerIds: [Int],
@@ -184,12 +195,14 @@ public final class QWEngine: QWInferenceEngine, @unchecked Sendable {
         mtpBackend: String = "variational",
         prefillChunkSize: Int = QWPrefillLimits.chunkRows,
         tuning: QWEngineTuning = .default,
-        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes()
+        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes(),
+        lsaConfig: QWLSAConfig = QWLSAConfig(),
+        mzfMode: QWMZFMode = .auto
     ) -> QWContextMemoryEstimate {
         QWModuleRegistry.estimateContextMemory(
             descriptor: descriptor, packPath: packPath, contextTokens: contextTokens,
             kvMode: kvMode, mtpDrafts: mtpDrafts, mtpBackend: mtpBackend,
             prefillChunkSize: prefillChunkSize, tuning: tuning,
-            physicalMemoryBytes: physicalMemoryBytes)
+            physicalMemoryBytes: physicalMemoryBytes, lsaConfig: lsaConfig, mzfMode: mzfMode)
     }
 }

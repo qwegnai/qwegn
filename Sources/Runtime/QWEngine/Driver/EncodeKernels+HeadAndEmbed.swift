@@ -123,7 +123,9 @@ extension QWEngineDriver {
                              gamma: QWTensorValue, controls: QWTensorValue,
                              out: QWTensorValue, rows: Int = 1,
                              mergeBranchOut: QWTensorValue? = nil,
-                             moeBridge: (xRot32: QWTensorValue, xPlain32: QWTensorValue, skipRot32: Bool)? = nil) throws {
+                             moeBridge: (xRot32: QWTensorValue, xPlain32: QWTensorValue, skipRot32: Bool)? = nil,
+                             postBranchGamma: QWTensorValue? = nil,
+                             postBranchEps: Float = 1e-6) throws {
         try checkNormGeometry()
         guard let pso = psoMHCRouterNorm else {
             throw QWEngineDriverError.state("qwg_mhc_router_norm_f16 pipeline is absent")
@@ -140,6 +142,15 @@ extension QWEngineDriver {
         }
         enc.setComputePipelineState(pso)
         if let split = mhcSplit, rows <= QWMHCSplitRouter.maxRows {
+            let fuseSplitPB = postBranchGamma != nil
+                && mergeBranchOut != nil
+                && mergeBranchOut!.shape.dtype == .f16
+            if postBranchGamma != nil && mergeBranchOut != nil && !fuseSplitPB {
+                throw QWEngineDriverError.state("mHC split fused postBranchGamma requires f16 mergeBranchOut")
+            }
+            if fuseSplitPB {
+                iterations |= 0x1000_0000
+            }
             let partialPSO = split.partial
             let finalizePSO = moeBridge != nil ? split.finalizeMoE : split.finalize
             let partials = split.partials
@@ -150,6 +161,8 @@ extension QWEngineDriver {
             enc.setBuffer(partials, offset: 0, index: 4)
             enc.setUInt32s(hidden, startIndex: 5)
             enc.setBytes(&iterations, length: 4, index: 6)
+            (postBranchGamma ?? gamma).bind(enc, index: 7)
+            enc.setPod(postBranchEps, index: 8)
             enc.dispatchThreadgroups(MTLSize(width: parts, height: rows, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             enc.memoryBarrier(scope: .buffers)
@@ -172,6 +185,19 @@ extension QWEngineDriver {
             return
         }
         let rowsPSO = rows >= 16 ? psoMHCRouterNormRows : nil
+        let fusePostBranch = rowsPSO != nil
+            && postBranchGamma != nil
+            && mergeBranchOut != nil
+            && mergeBranchOut!.shape.dtype == .f16
+            && (hidden % 256 == 0)
+        if postBranchGamma != nil && mergeBranchOut != nil && !fusePostBranch {
+            throw QWEngineDriverError.state(
+                "mHC fused postBranchGamma requires rows >= 16, f16 mergeBranchOut, hidden % 256 == 0, and qwg_mhc_router_norm_rows_f16"
+            )
+        }
+        if fusePostBranch {
+            iterations |= 0x1000_0000
+        }
         if let rowsPSO { enc.setComputePipelineState(rowsPSO) }
         enc.bindTensors(stream, w, b, gamma, out, controls, startIndex: 0)
         enc.setUInt32s(hidden, startIndex: 6)
@@ -182,6 +208,8 @@ extension QWEngineDriver {
         if rowsPSO != nil {
             let rpg = Self.mhcRouterRowsPerGroup(streams: geometry.mhcConfig?.streams ?? 4)
             enc.setUInt32s(rows, startIndex: 11)
+            (postBranchGamma ?? gamma).bind(enc, index: 12)
+            enc.setPod(postBranchEps, index: 13)
             enc.dispatchThreadgroups(MTLSize(width: (rows + rpg - 1) / rpg, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             return
@@ -272,10 +300,17 @@ extension QWEngineDriver {
                                 writeLogits: Bool = true) throws {
         let softcap = geometry.finalLogitSoftcapping ?? 0.0
         let logitScale = geometry.logitOutputMultiplier
-        if multimaxParams == nil, case .q4g(let weight) = headStorage {
+        let canFuseMultiMax: Bool = {
+            guard multimaxParams != nil else { return true }
+            guard softcap == 0.0 && logitScale == 1.0,
+                  case .q4g(let weight) = headStorage else { return false }
+            return !weight.isSHVQ && !weight.isInt8NAX && !weight.isSWAR
+        }()
+        if canFuseMultiMax, case .q4g(let weight) = headStorage {
             try head.encodeGreedyQ4g(enc, x: x, w: weight, y: sc.logits,
                                      keysHi: sc.keysHi, keysLo: sc.keysLo, token: sc.token,
-                                     writeLogits: writeLogits, softcap: softcap, logitScale: logitScale)
+                                     writeLogits: writeLogits, softcap: softcap, logitScale: logitScale,
+                                     multimaxParams: multimaxParams)
         } else {
             try encodeTargetHead(enc, x: x)
             enc.memoryBarrier(scope: .buffers)

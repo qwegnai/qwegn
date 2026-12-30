@@ -464,6 +464,8 @@ public enum QWImageDecoder {
                                   spec: spec, policy: policy, grid: grid, features: visualTokens)
                 onImageEncoded?(idx + 1, imageUrls.count, grid.h, grid.w, ms)
                 images.append((grid: grid, features: visualTokens))
+            } catch let visionError as QWVisionError {
+                throw visionError
             } catch let mmError as QWMultimodalError {
                 throw mmError
             } catch {
@@ -481,6 +483,8 @@ public enum QWImageDecoder {
                 if let g = encoded.videos.first?.grid ?? encoded.fallbackImages.first?.grid {
                     onImageEncoded?(idx + 1, videoInputs.count, g.h, g.w, encoded.encodeMs)
                 }
+            } catch let visionError as QWVisionError {
+                throw visionError
             } catch let mmError as QWMultimodalError {
                 throw mmError
             } catch {

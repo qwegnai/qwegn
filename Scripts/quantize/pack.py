@@ -21,6 +21,7 @@ from pack_helpers import (
     RAW_KINDS as _RAW_KINDS, as_bf16_u16 as _as_bf16_u16, as_f32 as _as_f32, as_u8 as _as_u8,
     dequant_q4g, dequant_q8_0, expert_stack, geometry_hash_string, hq8_target,
     quant_q4g, quant_q8_0, resolve_assets_dir, sha256_file as sha256,
+    sync_chat_template_in_tokenizer_config,
 )
 from swar import is_swar_spec, pack_swar_entry, parse_swar_spec, swar_eligible
 from shvq import (any_block_bytes, dequant_any_blocks, parse_any_quant_spec, quant_any_blocks)
@@ -543,6 +544,7 @@ def quantize_model(source: Path, destination: Path, reuse_ngram_from: Path | Non
             tpl_dst = assets / "chat_template.jinja"
             tpl_dst.write_text(embedded_chat_template, encoding="utf-8")
             manifest["chat_template.jinja"] = {"sha256": sha256(tpl_dst), "bytes": tpl_dst.stat().st_size}
+        sync_chat_template_in_tokenizer_config(assets, manifest)
         if ple_shards:
             loc_path = assets / PLE_LOCATION_NAME
             write_ple_location_file(ple_shards, loc_path,

@@ -60,7 +60,22 @@ extension QWHCAAttnOperator {
             let qSub = qIdx.slice(byteOffset: rowStart * indexDim * 2, count: batchRows * indexDim, dtype: .f16)
             let listSub = bList.slice(byteOffset: rowStart * listStride * 4, count: batchRows * listStride, dtype: .i32)
             let countSub = bCount.slice(byteOffset: rowStart * 4, count: batchRows, dtype: .i32)
+            let lsaCoarseSpec = QWIndexerCoarseSpec(
+                numIndexedLayers: indexedKVSourceLayerCount,
+                indexHeads: 1,
+                indexDim: max(16, indexDim),
+                usesPolarSidecars: false,
+                usesNAXFlat: coarsePipeline.loaded.scoreCandsNAX != nil && (indexDim == 64 || indexDim == 128),
+                usesZonoCone: false,
+                probeClusters: Self.emeansProbeClusters,
+                candCap: coarsePipeline.scratch.candCap,
+                hardware: QWLSARooflineHardware(caps: hal.caps)
+            )
             let usePrune = emeansCoarseEnabled && bg.shouldPrune
+                && QWIndexerCoarseRoofline.shouldUseCoarseEmeans(
+                    activePools: bg.middleEnd, flatBufferCap: coarsePipeline.scratch.candCap,
+                    spec: lsaCoarseSpec, rows: batchRows
+                )
             var ePrm = QWCoarsePoolIndex.SelectParams(
                 T: batchRows, pos0: pos0 + rowStart, indexDim: indexDim,
                 budgetBlocks: lsaBudgetBlocks, windowBlocks: 0, hasSink: true,
@@ -234,7 +249,9 @@ extension QWHCAAttnOperator {
                 let openCount = position - numComp * r
                 total += numComp * compRowBytes
                 if (lsaAllocated || learnedIndexerAllocated), ls.pooledKeys != nil {
-                    total += numComp * indexDim * 2
+                    total += (mzfMode.usesPolarSidecars && ls.pooledPolarRmsByteOff > 0)
+                        ? (numComp * 66)
+                        : (numComp * indexDim * 2)
                 }
                 total += openCount * f32RowBytes * (r > 1 ? 2 : 1)
             }
@@ -255,14 +272,24 @@ extension QWHCAAttnOperator {
                 let r = ls.compressRatio
                 let numComp = position / r
                 let compBytes = numComp * compRowBytes
-                let pooledBytes = (lsaAllocated || learnedIndexerAllocated) ? (numComp * indexDim * 2) : 0
+                let isPolar = mzfMode.usesPolarSidecars && ls.pooledPolarRmsByteOff > 0
+                let pooledBytes = (lsaAllocated || learnedIndexerAllocated)
+                    ? (isPolar ? (numComp * 66) : (numComp * indexDim * 2))
+                    : 0
                 if compBytes > 0 {
                     out.append(base.advanced(by: ls.compKV.offset).assumingMemoryBound(to: UInt8.self),
                                count: compBytes)
                 }
                 if pooledBytes > 0, let pk = ls.pooledKeys {
-                    out.append(base.advanced(by: pk.offset).assumingMemoryBound(to: UInt8.self),
-                               count: pooledBytes)
+                    if isPolar {
+                        out.append(base.advanced(by: pk.offset).assumingMemoryBound(to: UInt8.self),
+                                   count: numComp * 64)
+                        out.append(base.advanced(by: pk.offset + ls.pooledPolarRmsByteOff).assumingMemoryBound(to: UInt8.self),
+                                   count: numComp * 2)
+                    } else {
+                        out.append(base.advanced(by: pk.offset).assumingMemoryBound(to: UInt8.self),
+                                   count: pooledBytes)
+                    }
                 }
                 let openStart = numComp * r
                 let rings = r > 1 ? [ls.compKvPend, ls.compScorePend] : [ls.compKvPend]
@@ -299,16 +326,29 @@ extension QWHCAAttnOperator {
                     let r = ls.compressRatio
                     let numComp = position / r
                     let compBytes = numComp * compRowBytes
-                    let pooledBytes = (lsaAllocated || learnedIndexerAllocated) ? (numComp * indexDim * 2) : 0
+                    let isPolar = mzfMode.usesPolarSidecars && ls.pooledPolarRmsByteOff > 0
+                    let pooledBytes = (lsaAllocated || learnedIndexerAllocated)
+                        ? (isPolar ? (numComp * 66) : (numComp * indexDim * 2))
+                        : 0
                     if compBytes > 0 {
                         base.advanced(by: ls.compKV.offset)
                             .copyMemory(from: srcBase.advanced(by: src), byteCount: compBytes)
                         src += compBytes
                     }
                     if pooledBytes > 0, let pk = ls.pooledKeys {
-                        base.advanced(by: pk.offset)
-                            .copyMemory(from: srcBase.advanced(by: src), byteCount: pooledBytes)
-                        src += pooledBytes
+                        if isPolar {
+                            let nibB = numComp * 64, rmsB = numComp * 2
+                            base.advanced(by: pk.offset)
+                                .copyMemory(from: srcBase.advanced(by: src), byteCount: nibB)
+                            src += nibB
+                            base.advanced(by: pk.offset + ls.pooledPolarRmsByteOff)
+                                .copyMemory(from: srcBase.advanced(by: src), byteCount: rmsB)
+                            src += rmsB
+                        } else {
+                            base.advanced(by: pk.offset)
+                                .copyMemory(from: srcBase.advanced(by: src), byteCount: pooledBytes)
+                            src += pooledBytes
+                        }
                     }
                     let openStart = numComp * r
                     let rings = r > 1 ? [ls.compKvPend, ls.compScorePend] : [ls.compKvPend]

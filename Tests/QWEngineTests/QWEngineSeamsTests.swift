@@ -57,6 +57,7 @@ private final class StubTrunkExecutor: QWTrunkExecutor, @unchecked Sendable {
 
     func mountStandalonePrefixCache(from _: URL) throws -> (tokens: [Int], byteCount: Int) { ([], 0) }
     func unmountSharedBasePrefixes() {}
+    func evictIdleWarmPrefixes(olderThan _: Date) -> Int { 0 }
     func setRelaxedMinProb(_ value: Double) {}
 
     func computeEchoPromptLogprobs(

@@ -68,6 +68,7 @@ public actor QWEngineLifecycleActor {
         var failureDetail: String?
         var capabilities: [QWKnobCapability]
         var loadedParams: QWEngineParametersInfo?
+        var visionBackend: (any QWVisionBackend)? = nil
         var supportsThinkingTags: Bool = true
         var prefillsThinkingOpenTag: Bool = true
         var isInkling2Template: Bool = false
@@ -91,6 +92,7 @@ public actor QWEngineLifecycleActor {
             var nextDetail: String? = nil
             var nextCapabilities: [QWKnobCapability] = []
             var nextParams: QWEngineParametersInfo? = nil
+            var nextVisionBackend: (any QWVisionBackend)? = nil
             var nextSupportsThinkingTags = true
             var nextPrefillsThinkingOpenTag = true
             var nextIsInkling2Template = false
@@ -106,6 +108,7 @@ public actor QWEngineLifecycleActor {
                 nextPhase = .loaded
                 nextCapabilities = Array(loaded.modelBackend.capabilities)
                 nextParams = loaded.params
+                nextVisionBackend = loaded.visionBackend
                 nextSupportsThinkingTags = loaded.chatTemplate.supportsThinkingTags
                 nextPrefillsThinkingOpenTag = loaded.chatTemplate.prefillsThinkingOpenTag
                 nextIsInkling2Template = loaded.chatTemplate.isInkling2Template
@@ -127,6 +130,7 @@ public actor QWEngineLifecycleActor {
                 self.failureDetail = nextDetail
                 self.capabilities = nextCapabilities
                 self.loadedParams = nextParams
+                self.visionBackend = nextVisionBackend
                 self.supportsThinkingTags = nextSupportsThinkingTags
                 self.prefillsThinkingOpenTag = nextPrefillsThinkingOpenTag
                 self.isInkling2Template = nextIsInkling2Template
@@ -164,6 +168,7 @@ public actor QWEngineLifecycleActor {
         func getModelName() -> String { lock.withLock { config.modelName } }
         func getConfig() -> Config { lock.withLock { config } }
         func getLoadedParamsInfo() -> QWEngineParametersInfo? { lock.withLock { loadedParams } }
+        func getVisionBackend() -> (any QWVisionBackend)? { lock.withLock { visionBackend } }
         func getSupportsThinkingTags() -> Bool { lock.withLock { supportsThinkingTags } }
         func getPrefillsThinkingOpenTag() -> Bool { lock.withLock { prefillsThinkingOpenTag } }
         func getIsInkling2Template() -> Bool { lock.withLock { isInkling2Template } }
@@ -445,6 +450,7 @@ public actor QWEngineLifecycleActor {
     var preMountLSAConfig: QWLSAConfig? = nil
     var inFlightRequests: Int = 0
     var inFlightDrainWaiters: [CheckedContinuation<Void, Never>] = []
+    var idleWarmSweepTask: Task<Void, Never>? = nil
     var onImplicitPrimaryLoaded: (@Sendable (String, String) -> Void)? = nil
     var onImplicitDecisionLoaded: (@Sendable (String, String, Bool) -> Void)? = nil
 
@@ -594,7 +600,10 @@ public actor QWEngineLifecycleActor {
         phaseSince = timestamp
         if case .loaded = newState {
             gpuTurnArbitrator.setPrimaryResident(true)
+            armIdleWarmSweepTaskIfNeeded()
         } else {
+            idleWarmSweepTask?.cancel()
+            idleWarmSweepTask = nil
             gpuTurnArbitrator.setPrimaryResident(false)
         }
         statusBox.update(state: newState, since: timestamp, config: config)
@@ -737,63 +746,4 @@ public actor QWEngineLifecycleActor {
     public func loadExplicit() async throws -> LoadedState {
         try await ensureLoaded()
     }
-
-    /// Lets go of the resident model and reports the memory that came
-    /// back — measured, never assumed.
-    public func unloadExplicit(waitForInFlight: Bool = true) async throws -> Double? {
-        guard waitForInFlight else {
-            return try await unloadModel(waitForInFlight: false, forReconfigure: false)
-        }
-        return try await withExclusiveTransition {
-            try await self.unloadModel(waitForInFlight: true, forReconfigure: false)
-        }
-    }
-
-    func unloadModel(waitForInFlight: Bool = true, forReconfigure: Bool = false) async throws -> Double? {
-        if !forReconfigure {
-            userUnloadSequence &+= 1
-        }
-        tokenPrefixCache.clear()
-        memoryDeltaCache.invalidate()
-        switch state {
-        case .unloaded:
-            // Nothing was resident, so there is nothing to reclaim and
-            // no number to report.
-            return nil
-        case .loading(let task, let generation):
-            // The weights are on their way. Wait for them so they can be
-            // put away rather than arriving into a server that let go.
-            _ = try? await task.value
-            // The unload keeps the last word over a load that may still
-            // be publishing its result.
-            loadGeneration &+= 1
-            switch state {
-            case .loaded:
-                // The loader published it before the unload arrived.
-                return try await unloadModel(waitForInFlight: waitForInFlight, forReconfigure: forReconfigure)
-            case .failed:
-                // The load failed; the failure is still the last truth.
-                finishLoadWaiters(for: generation, result: .failure(QWEngineError.unloading))
-                return nil
-            default:
-                transition(to: .unloaded)
-                finishLoadWaiters(for: generation, result: .failure(QWEngineError.unloading))
-                return nil
-            }
-        case .unloading:
-            throw QWEngineError.unloading
-        case .failed:
-            // Nothing was loaded, so there is nothing to reclaim. The
-            // failure stays the last truth until a load is attempted.
-            return nil
-        case .loaded:
-            if waitForInFlight {
-                await waitForInFlightRequests()
-            }
-        }
-        // The switch is over, so the model is not held by it any more:
-        // the reading below sees what the release really gave back.
-        return await releaseResidentModel()
-    }
-
 }

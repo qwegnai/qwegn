@@ -596,15 +596,18 @@
     <!-- TAB 4: SETTINGS -->
     <section id="view-settings" class="tab-pane hidden" role="tabpanel" aria-labelledby="nav-tab-settings">
       <article class="card-panel settings-shell-card">
-        <div class="panel-head">
-          <h2 class="panel-title">Engine Settings (~/.qwg/settings.json)</h2>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <div class="panel-head settings-page-head">
+          <div class="settings-title-group">
+            <h2 class="panel-title settings-page-title">Engine Settings</h2>
+            <code class="settings-path-sub mono">~/.qwg/settings.json</code>
+          </div>
+          <div class="settings-header-actions">
             <button type="button" class="btn btn-sm" onclick="revealSettingsInFinder()">Reveal in Finder ↗</button>
             <button type="button" class="btn btn-sm" onclick="loadLiveSettings()">Reload</button>
           </div>
         </div>
         <nav id="settings-subnav" class="settings-subnav" aria-label="Settings sections">
-          <button type="button" class="chip-btn is-active" data-settings-sec="model" onclick="scrollToSettingsSection('model')">Model</button>
+          <button type="button" class="chip-btn is-active" aria-current="true" data-settings-sec="model" onclick="scrollToSettingsSection('model')">Model</button>
           <button type="button" class="chip-btn" data-settings-sec="sampling" onclick="scrollToSettingsSection('sampling')">Sampling</button>
           <button type="button" class="chip-btn" data-settings-sec="speculative" onclick="scrollToSettingsSection('speculative')">Speculative</button>
           <button type="button" class="chip-btn" data-settings-sec="lsa" onclick="scrollToSettingsSection('lsa')">LSA</button>
@@ -612,10 +615,11 @@
           <button type="button" class="chip-btn" data-settings-sec="cache" onclick="scrollToSettingsSection('cache')">Cache &amp; Updates</button>
         </nav>
         <div id="settings-form-host" class="settings-grid"></div>
-        <div id="settings-sticky-bar" class="settings-sticky-bar">
+        <div id="settings-sticky-bar" class="settings-sticky-bar" role="region" aria-label="Settings actions">
           <div class="settings-sticky-meta">
+            <span id="settings-synced-badge" class="synced-pill">Synced</span>
             <span id="settings-dirty-badge" class="dirty-pill" hidden>Unsaved changes</span>
-            <span id="settings-status-msg" class="panel-sub"></span>
+            <span id="settings-status-msg" class="panel-sub" role="status" aria-live="polite"></span>
           </div>
           <div class="settings-sticky-actions">
             <button id="settings-discard-btn" type="button" class="btn btn-sm" onclick="discardLiveSettings()" disabled>Discard</button>

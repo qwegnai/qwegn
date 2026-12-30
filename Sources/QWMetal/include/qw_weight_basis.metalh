@@ -42,6 +42,18 @@ METAL_FUNC float qwg_fwht32_lane_f32(float v, uint lane_id) {
     return qwg_fwht32_lane_always_f32(v, lane_id);
 }
 
+/// 32-point normalized WHT over 4 consecutive channels per lane (8 lanes per 32-channel block).
+METAL_FUNC float4 qwg_fwht32_8lane_f32(float4 v, uint lane) {
+    if (!QW_FWHT_ROTATED) return v;
+    v = v.xxzz + v.yyww * float4(1.0f, -1.0f, 1.0f, -1.0f);
+    v = v.xyxy + v.zwzw * float4(1.0f, 1.0f, -1.0f, -1.0f);
+    for (ushort s = 1u; s <= 4u; s <<= 1u) {
+        const float4 p = simd_shuffle_xor(v, s);
+        v = ((lane & s) == 0u) ? (v + p) : (p - v);
+    }
+    return v * 0.17677669529663689f;
+}
+
 /// 32-point normalized WHT over 8 consecutive channels per lane (used by 16x32x32 NAX attention).
 METAL_FUNC void qwg_fwht32_vec8_f32(thread float (&w)[8], ushort lane) {
     if (!QW_FWHT_ROTATED) return;

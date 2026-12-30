@@ -38,7 +38,7 @@ final class QWStandardModuleTests: XCTestCase {
     func testGeometryDerivedCapabilitiesPreserveAllSupportedKnobsForStandardFamilies() throws {
         let llamaCaps = QWModelCapabilities.resolve(descriptor: try QWModelGeometry.stubLlamaGeometry().descriptor)
         let expected: Set<QWKnobCapability> = [
-            .prefixCache, .kvQuantQ8, .kvQuantQ4, .dflash, .ropeYaRN, .speculative, .mtpAdaptive, .lsa,
+            .prefixCache, .kvQuantQ8, .kvQuantQ4, .dflash, .ropeYaRN, .speculative, .mtpAdaptive, .lsa, .mzf,
         ]
         XCTAssertEqual(llamaCaps, expected)
     }

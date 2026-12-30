@@ -16,7 +16,7 @@ final class QWEmeansDeterminismOverflowTests: XCTestCase {
     static let geometry = QWLSATests.geometry
 
     private static func makeLSA(maxContext: Int, budget: Int, clusterBlock: Int) throws -> QWLSAOperator {
-        let cfg = QWLSAConfig(mode: .svd, budget: budget, clusterBlock: clusterBlock)
+        let cfg = QWLSAConfig(mode: .svd, budget: budget, clusterBlock: clusterBlock, mzfMode: .off)
         let inDim = geometry.lsaInputDim
         let basis = QWLSASidecar.synthesizeDeterministicOrthogonalBasis(inDim: inDim, indexDim: 64, seed: 202)
         let lw = QWLSAOperator.LayerWeights(physicalLayer: 3, wqIdxF16: basis, wkIdxF16: basis)
@@ -308,8 +308,8 @@ final class QWEmeansDeterminismOverflowTests: XCTestCase {
             let mlaHal = try QWHal(geometry: mlaGeo)
             let mlaOff = try QWMLAAttnOperator(
                 hal: mlaHal, geometry: mlaGeo, numAttnLayers: 1, maxContext: 65_536, maxPrefillChunk: 32,
-                lsaConfig: QWLSAConfig(mode: .off))
-            XCTAssertFalse(mlaOff.emeansCoarseEnabled, "lsaMode=off must select exact flat MLA scoring")
+                lsaConfig: QWLSAConfig(mode: .off), mzfMode: .off)
+            XCTAssertFalse(mlaOff.emeansCoarseEnabled, "lsaMode=off + mzfMode=off must select exact flat MLA scoring")
             let mlaAuto = try QWMLAAttnOperator(
                 hal: mlaHal, geometry: mlaGeo, numAttnLayers: 1, maxContext: 65_536, maxPrefillChunk: 32,
                 lsaConfig: QWLSAConfig(mode: .auto))

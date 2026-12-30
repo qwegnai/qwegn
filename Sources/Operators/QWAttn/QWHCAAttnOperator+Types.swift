@@ -72,6 +72,7 @@ extension QWHCAAttnOperator {
         public let compScorePend: QWTensorValue
         public let compKV: QWTensorValue
         public let pooledKeys: QWTensorValue?
+        public let pooledPolarRmsByteOff: Int
         public let coarseCSR: QWCoarsePoolIndex.LayerCSR?
     }
 
@@ -79,5 +80,135 @@ extension QWHCAAttnOperator {
     public static let maxSelectBatchRows = 32
     public static let emeansProbeClusters = 128
     public static let emeansCandCap = 16384
+
+    internal struct InPrepParams {
+        var T: UInt32
+        var pos0: UInt32
+        var qLoraRank: UInt32
+        var headDim: UInt32
+        var nopeDim: UInt32
+        var ropeDim: UInt32
+        var compressRatio: UInt32
+        var ringMask: UInt32
+        var rmsEps: Float
+        var mscale: Float
+    }
+
+    internal struct CompressParams {
+        var startBlock: UInt32
+        var numBlocks: UInt32
+        var compressRatio: UInt32
+        var headDim: UInt32
+        var nopeDim: UInt32
+        var ropeDim: UInt32
+        var ringMask: UInt32
+        var indexDim: UInt32
+        var rmsEps: Float
+        var mscale: Float
+        var hasLSA: UInt32
+        var polarRmsByteOff: UInt32
+    }
+
+    internal struct QPrepParams {
+        var T: UInt32
+        var pos0: UInt32
+        var qHeads: UInt32
+        var headDim: UInt32
+        var nopeDim: UInt32
+        var ropeDim: UInt32
+        var qUpStride: UInt32
+        var indexDim: UInt32
+        var rmsEps: Float
+        var mscale: Float
+    }
+
+    internal struct AttnParams {
+        var T: UInt32
+        var pos0: UInt32
+        var qHeads: UInt32
+        var headDim: UInt32
+        var qUpStride: UInt32
+        var compressRatio: UInt32
+        var slidingWindow: UInt32
+        var ringMask: UInt32
+        var compBudget: UInt32
+        var listStride: UInt32
+        var useBlockList: UInt32
+        var hasSink: UInt32
+    }
+
+    internal struct VhaInvRopeParams {
+        var T: UInt32
+        var pos0: UInt32
+        var qHeads: UInt32
+        var headDim: UInt32
+        var nopeDim: UInt32
+        var ropeDim: UInt32
+        var invMscale: Float
+        var hasVHA: UInt32
+    }
+
+    internal struct GroupedWoAParams {
+        var T: UInt32
+        var oGroups: UInt32
+        var oLoraRank: UInt32
+        var groupIn: UInt32
+        var qUpStride: UInt32
+        var oGateOffset: UInt32
+        var bits: UInt32
+        var group: UInt32
+        var isIncumbent: UInt32
+    }
+
+    internal struct IdxPrepParams {
+        var T: UInt32
+        var pos0: UInt32
+        var hidden: UInt32
+        var indexHeads: UInt32
+        var indexHeadDim: UInt32
+        var ropeDim: UInt32
+        var mscale: Float
+        var weightScale: Float
+    }
+
+    internal struct IdxScoreParams {
+        var batchRows: UInt32
+        var rowOffset: UInt32
+        var pos0: UInt32
+        var compressRatio: UInt32
+        var indexHeads: UInt32
+        var indexHeadDim: UInt32
+        var scoreStride: UInt32
+        var candStride: UInt32
+        var blockSize: UInt32
+        var maxCols: UInt32
+    }
+
+    internal struct IdxMZFScoreParams {
+        var batchRows: UInt32
+        var rowOffset: UInt32
+        var pos0: UInt32
+        var compressRatio: UInt32
+        var indexHeads: UInt32
+        var indexHeadDim: UInt32
+        var scoreStride: UInt32
+        var candStride: UInt32
+        var blockSize: UInt32
+        var maxCols: UInt32
+        var polarRmsByteOff: UInt32
+    }
+
+    internal struct IdxTopKParams {
+        var batchRows: UInt32
+        var rowOffset: UInt32
+        var pos0: UInt32
+        var compressRatio: UInt32
+        var scoreStride: UInt32
+        var outStride: UInt32
+        var candStride: UInt32
+        var topK: UInt32
+        var blockSize: UInt32
+        var mode: UInt32
+    }
 
 }

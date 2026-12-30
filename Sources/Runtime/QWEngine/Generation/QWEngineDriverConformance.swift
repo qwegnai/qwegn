@@ -18,6 +18,22 @@ extension QWEngineDriver {
     }
 
     var maxBatchSlots: Int { trunkExecutor.maxBatchSlots }
+
+    var speculativeSummaryLabel: String {
+        if let df = dflashDrafter { return df.config.isDSpine ? "dspine" : "dflash2" }
+        if echoDrafter != nil { return "echo" }
+        if dsparkDrafter != nil { return "dspark" }
+        if dflyDrafter != nil { return "dfly2" }
+        return "mtp"
+    }
+
+    var activeResolvedMZFMode: QWMZFMode {
+        mlaOperator?.mzfMode ?? hcaOperator?.mzfMode ?? mbsaOperator?.mzfMode ?? lsaOperator?.mzfMode ?? .off
+    }
+
+    var usesMZFPolarSidecars: Bool {
+        activeResolvedMZFMode.usesPolarSidecars
+    }
 }
 
 extension QWEngineDriver: QWSessionInferenceEngine {
@@ -32,8 +48,9 @@ extension QWEngineDriver: QWSessionInferenceEngine {
 
     func hasStandardCachedPrefix(tokens: [Int], cacheSalt: String?) -> Bool {
         guard (prefixStore != nil || cacheDiskManager != nil), !tokens.isEmpty else { return false }
+        let mzfPolar = usesMZFPolarSidecars
         for mode in GDNPrefillMode.allCases {
-            let key = Self.prefixPolicyKey(backend: mtpBackend, drafts: mtpDrafts, mode: mode, cacheSalt: cacheSalt)
+            let key = Self.prefixPolicyKey(backend: mtpBackend, drafts: mtpDrafts, mode: mode, cacheSalt: cacheSalt, mzfPolarSidecars: mzfPolar)
             if prefixStore?.hasCachedPrefix(tokens: tokens, mode: key) == true {
                 return true
             }
@@ -41,7 +58,7 @@ extension QWEngineDriver: QWSessionInferenceEngine {
         guard let dm = cacheDiskManager else { return false }
         coldWriteController.waitUntilIdle()
         for mode in GDNPrefillMode.allCases {
-            let key = Self.prefixPolicyKey(backend: mtpBackend, drafts: mtpDrafts, mode: mode, cacheSalt: cacheSalt)
+            let key = Self.prefixPolicyKey(backend: mtpBackend, drafts: mtpDrafts, mode: mode, cacheSalt: cacheSalt, mzfPolarSidecars: mzfPolar)
             if dm.containsExact(tokens: tokens, mode: key) {
                 return true
             }
@@ -90,6 +107,11 @@ extension QWEngineDriver: QWSessionInferenceEngine {
         try configurePrefixCache(config: config)
     }
 
+    @discardableResult
+    public func evictIdleWarmPrefixes(olderThan cutoff: Date) -> Int {
+        trunkExecutor.evictIdleWarmPrefixes(olderThan: cutoff)
+    }
+
     var standardPrefixCacheState: QWPrefixCacheState {
         guard prefixStore != nil || cacheDiskManager != nil else {
             return QWPrefixCacheState(isConfigured: false, warmLimitBytes: 0, ssdLimitBytes: 0)
@@ -116,12 +138,14 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             QWCacheAnswer(hit: stats.hit, matchedTokens: stats.matchedTokens,
                           totalTokens: lastPromptTokens, tier: stats.tier)
         }
+        let specSummary = speculativeCoordinator.lastTurnSpeculativeSummary
         if let stats = lastGeneration {
             return QWGenerationResult(tokens: [], stepMs: stats.stepMs, stepTokenCounts: [],
                                       prefillSeconds: stats.prefillSec,
                                       firstTokenSeconds: stats.firstTokenSec,
                                       decodeSeconds: stats.decodeSec,
-                                      cache: cache)
+                                      cache: cache,
+                                      speculativeSummary: specSummary)
         }
         if let experimental = lastExperimentalGeneration {
             return QWGenerationResult(tokens: [], stepMs: experimental.roundMs,
@@ -129,7 +153,8 @@ extension QWEngineDriver: QWSessionInferenceEngine {
                                       prefillSeconds: experimental.prefillSec,
                                       firstTokenSeconds: experimental.prefillSec,
                                       decodeSeconds: experimental.decodeSec,
-                                      cache: cache)
+                                      cache: cache,
+                                      speculativeSummary: specSummary)
         }
         return nil
     }
@@ -163,6 +188,12 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             if mtpBackend == .dspark, let ds = standardState?.dsparkDrafter {
                 lines += "dspark drafter pack:     \(ds.weights.packPath) (confidence schedule: \(ds.schedulerEnabled))\n"
             }
+            if let dfly = standardState?.dflyDrafter {
+                lines += "dfly2 drafter:           layers=\(dfly.config.numLayers) max_drafts=\(dfly.config.maxDrafts)\n"
+            }
+            if let echo = standardState?.echoDrafter {
+                lines += "echo drafter:            streams=\(echo.streams) max_seed=\(echo.maxSeedRows)\n"
+            }
             if mtpBackend == .variational {
                 lines += "variational margin:      \(String(format: "%.2f", mtpRelaxedMargin)) (min prob: \(String(format: "%.2f", effectiveRelaxedMinProb)), quadratic seeding: \(mtpQuadraticSeeding))\n"
             }
@@ -174,14 +205,23 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             for chunk in chunkTimings { encodeMicros += chunk.encodeMicros }
             lines += "prefill chunks:          \(chunkTimings.count) (host elapsed: \(String(format: "%.2f", Double(encodeMicros) / 1_000_000)) s)\n"
         }
-        if lastExperimentalGeneration != nil, mtpDraftProposals > 0 {
-            let accepted = Double(mtpDraftAccepted) / Double(mtpDraftProposals) * 100.0
-            lines += "speculative cascade:     MTP: \(mtpDraftAccepted)/\(mtpDraftProposals) accepted (\(String(format: "%.1f", accepted))%)\n"
+        let turnSpec = speculativeCoordinator.lastTurnDraftCounts
+        let reportProp = turnSpec.recorded ? turnSpec.proposals : mtpDraftProposals
+        let reportAcc = turnSpec.recorded ? turnSpec.accepted : mtpDraftAccepted
+        if lastExperimentalGeneration != nil, reportProp > 0 {
+            let accepted = Double(reportAcc) / Double(reportProp) * 100.0
+            lines += "speculative cascade:     \(speculativeSummaryLabel): \(reportAcc)/\(reportProp) accepted (\(String(format: "%.1f", accepted))%)\n"
         }
         let allocatedPages = verifiedSession.map { session in
             kvCache.allocatedPhysicalPages(session.kv)
         }
         let arbitratorWaiters = trunkExecutor.gpuTurnArbitrator?.waiterCounts
+        let hasStandardDrafter = (dflashDrafter != nil || echoDrafter != nil || dsparkDrafter != nil
+            || dflyDrafter != nil || mtpDraftEncoder != nil || isWeightFreeSpeculation)
+        let activeSpecDrafts = (mtpDrafts > 0 && hasStandardDrafter) ? mtpDrafts : 0
+        let activeSpecBackend: String? = activeSpecDrafts > 0
+            ? (isWeightFreeSpeculation ? "ngram" : speculativeSummaryLabel)
+            : nil
         return QWEngineReport(
             capacityLog: capacityLogMessage,
             arenaBytes: arenaBytes,
@@ -192,12 +232,16 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             loadTiming: standardState?.loadTiming,
             detailLines: lines,
             weightFormat: weightFormat.name,
+            headFormat: headStorage.formatName,
             weightFormatDeclineReason: weightFormatDeclineReason,
             freeKVPages: trunkExecutor.activeCapacity,
             allocatedKVPages: allocatedPages,
             activePrimarySteps: trunkExecutor.gpuTurnArbitrator?.activePrimarySteps,
             gpuWaiterCount: arbitratorWaiters.map { $0.sidecars + $0.primaries },
-            commandBufferErrors: commandBufferErrors
+            commandBufferErrors: commandBufferErrors,
+            resolvedMZFMode: activeResolvedMZFMode,
+            activeSpeculativeDrafts: activeSpecDrafts,
+            activeSpeculativeBackend: activeSpecBackend
         )
     }
 
@@ -234,6 +278,7 @@ extension QWEngineDriver: QWSessionInferenceEngine {
         lastGeneration = nil
         lastExperimentalGeneration = nil
         lastPrefixCacheStats = nil
+        speculativeCoordinator.resetLastTurnSpeculative()
         lastRequestedBackend = request.speculative.mtpBackend
         let reqBackend = request.speculative.mtpBackend?.lowercased()
         // The request's floor holds for this generation only (we are under the generate lock).
@@ -251,7 +296,9 @@ extension QWEngineDriver: QWSessionInferenceEngine {
         activeCollectLogprobs = request.collectLogprobs
         activeConstraint = request.constraint.map { ($0, QWSampler(config: request.sampling)) }
         activeVisualSpans = request.visualSpans
-        activeCacheSalt = request.cacheSalt
+        let rank1Scale = resolvedRank1AdapterScale(for: request)
+        activeRank1AdapterScale = rank1Scale
+        activeCacheSalt = effectiveCacheSalt(base: request.cacheSalt, rank1Scale: rank1Scale)
         activePrefillProgress = request.onPrefillProgress
         activePrefillTotalTokens = nil
         activePrefillBasePosition = 0
@@ -261,6 +308,7 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             activePrefillBasePosition = 0
             activeVisualSpans = []
             activeCacheSalt = nil
+            activeRank1AdapterScale = 0.0
             activeConstraint = nil
             activeCollectLogprobs = false
             activeRelaxedMarginOverride = nil
@@ -294,6 +342,8 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             return onToken?(tok) ?? true
         } : nil
         let tokens: [Int]
+        let specAccStart = mtpDraftAccepted
+        let specPropStart = mtpDraftProposals
         // The stop token the turn ended on. The dense engine reports it
         // on the speculative path, where the drafter can reach it first.
         var stoppedToken: Int?
@@ -375,12 +425,23 @@ extension QWEngineDriver: QWSessionInferenceEngine {
             QWCacheAnswer(hit: stats.hit, matchedTokens: stats.matchedTokens,
                           totalTokens: request.prompt.count, tier: stats.tier)
         }
+        let turnAcc = max(0, mtpDraftAccepted - specAccStart)
+        let turnProp = max(0, mtpDraftProposals - specPropStart)
         var specSummary: String? = nil
-        if useSpeculative, let g = experimental, !g.roundTokenCounts.isEmpty {
-            specSummary = QWTrunkRuntimeSupport.formatRoundsSummary(stepTokenCounts: g.roundTokenCounts)
-        } else if useSpeculative {
-            specSummary = String(format: "mtp=%d/%d", mtpDraftAccepted, mtpDraftProposals)
+        if useSpeculative, turnProp > 0 {
+            let counts = experimental?.roundTokenCounts ?? []
+            specSummary = counts.isEmpty
+                ? String(format: "%@=%d/%d", speculativeSummaryLabel, turnAcc, turnProp)
+                : QWTrunkRuntimeSupport.formatSpeculativeSummary(
+                    label: speculativeSummaryLabel,
+                    accepted: turnAcc,
+                    proposals: turnProp,
+                    stepTokenCounts: counts
+                )
         }
+        speculativeCoordinator.recordLastTurnSpeculative(
+            accepted: turnAcc, proposals: turnProp, summary: specSummary
+        )
         let resolvedStopToken = stoppedToken ?? lastStopToken
         if stoppedToken == nil, let resolvedStopToken {
             onStopToken?(resolvedStopToken)

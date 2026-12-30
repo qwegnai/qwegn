@@ -548,9 +548,26 @@ static inline void qwg_attn_sparse_gated_nax_impl(device const float* q,
         return;
     }
 
+    const bool exportRawForFMSA = (hasOut16 & 2u) != 0u;
     for (short i = 0; i < (gqa8 ? 1 : 2); ++i) {
         const bool row_ok = (i == 0) ? r0_ok : r1_ok;
         const uint h = (i == 0) ? h0 : h1;
+        if (exportRawForFMSA) {
+            if (row_ok && dh == 0u && fn == 0) {
+                ((device float2*)out16)[tq * nh + h] = float2(max_s[i], sum_s[i]);
+            }
+            #pragma unroll
+            for (short jj = 0; jj < 4; ++jj) {
+                if (row_ok) {
+                    const size_t baseIdx = size_t(tq * nh + h) * D + dBase + uint(32 * jj);
+                    float w[8];
+                    qwg_fn_extract_of_vec8(of0, of1, of2, of3, i, jj, 1.0f, w);
+                    *(device float4*)(out + baseIdx)      = float4(w[0], w[1], w[2], w[3]);
+                    *(device float4*)(out + baseIdx + 4u) = float4(w[4], w[5], w[6], w[7]);
+                }
+            }
+            continue;
+        }
         const float rr = (sum_s[i] > 0.0f) ? (1.0f / sum_s[i]) : 0.0f;
         #pragma unroll
         for (short jj = 0; jj < 4; ++jj) {

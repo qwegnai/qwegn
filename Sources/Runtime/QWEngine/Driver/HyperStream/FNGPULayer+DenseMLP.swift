@@ -20,10 +20,12 @@ extension FNGPULayerPasses {
     static func ffn(_ enc: inout any MTLComputeCommandEncoder, ctx: FNGPUContext, ffn: FNGPUFFN, s: FNGPUScratch,
                     mixed: QWTensorValue, out: QWTensorValue, rows: Int? = nil,
                     x16Precast: QWTensorValue? = nil, cb: (any MTLCommandBuffer)? = nil,
-                    coldCtx: FNGPUColdContext? = nil) throws {
+                    coldCtx: FNGPUColdContext? = nil,
+                    stage: ((String, inout any MTLComputeCommandEncoder) throws -> Void)? = nil) throws {
         switch ffn {
         case .moe(let m):
-            try moe(&enc, ctx: ctx, m: m, s: s, mixed: mixed, out: out, rows: rows, cb: cb, coldCtx: coldCtx)
+            try moe(&enc, ctx: ctx, m: m, s: s, mixed: mixed, out: out, rows: rows, cb: cb,
+                    coldCtx: coldCtx, stage: stage)
         case .dense(let d):
             try denseMLP(enc, ctx: ctx, m: d, s: s, mixed: mixed, out: out, rows: rows, x16Precast: x16Precast)
         }

@@ -79,7 +79,7 @@ extension QWHyperStreamRuntime {
         let hasSparseProps = !isGreedy && dCount > 0 && session.mtpSourcedDrafts == dCount
             && session.mtpProposals.count >= dCount
             && zip(session.mtpProposals.prefix(dCount), drafts).allSatisfy { $0.0.isSparse && $0.0.token == $0.1 }
-        let useGPUVerify = isUnconstrained && hasSparseProps && (stepMTP != nil)
+        let useGPUVerify = isUnconstrained && hasSparseProps && session.mtpGPUProposalsValidOnSlot && (stepMTP != nil)
 
         var draftReq: FNGPUStochasticDraftRequest? = nil
         var verifyReq: FNGPUStochasticVerifyRequest? = nil
@@ -150,6 +150,7 @@ extension QWHyperStreamRuntime {
                 accepted: keptDraftRows, needsResync: needsResync, isGreedy: isGreedy, hasExplicitSeed: hasExplicitSeed)
         }
         if let stream { session.mtpStreamState = try stream.frozenState() }
+        session.mtpGPUProposalsValidOnSlot = true
 
         session.headToken = -1
         let roundMs = Date().timeIntervalSince(stepT0) * 1000.0

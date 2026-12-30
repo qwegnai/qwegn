@@ -326,7 +326,7 @@ extension QWModelDescriptor {
                 inputDim: hidden
             )
         }
-        if isFullAttention(l) && !hasMLAAttention && blockSparseGQAConfig == nil
+        if isFullAttention(l) && layerSlidingWindow(l) == 0 && !hasMLAAttention && blockSparseGQAConfig == nil
             && capabilities.contains(.qsaIndexer) == false && lsaInputDim >= 64 {
             return LSAKeyProjectionSpec(
                 kind: .gqaKeyProj,

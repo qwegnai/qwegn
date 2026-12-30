@@ -3,6 +3,7 @@
 import Foundation
 import QWAttn
 import QWCore
+import QWHAL
 import QWKV
 import QWQuant
 
@@ -22,6 +23,7 @@ extension QWInkling2Runtime {
         let capacityPlan: QWCapacityPlan
         let alignedCap: Int
         let finalCap: Int
+        var exactMaxFittingContext: Int? = nil
         let totalPlannedBytes: Int
     }
 
@@ -58,7 +60,7 @@ extension QWInkling2Runtime {
         return WaveSlotPlan(targetSlots: targetSlots, waveSlotCap: waveSlotCap, extraSlotBytes: extraSlotBytes)
     }
 
-    static func computeAdmissionSizing(
+        static func computeAdmissionSizing(
         descriptor desc: QWModelDescriptor,
         ink2: QWModelDescriptor.Inkling2Config,
         baseModelBytes: Int,
@@ -72,7 +74,9 @@ extension QWInkling2Runtime {
         lsaIndexDim: Int = QWLSAConfig.defaultIndexDim,
         lsaMultiHeadDirect: Bool? = nil,
         extraFixedScratchBytes: Int = 0,
-        availableBytes: Int
+        availableBytes: Int,
+        mzfMode: QWMZFMode = .auto,
+        halCaps: QWDeviceCaps? = nil
     ) throws -> AdmissionSizing {
         let elemsPerRow = desc.kvHeads * desc.headDim
         let payRowBytes: Int
@@ -103,40 +107,82 @@ extension QWInkling2Runtime {
         let convBytes = numVisits * sconvSlots * (2 * desc.hidden + 2 * elemsPerRow) * 4
         let hardCap = QWKVCache.hardMaxTokensPerSeq
         let targetCtxForFixed = min(hardCap, max(1, requestedTokens ?? desc.maxPositionEmbeddings))
-        let dsparkFixedEst: Int = (activeMtpDrafts > 0 && dsparkCfg != nil)
+        let dsparkFixed: Int = (activeMtpDrafts > 0 && dsparkCfg != nil)
             ? (QWInkling2DSpark.estimateKVBytes(
-                config: dsparkCfg!, capacity: targetCtxForFixed, maxPrefillChunk: maxChunkPlan) + (32 << 20))
+                config: dsparkCfg!, capacity: min(targetCtxForFixed, QWInkling2DSpark.maxGlobalKVCapacity),
+                maxPrefillChunk: maxChunkPlan) + (32 << 20))
             : 0
         let globalVisitIndices = desc.executionPlan.indices.filter { !ink2.isSlidingLayer(desc.executionPlan[$0]) }
-        let lsaBytes = QWLSAOperator.estimateRegionBytes(
-            geometry: QWModelGeometry(descriptor: desc),
-            lsaConfig: lsaConfig,
-            attnLayers: globalVisitIndices,
-            maxContext: targetCtxForFixed,
-            maxPrefillChunk: QWInkling2Session.resolveMaxChunk(prefillChunkSize: maxChunkPlan, capacity: targetCtxForFixed),
-            indexDim: lsaIndexDim,
-            isMultiHeadDirect: lsaMultiHeadDirect
-        )
-        let fixedScratchEst = slidingVisits * slidingCap * kvRowTotal + convBytes
-            + dsparkFixedEst + extraFixedScratchBytes + lsaBytes + (640 << 20)
+        let caps = halCaps ?? QWDeviceCaps.current
+        let geom = QWModelGeometry(descriptor: desc)
+        let resolvedMZF: QWMZFMode? = mzfMode.isExplicitOverride ? mzfMode : nil
+        func exactLSABytes(for ctx: Int) -> Int {
+            QWLSAOperator.estimateRegionBytes(
+                geometry: geom, lsaConfig: lsaConfig, attnLayers: globalVisitIndices,
+                maxContext: ctx,
+                maxPrefillChunk: QWInkling2Session.resolveMaxChunk(prefillChunkSize: maxChunkPlan, capacity: ctx),
+                indexDim: lsaIndexDim, isMultiHeadDirect: lsaMultiHeadDirect,
+                mzfMode: resolvedMZF,
+                isMetal4TensorCapable: caps?.isMetal4TensorCapable,
+                supportsSimdgroupMMA: caps?.supportsSimdgroupMMA
+            )
+        }
+        var baseFixedScratch = slidingVisits * slidingCap * kvRowTotal + convBytes
+        baseFixedScratch += dsparkFixed + extraFixedScratchBytes + (640 << 20)
+        func exactTotalBytes(for ctx: Int) -> Int {
+            weightsEst + baseFixedScratch + exactLSABytes(for: ctx) + ctx * perTokBytes
+        }
 
+        let targetLSABytes = exactLSABytes(for: targetCtxForFixed)
         let capPlan = try QWCapacityPlan.plan(
             nativeWindow: desc.maxPositionEmbeddings,
             requested: requestedTokens,
             perTokenBytes: perTokBytes,
-            fixedBytes: weightsEst + fixedScratchEst,
+            fixedBytes: weightsEst + baseFixedScratch + targetLSABytes,
             availableBytes: availableBytes,
             yarnAllowed: true
         )
-        let alignedCap = QWCapacityPlan.steppedCapacity(capPlan.context)
+        // Exact monotonic binary search over `[0, searchCeiling]` so `maxFittingContext` and `finalCap`
+        // agree strictly with `exactLSABytes(ctx)` without linear-slope distortion.
+        let searchCeiling = max(desc.maxPositionEmbeddings, hardCap)
+        var exactMaxFit = 0
+        func binarySearchFit(low: Int, high: Int) -> Int {
+            var lo = low
+            var hi = high
+            var best = 0
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2
+                if exactTotalBytes(for: mid) <= availableBytes {
+                    best = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            return best
+        }
+        if exactTotalBytes(for: 1) <= availableBytes {
+            exactMaxFit = binarySearchFit(low: 1, high: searchCeiling)
+        }
+        let emeansJump = QWLSAConfig.autoEmeansContextThresholdTokens
+        if exactMaxFit < emeansJump && searchCeiling >= emeansJump && exactTotalBytes(for: emeansJump) <= availableBytes {
+            exactMaxFit = max(exactMaxFit, binarySearchFit(low: emeansJump, high: searchCeiling))
+        }
+        let reconciledCapPlan = capPlan.withMaxFittingContext(exactMaxFit)
+        let alignedCap = QWCapacityPlan.steppedCapacity(reconciledCapPlan.context)
         let resolvedCap = QWCapacityBudget.resolveKVCapacity(
             alignedCap: alignedCap,
-            fixedBytes: weightsEst + fixedScratchEst,
+            fixedBytes: weightsEst + baseFixedScratch + targetLSABytes,
             perTokenBytes: perTokBytes,
             availableBytes: availableBytes
         )
-        let capCeiling = capPlan.context <= desc.maxPositionEmbeddings ? desc.maxPositionEmbeddings : hardCap
-        let finalCap = min(capCeiling, max(capPlan.context, resolvedCap))
+        let capCeiling = reconciledCapPlan.context <= desc.maxPositionEmbeddings ? desc.maxPositionEmbeddings : hardCap
+        var finalCap = min(capCeiling, max(reconciledCapPlan.context, resolvedCap))
+        if reconciledCapPlan.fits && exactTotalBytes(for: finalCap) > availableBytes {
+            finalCap = max(reconciledCapPlan.context, min(finalCap, exactMaxFit))
+        }
+        let finalLSABytes = exactLSABytes(for: finalCap)
+        let fixedScratchEst = baseFixedScratch + finalLSABytes
         let totalPlanned = weightsEst + fixedScratchEst + finalCap * perTokBytes
         return AdmissionSizing(
             payRowBytes: payRowBytes,
@@ -150,9 +196,10 @@ extension QWInkling2Runtime {
             fixedScratchEst: fixedScratchEst,
             perTokBytes: perTokBytes,
             availableBytes: availableBytes,
-            capacityPlan: capPlan,
+            capacityPlan: reconciledCapPlan,
             alignedCap: alignedCap,
             finalCap: finalCap,
+            exactMaxFittingContext: exactMaxFit,
             totalPlannedBytes: totalPlanned
         )
     }
@@ -166,6 +213,8 @@ extension QWInkling2Runtime {
         mtpDrafts: Int = 0,
         prefillChunkSize: Int = QWPrefillLimits.chunkRows,
         lsaConfig: QWLSAConfig = QWLSAConfig(),
+        mzfMode: QWMZFMode = .auto,
+        halCaps: QWDeviceCaps? = nil,
         tuning: QWEngineTuning = .default,
         physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes()
     ) -> QWContextMemoryEstimate {
@@ -216,7 +265,9 @@ extension QWInkling2Runtime {
             lsaConfig: lsaConfig,
             lsaIndexDim: lsaHint.indexDim,
             lsaMultiHeadDirect: lsaHint.isMultiHeadDirect,
-            availableBytes: availBytes
+            availableBytes: availBytes,
+            mzfMode: mzfMode,
+            halCaps: halCaps
         ) else {
             return QWContextMemoryEstimate(
                 contextTokens: clampedCtx, weightsBytes: resolvedBase + dsparkWeightEst,
@@ -232,8 +283,8 @@ extension QWInkling2Runtime {
             scratchAndStateBytes: sizing.fixedScratchEst,
             requiredBytes: sizing.totalPlannedBytes,
             availableBytes: sizing.availableBytes,
-            maxFittingContext: sizing.capacityPlan.maxFittingContext,
-            fits: sizing.capacityPlan.fits
+            maxFittingContext: sizing.exactMaxFittingContext ?? sizing.capacityPlan.maxFittingContext,
+            fits: sizing.capacityPlan.fits && sizing.totalPlannedBytes <= sizing.availableBytes
         )
     }
 

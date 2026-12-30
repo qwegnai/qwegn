@@ -477,6 +477,25 @@ class MetalGateTests(unittest.TestCase):
         cliffs = audit_agx_codegen.find_near_tg_cliffs(stats)
         self.assertEqual([(c[0].name, c[1], c[2]) for c in cliffs], [("k_over", 14336, 64), ("k_over2", 19114, 278)])
 
+    def test_per_module_tt_cache_hits_and_invalidates_only_changed_air(self) -> None:
+        fn_a = check_metallib_target.MetallibFunc("k_a", 0, 0, 16, ())
+        fn_b = check_metallib_target.MetallibFunc("k_b", 16, 16, 16, (("QW_FC_LOW_GPR", "BOOL", 241),))
+        blob1 = b"A" * 16 + b"B" * 16
+        blob2 = b"A" * 16 + b"C" * 16
+        h1 = check_metallib_target.compute_fn_air_hashes(blob1, 0, [fn_a, fn_b])
+        h2 = check_metallib_target.compute_fn_air_hashes(blob2, 0, [fn_a, fn_b])
+        self.assertEqual(h1["k_a"], h2["k_a"])
+        self.assertNotEqual(h1["k_b"], h2["k_b"])
+        k_def = check_metallib_target.fn_tt_cache_key("applegpu_g15g", "15.0", None, "k_b", h1["k_b"])
+        k_low = check_metallib_target.fn_tt_cache_key("applegpu_g15g", "15.0", {241: True}, "k_b", h1["k_b"])
+        self.assertNotEqual(k_def, k_low)
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "tt_fn_v1_test.json"
+            sample = {k_low: check_metallib_target.KernelCodegenStats("k_b", 56, 4, 0, 13252, 8192)}
+            check_metallib_target.save_tt_fn_cache(cp, sample)
+            loaded = check_metallib_target.load_tt_fn_cache(cp)
+            self.assertEqual(loaded, sample)
+
 
 class DeadCodeLinterTests(unittest.TestCase):
     def test_swift_dead_transitive_and_test_only_scoping(self) -> None:
@@ -738,6 +757,22 @@ class HomebrewCaskRendererTests(unittest.TestCase):
             render_homebrew_cask.render_cask("0.51.1", "not-a-sha")
         with self.assertRaises(ValueError):
             render_homebrew_cask.parse_dmg_sha256("deadbeef  other.dmg\n", "0.51.1")
+
+    def test_gate_scripts_enforce_bounded_gpu_parallelism_and_serial_tail(self) -> None:
+        repo = Path(__file__).resolve().parent.parent
+        mk = (repo / "Makefile").read_text(encoding="utf-8")
+        ci = (repo / "Scripts" / "ci.sh").read_text(encoding="utf-8")
+        mf = (repo / "Scripts" / "verify_m_family.sh").read_text(encoding="utf-8")
+        for txt in (mk, ci):
+            self.assertIn("QW_GPU_TEST_WORKERS", txt)
+            self.assertIn("--parallel --num-workers", txt)
+            self.assertIn("--skip QWMemorySemanticVaultTests", txt)
+            self.assertIn("QWHALTests|QWAllocTests|QWStateTests|QWMemorySemanticVaultTests", txt)
+        self.assertIn("swift build -c release\n", mk)
+        self.assertIn("swift build -c release >", ci)
+        self.assertIn("QW_M_FAMILY_WORKERS", mf)
+        self.assertIn('--parallel --num-workers "$M_FAMILY_WORKERS"', mf)
+        self.assertIn('--no-parallel \\\n  --filter "QWHALTests|QWStateTests"', mf)
 
 
 if __name__ == "__main__":

@@ -209,6 +209,7 @@ public final class FNGPUPrefillStack {
             )
         } : nil
         let trace = FNGPUExecutionTrace.enabled ? FNGPUExecutionTrace() : nil
+        let stageProf = FNGPUPrefillProfiler(device: ctx.hal.device, hasColdExperts: hasColdExperts)
         if let gple = gpuPLE {
             let idPtr = arena.cpuPointer(of: gple.rowIds).assumingMemoryBound(to: UInt32.self)
             QWPLEOperator.writeRowIds(gple.embeddings, into: idPtr,
@@ -239,7 +240,7 @@ public final class FNGPUPrefillStack {
         var cbs: [any MTLCommandBuffer] = []
         var openEnc: (any MTLComputeCommandEncoder)?
         defer {
-            openEnc?.endEncoding()
+            if let stageProf { stageProf.endActiveIfOpen() } else { openEnc?.endEncoding() }
             pleGroup.wait()
             for cb in cbs where cb.status != .notEnqueued { cb.waitUntilCompleted() }
             withExtendedLifetime(arena) {}
@@ -258,18 +259,40 @@ public final class FNGPUPrefillStack {
             let isFirstChunk = (chunkStart == 0)
             let isLastChunk = (chunkEnd >= slots.count)
             let waitsForPLE = pleWait.map { chunkStart <= $0.layer && $0.layer < max(chunkEnd, chunkStart + 1) } ?? false
-            let begun = waitsForPLE
-                ? ctx.hal.beginUnretained(.concurrent, waitingFor: pleWait!.event, value: pleWait!.value)
-                : ctx.hal.beginUnretained(.concurrent)
-            guard let pair = begun else {
-                throw NSError(domain: "FNGPUPrefillStack", code: 1, userInfo: [NSLocalizedDescriptionKey: "no command buffer"])
+            let chunkCB: any MTLCommandBuffer
+            var enc: any MTLComputeCommandEncoder
+            if let stageProf {
+                guard let rawCB = ctx.hal.makeUnretainedCommandBuffer() else {
+                    throw NSError(domain: "FNGPUPrefillStack", code: 1, userInfo: [NSLocalizedDescriptionKey: "no command buffer"])
+                }
+                if let wait = pleWait, waitsForPLE {
+                    rawCB.encodeWaitForEvent(wait.event, value: wait.value)
+                }
+                chunkCB = rawCB
+                let hasGatheredEmbed: Bool = {
+                    if case .gathered = stage { return true }
+                    return false
+                }()
+                let hasInitWork = isFirstChunk && (hasGatheredEmbed || gpuPLE != nil)
+                let firstLayerStage: String = (chunkStart < chunkEnd)
+                    ? (slots[chunkStart].weights.ple != nil ? "fn.ple" : "fn.hc_attn")
+                    : "fn.head_mtp"
+                enc = try stageProf.beginCB(cb: rawCB, stage: hasInitWork ? "fn.embed_ple" : firstLayerStage, hal: ctx.hal)
+            } else {
+                let begun = waitsForPLE
+                    ? ctx.hal.beginUnretained(.concurrent, waitingFor: pleWait!.event, value: pleWait!.value)
+                    : ctx.hal.beginUnretained(.concurrent)
+                guard let pair = begun else {
+                    throw NSError(domain: "FNGPUPrefillStack", code: 1, userInfo: [NSLocalizedDescriptionKey: "no command buffer"])
+                }
+                chunkCB = pair.0
+                enc = pair.1
             }
-            var cb = pair.0
-            var enc = pair.1
+            var activeCB = chunkCB
             if ctx.hal.commandBufferDiagnosticsEnabled {
                 enc.label = "fn-prefill-\(chunkStart)..\(chunkEnd)"
             }
-            openEnc = enc
+            openEnc = (stageProf == nil) ? enc : nil
             if isFirstChunk {
                 switch stage {
                 case .host(let streamIn):
@@ -293,7 +316,7 @@ public final class FNGPUPrefillStack {
             }
             let fusePLEInj = rows > 8 && FNGPULayerPasses.pleFusedEnabled
             let coldCtx: FNGPUColdContext? = hasColdExperts
-                ? FNGPUColdContext(hal: ctx.hal, cb: cb, enc: enc, cbs: cbs,
+                ? FNGPUColdContext(hal: ctx.hal, cb: activeCB, enc: enc, cbs: cbs,
                                    coldEvents: nil, coldEventOverlap: false, spanMapIds: spanMapIds)
                 : nil
             for i in chunkStart..<chunkEnd {
@@ -319,15 +342,20 @@ public final class FNGPUPrefillStack {
                     ? (needHead ? .lastRowOnly : .cacheOnly)
                     : .full
                 if let coldCtx {
-                    coldCtx.cb = cb; coldCtx.enc = enc; coldCtx.openEnc = openEnc; coldCtx.cbs = cbs
+                    coldCtx.cb = activeCB; coldCtx.enc = enc; coldCtx.openEnc = openEnc; coldCtx.cbs = cbs
                 }
-                try FNGPULayerPasses.layerPrefillInOut(&enc, cb: &cb, ctx: ctx, layer: slot.weights, s: slot.scratch,
+                let halRef = ctx.hal
+                let stageMark: ((String, inout any MTLComputeCommandEncoder) throws -> Void)? = stageProf.map { prof in
+                    { name, activeEnc in try prof.switchStage(name, cb: chunkCB, enc: &activeEnc, hal: halRef) }
+                }
+                try FNGPULayerPasses.layerPrefillInOut(&enc, cb: &activeCB, ctx: ctx, layer: slot.weights, s: slot.scratch,
                                                        stream: cur, out: nxt, attnState: slot.attn, pos: startPos,
                                                        pleEmbed: pleBuf, inInject: inInj, deferOutInject: deferOut,
                                                        tailMode: tailMode, onAttnMixed: onAttnMixed,
-                                                       plePreRotated: gpuPLE != nil, coldCtx: coldCtx)
+                                                       plePreRotated: gpuPLE != nil, coldCtx: coldCtx,
+                                                       stage: stageMark)
                 if let coldCtx {
-                    cb = coldCtx.cb; enc = coldCtx.enc; openEnc = coldCtx.openEnc
+                    activeCB = coldCtx.cb; enc = coldCtx.enc; openEnc = coldCtx.openEnc
                     cbs = coldCtx.cbs; spanMapIds = coldCtx.spanMapIds
                 }
                 swap(&cur, &nxt)
@@ -346,6 +374,17 @@ public final class FNGPUPrefillStack {
                 }
             }
             if isLastChunk {
+                let hasFinalTap = tapSink.map { $0.slot(forVirtualLayer: slots.count, physicalLayer: slots.count) >= 0 } ?? false
+                let hasDFlashWork: Bool = {
+                    guard let df = dflash, let cap = dflashCapture else { return false }
+                    let hasFinal = df.tapCaptureSink.slot(forVirtualLayer: slots.count, physicalLayer: slots.count) >= 0
+                    let hasSlot = (dflashSlot ?? df.sessionSlots.first) != nil && cap.captureRows > 0
+                    return hasFinal || hasSlot
+                }()
+                let hasMTPWork = (mtp != nil && slots.last != nil)
+                if needHead || hasFinalTap || hasDFlashWork || hasMTPWork {
+                    try stageProf?.switchStage("fn.head_mtp", cb: chunkCB, enc: &enc, hal: ctx.hal)
+                }
                 lastStreamTensor = cur
                 let lastDeferred = slots.last.map { ($0.scratch.h2, $0.scratch.moeOut, $0.scratch.injB) }
                 if let tapSink {
@@ -396,15 +435,16 @@ public final class FNGPUPrefillStack {
                         enc.memoryBarrier(scope: .buffers)
                     }
                     let preInj = (base: lastSlot.scratch.h2, src: lastSlot.scratch.moeOut, scale: lastSlot.scratch.injB)
-                    try mtp.encode(&enc, cb: cb, streamPrev: cur, tokens: mtp.tokensBuf, pos: startPos, rows: rows,
+                    try mtp.encode(&enc, cb: activeCB, streamPrev: cur, tokens: mtp.tokensBuf, pos: startPos, rows: rows,
                                    scratch: lastSlot.scratch, preInject: preInj,
                                    projectRows: projectMTP ? 1 : 0, usePrefillPath: rows > 1)
                 }
             }
-            trace?.submitting(cb, lower: chunkStart, upper: chunkEnd, encodeStart: encodeStart)
+            trace?.submitting(activeCB, lower: chunkStart, upper: chunkEnd, encodeStart: encodeStart)
             openEnc = nil
-            ctx.hal.end(cb, enc)
-            cbs.append(cb)
+            stageProf?.markCommitted()
+            ctx.hal.end(activeCB, enc)
+            cbs.append(activeCB)
             if slots.isEmpty { break }
             chunkStart = chunkEnd
         }
@@ -425,6 +465,7 @@ public final class FNGPUPrefillStack {
             gpuTotal += (cb.gpuEndTime - cb.gpuStartTime) * 1000
         }
         lastGPUMillis = gpuTotal
+        stageProf?.dumpCompletedChunk(position: startPos, rows: rows)
         try trace?.emit(phase: "prefill", position: startPos, rows: rows,
                         pleRoute: gpuPLE != nil ? "gpu" : (slots.contains { $0.ple != nil } ? "host" : "none"),
                         mappedPLEBytes: gpuPLE?.table.buffer.length ?? 0, includesMTP: mtp != nil)

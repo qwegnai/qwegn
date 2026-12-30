@@ -300,4 +300,122 @@ final class QWHeadW4A8Tests: XCTestCase {
             try verifyGroupW8(grp)
         }
     }
+
+    private static func quantizeRowA8(
+        x: [Float16], row: Int, k: Int, grp: Int
+    ) -> (xq: [Int8], xsc: [Float], xsum: [Float]) {
+        let kg = k / grp
+        var xq = [Int8](repeating: 0, count: k)
+        var xsc = [Float](repeating: 0, count: kg)
+        var xsum = [Float](repeating: 0, count: kg)
+        for g in 0..<kg {
+            var gmax: Float = 0
+            for j in 0..<grp { gmax = max(gmax, abs(Float(x[row * k + g * grp + j]))) }
+            let sc = Float(Float16(max(gmax / 127.0, 5.96046448e-8)))
+            let inv = 1.0 / sc
+            xsc[g] = sc
+            var s = 0
+            for j in 0..<grp {
+                let qv = Int8(min(127.0, max(-127.0, (Float(x[row * k + g * grp + j]) * inv).rounded(.toNearestOrEven))))
+                xq[g * grp + j] = qv
+                s += Int(qv)
+            }
+            xsum[g] = Float(s)
+        }
+        return (xq, xsc, xsum)
+    }
+
+    private func verifyRotatedDirectBiasPass1Group(_ grp: Int) throws {
+        let geom = QWModelGeometry.qwen38_27b
+        let k = geom.hidden, vocabN = 320, maxM = 16
+        let logitScale: Float = 0.19611613, softcapM8: Float = 20.0
+        let hal = try QWHal(geometry: geom, weightBasis: .rotated)
+        let arena = try QWArena(hal: hal, weights: 12 << 20, activations: 20 << 20, kv: 256, gdnStates: 256)
+        let kg = k / grp
+        var st: UInt64 = 0x51C0_D14B_1234_5678 ^ UInt64(grp)
+        func next() -> UInt64 { st ^= st << 13; st ^= st >> 7; st ^= st << 17; return st }
+        var q = [UInt8](repeating: 0, count: vocabN * k)
+        var sc = [Float16](repeating: 0, count: vocabN * kg)
+        var bi = [Float16](repeating: 0, count: vocabN * kg)
+        var x = [Float16](repeating: 0, count: maxM * k)
+        for i in 0..<q.count { q[i] = UInt8(next() & 0xF) }
+        for i in 0..<sc.count {
+            sc[i] = Float16(Float(Int(next() % 250) + 10) * 0.0001)
+            bi[i] = Float16(-Float(Int(next() % 140)) * 0.001)
+        }
+        for i in 0..<x.count { x[i] = Float16(Float(Int(next() % 2001) - 1000) * 0.003) }
+
+        let wBytes = (vocabN / 16) * kg * ((grp / 32) * 32 * 8 + 64)
+        let wT = try arena.weightsRegion().allocate(QWTensorShape([wBytes / 2], .f16))
+        Self.packTile16(q: q, scale: sc, offset: bi, n: vocabN, k: k, group: grp, into: arena.cpuPointer(of: wT))
+        let w = try XCTUnwrap(QWHeadWeight(blocks: wT, n: vocabN, k: k, containerKind: .w4a8Swiz(group: grp, rotated: true)))
+        _ = try hal.prepareW4A8Scratch(maxRows: maxM, maxK: k)
+
+        let xT = try arena.activationsRegion().allocate(QWTensorShape([maxM * k], .f16))
+        let xDst = arena.cpuPointer(of: xT)
+        withExtendedLifetime(xT.region.buffer) {
+            x.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                guard let base = raw.baseAddress else { return }
+                xDst.copyMemory(from: base, byteCount: raw.count)
+            }
+        }
+        let y4 = try arena.activationsRegion().allocate(QWTensorShape([4 * vocabN], .f32))
+        let y8 = try arena.activationsRegion().allocate(QWTensorShape([8 * vocabN], .f32))
+        let y16 = try arena.activationsRegion().allocate(QWTensorShape([maxM * vocabN], .f32))
+
+        let (cb, enc) = try XCTUnwrap(hal.begin())
+        let x4 = xT.slice(byteOffset: 0, count: 4 * k, dtype: .f16)
+        let x8 = xT.slice(byteOffset: 0, count: 8 * k, dtype: .f16)
+        try QWHead.encodeBatched(enc, hal: hal, view: w, x: x4, y: y4, m: 4, softcap: 0.0, logitScale: logitScale)
+        try QWHead.encodeBatched(enc, hal: hal, view: w, x: x8, y: y8, m: 8, softcap: softcapM8, logitScale: logitScale)
+        try QWHead.encodeBatched(enc, hal: hal, view: w, x: xT, y: y16, m: maxM, softcap: 0.0, logitScale: logitScale)
+        hal.end(cb, enc); cb.waitUntilCompleted()
+        XCTAssertNil(cb.error)
+
+        let pY4 = arena.cpuPointer(of: y4).assumingMemoryBound(to: Float.self)
+        let pY8 = arena.cpuPointer(of: y8).assumingMemoryBound(to: Float.self)
+        let pY16 = arena.cpuPointer(of: y16).assumingMemoryBound(to: Float.self)
+        let a16M4 = QWGemmW4A8.usesDirectA16(rows: 4, n: vocabN, k: k, useNAX: hal.caps.isMetal4TensorCapable)
+        let a16M8 = QWGemmW4A8.usesDirectA16(rows: 8, n: vocabN, k: k, useNAX: hal.caps.isMetal4TensorCapable)
+        let a16M16 = QWGemmW4A8.usesDirectA16(rows: maxM, n: vocabN, k: k, useNAX: hal.caps.isMetal4TensorCapable)
+        for row in [0, 3, 7, 15] {
+            let qa = Self.quantizeRowA8(x: x, row: row, k: k, grp: grp)
+            for c in stride(from: 0, to: vocabN, by: 7) {
+                var accA16: Double = 0, accA8: Float = 0
+                for g in 0..<kg {
+                    var dot16: Double = 0, xs16: Double = 0, isum = 0
+                    for j in 0..<grp {
+                        let qv = Int(q[c * k + g * grp + j])
+                        let xv = Double(Float(x[row * k + g * grp + j]))
+                        dot16 += Double(qv) * xv; xs16 += xv
+                        isum += qv * Int(qa.xq[g * grp + j])
+                    }
+                    let sw = Float(sc[c * kg + g]), sb = Float(bi[c * kg + g])
+                    accA16 += dot16 * Double(sw) + Double(sb) * xs16
+                    accA8 = accA8.addingProduct(sb, qa.xsc[g] * qa.xsum[g])
+                        .addingProduct(Float(isum), sw * qa.xsc[g])
+                }
+                if row < 4 {
+                    let exp4 = (a16M4 ? Float(accA16) : accA8) * logitScale
+                    XCTAssertEqual(pY4[row * vocabN + c], exp4, accuracy: max(5e-4, abs(exp4) * (a16M4 ? 1e-3 : 2e-3)),
+                                   "g=\(grp) M=4 directBias mismatch row=\(row) c=\(c)")
+                }
+                if row < 8 {
+                    let raw8 = (a16M8 ? Float(accA16) : accA8) * logitScale
+                    let exp8 = softcapM8 * tanh(max(-15.0, min(15.0, raw8 / softcapM8)))
+                    XCTAssertEqual(pY8[row * vocabN + c], exp8, accuracy: max(5e-4, abs(exp8) * 2e-3),
+                                   "g=\(grp) M=8 sg_m8 softcap+directBias mismatch row=\(row) c=\(c)")
+                }
+                let exp16 = (a16M16 ? Float(accA16) : accA8) * logitScale
+                XCTAssertEqual(pY16[row * vocabN + c], exp16, accuracy: max(5e-4, abs(exp16) * 2e-3),
+                               "g=\(grp) M=16 directBias mismatch row=\(row) c=\(c)")
+            }
+        }
+    }
+
+    func testW4A8HeadRotatedDirectBiasDFlashPass1Parity() throws {
+        for grp in [64, 128, 256] {
+            try verifyRotatedDirectBiasPass1Group(grp)
+        }
+    }
 }

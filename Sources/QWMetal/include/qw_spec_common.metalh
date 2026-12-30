@@ -5,9 +5,10 @@
 #include <metal_stdlib>
 using namespace metal;
 
-#define QW_SPEC_MAX_CAND 512u
-#define QW_SPEC_MAX_REP  256u
-#define QW_SPEC_EMPTY_ID 0xFFFFFFFFu
+#define QW_SPEC_MAX_CAND    512u
+#define QW_SPEC_MAX_REP     256u
+#define QW_SPEC_BLOOM_WORDS 256u
+#define QW_SPEC_EMPTY_ID    0xFFFFFFFFu
 
 struct QWSpecHeader {
     int   token;
@@ -58,24 +59,28 @@ static inline void qw_spec_init_rep_mask(
         device const uint* repTokens, uint repSlot, uint repCount, uint tid,
         threadgroup uint* sRep, threadgroup atomic_uint* sBloom) {
     if (repCount == 0u) return;
-    if (tid < 16u) atomic_store_explicit(&sBloom[tid], 0u, memory_order_relaxed);
+    if (tid < QW_SPEC_BLOOM_WORDS) atomic_store_explicit(&sBloom[tid], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < repCount) {
         uint rt = repTokens[(size_t)repSlot * QW_SPEC_MAX_REP + tid];
         sRep[tid] = rt;
-        uint h = (rt * 2654435761u) >> 23u;
-        atomic_fetch_or_explicit(&sBloom[h >> 5u], 1u << (h & 31u), memory_order_relaxed);
+        uint h1 = (rt * 2654435761u) >> 19u;
+        uint h2 = (rt * 2246822519u) >> 19u;
+        atomic_fetch_or_explicit(&sBloom[h1 >> 5u], 1u << (h1 & 31u), memory_order_relaxed);
+        atomic_fetch_or_explicit(&sBloom[h2 >> 5u], 1u << (h2 & 31u), memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 static inline float qw_spec_apply_rep(
         float raw, uint v, uint repCount, float repPenalty,
-        threadgroup const uint* sRep, threadgroup atomic_uint* sBloom) {
+        threadgroup const uint* sRep, threadgroup const atomic_uint* sBloom) {
     if (repCount == 0u || repPenalty == 1.0f) return raw;
-    uint h = (v * 2654435761u) >> 23u;
-    uint bits = atomic_load_explicit(&sBloom[h >> 5u], memory_order_relaxed);
-    if ((bits & (1u << (h & 31u))) == 0u) return raw;
+    threadgroup const uint* bloomWords = (threadgroup const uint*)sBloom;
+    uint h1 = (v * 2654435761u) >> 19u;
+    if ((bloomWords[h1 >> 5u] & (1u << (h1 & 31u))) == 0u) return raw;
+    uint h2 = (v * 2246822519u) >> 19u;
+    if ((bloomWords[h2 >> 5u] & (1u << (h2 & 31u))) == 0u) return raw;
     for (uint j = 0u; j < repCount; ++j) {
         if (sRep[j] == v) return (raw < 0.0f) ? (raw * repPenalty) : (raw / repPenalty);
     }

@@ -304,5 +304,21 @@ final class QWAutoEffortRoutingTests: XCTestCase {
         let keptTopP = explicitTopP.withResolvedReasoningEffort("medium", autoTemperature: 0.2, autoTopP: 0.95)
         XCTAssertNil(keptTopP.temperature)
         XCTAssertEqual(keptTopP.topP, 0.85)
+
+        // Q6: High-temperature calibrated models (>= 0.8) and greedy servers (<= 0.0) inherit defaults unmodified.
+        XCTAssertNil(QWChatPolicyResolver.resolveAutoSamplingBucket(
+            from: try route(domain: "code", difficulty: "deep"), hasTools: true, baseTemperature: 1.0
+        ))
+        XCTAssertNil(QWChatPolicyResolver.resolveAutoSamplingBucket(
+            from: try route(domain: "general", difficulty: "moderate"), hasTools: false, baseTemperature: 0.8
+        ))
+        XCTAssertNil(QWChatPolicyResolver.resolveAutoSamplingBucket(
+            from: try route(domain: "code", difficulty: "deep"), hasTools: true, baseTemperature: 0.0
+        ))
+        // Mid-temperature models (< 0.8) floor precise buckets relative to baseTemperature instead of 0.2.
+        let midPrecise = QWChatPolicyResolver.resolveAutoSamplingBucket(
+            from: try route(domain: "code", difficulty: "moderate"), hasTools: true, baseTemperature: 0.6
+        )
+        XCTAssertEqual(midPrecise, .init(temperature: 0.42, topP: 0.95, label: "precise"))
     }
 }

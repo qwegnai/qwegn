@@ -1,6 +1,7 @@
 // QWWideResidualRuntime+Admission.swift — Memory sizing and 1M admission planner for WideResidual trunks.
 import Foundation
 import QWCore
+import QWHAL
 import QWKV
 
 extension QWWideResidualRuntime {
@@ -25,12 +26,16 @@ extension QWWideResidualRuntime {
         requestedTokens: Int?,
         hasMTP: Bool,
         mtpDrafts: Int,
-        availableBytes: Int
+        availableBytes: Int,
+        mzfMode: QWMZFMode = .auto,
+        isMetal4TensorCapable: Bool = QWDeviceCaps.current?.isMetal4TensorCapable == true,
+        supportsSimdgroupMMA: Bool = QWDeviceCaps.current?.supportsSimdgroupMMA == true
     ) throws -> (chunk: Int, sizing: AdmissionSizing) {
         let sizingBase = try computeAdmissionSizing(
             descriptor: desc, baseModelBytes: baseModelBytes, rawKVMode: rawKVMode,
             requestedTokens: requestedTokens, prefillChunkSize: requested,
-            hasMTP: hasMTP, mtpDrafts: mtpDrafts, availableBytes: availableBytes
+            hasMTP: hasMTP, mtpDrafts: mtpDrafts, availableBytes: availableBytes, mzfMode: mzfMode,
+            isMetal4TensorCapable: isMetal4TensorCapable, supportsSimdgroupMMA: supportsSimdgroupMMA
         )
         guard requested == defaultAutoPromoteSourceChunk,
               availableBytes >= minAutoPromoteAvailableBytes else {
@@ -39,7 +44,8 @@ extension QWWideResidualRuntime {
         let sizing8192 = try computeAdmissionSizing(
             descriptor: desc, baseModelBytes: baseModelBytes, rawKVMode: rawKVMode,
             requestedTokens: requestedTokens, prefillChunkSize: QWPrefillLimits.maxRows,
-            hasMTP: hasMTP, mtpDrafts: mtpDrafts, availableBytes: availableBytes
+            hasMTP: hasMTP, mtpDrafts: mtpDrafts, availableBytes: availableBytes, mzfMode: mzfMode,
+            isMetal4TensorCapable: isMetal4TensorCapable, supportsSimdgroupMMA: supportsSimdgroupMMA
         )
         if sizing8192.capacityPlan.fits && sizing8192.finalCap >= sizingBase.finalCap {
             return (QWPrefillLimits.maxRows, sizing8192)
@@ -55,7 +61,10 @@ extension QWWideResidualRuntime {
         prefillChunkSize: Int,
         hasMTP: Bool,
         mtpDrafts: Int,
-        availableBytes: Int
+        availableBytes: Int,
+        mzfMode: QWMZFMode = .auto,
+        isMetal4TensorCapable: Bool = QWDeviceCaps.current?.isMetal4TensorCapable == true,
+        supportsSimdgroupMMA: Bool = QWDeviceCaps.current?.supportsSimdgroupMMA == true
     ) throws -> AdmissionSizing {
         let kvDim = desc.kvHeads * desc.headDim
         let kvPageB = QWWideResidualSession.kvPageBytes(
@@ -64,9 +73,18 @@ extension QWWideResidualRuntime {
         )
         let kvRowTotal = (kvPageB * 2) / WRKVPool.pageSize
         let idxDim = desc.sparseMQAConfig?.indexHeadDim ?? 128
+        let effMZF = QWWideResidualSession.resolveMZFMode(
+            smqaConfig: desc.sparseMQAConfig,
+            explicit: mzfMode.isExplicitOverride ? mzfMode : nil,
+            isMetal4TensorCapable: isMetal4TensorCapable,
+            supportsSimdgroupMMA: supportsSimdgroupMMA
+        )
+        let idxRowBytes = effMZF.usesPolarSidecars
+            ? (WRKVPool.polarIdxPageBytes / WRKVPool.pageSize)
+            : (idxDim * 2)
         let smqaCount = (0..<desc.numLayers).filter { !desc.isLinearAttention($0) }.count
             + (hasMTP ? 1 : 0)
-        let perTokBytes = max(1, smqaCount * (kvRowTotal + idxDim * 2))
+        let perTokBytes = max(1, smqaCount * (kvRowTotal + idxRowBytes))
 
         let gdpCount = (0..<desc.numLayers).filter { desc.isLinearAttention($0) }.count
         var gdpBytes: Int = 0

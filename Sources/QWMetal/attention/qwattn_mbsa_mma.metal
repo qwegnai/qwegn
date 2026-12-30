@@ -5,11 +5,17 @@
 #include "include/qw_geometry_constants.metalh"
 #include "include/qw_dequant.metalh"
 #include "include/qw_kv_paged.metalh"
+#include "include/qw_mzf_polar.metalh"
 using namespace metal;
 
 #define QW_MBSA_MMA_BK 32u
 #define QW_MBSA_MMA_HDIM 128u
 #define QW_MBSA_MMA_STRIDE 136u
+
+union MBSASelectMMAScratch {
+    float topScores[32 * 32];
+    atomic_uint maskWin[256];
+};
 
 static inline uint qw_mbsa_mma_row(uint l) {
     return ((l >> 4) & 1u) * 4u + ((l >> 2) & 1u) * 2u + ((l >> 1) & 1u);
@@ -36,16 +42,29 @@ static inline __attribute__((always_inline)) simdgroup_half8x8 qw_mbsa_load_q_ti
     return qf;
 }
 
-kernel void qwg_mbsa_select_blocks_tiled32_mma(const device half* idxQ           [[buffer(0)]],
-                                               const device half* idxKCache      [[buffer(1)]],
-                                               device int*        tileBlockList  [[buffer(2)]],
-                                               device uint*       tileBlockMask  [[buffer(3)]],
-                                               device uint*       tileBlockCount [[buffer(4)]],
-                                               constant uint4&    p0             [[buffer(5)]],
-                                               constant uint4&    p1             [[buffer(6)]],
-                                               constant uint4&    p2             [[buffer(7)]],
-                                               uint2 tg  [[threadgroup_position_in_grid]],
-                                               uint  tid [[thread_index_in_threadgroup]]) {
+template <bool POLAR_LM4>
+METAL_FUNC void mbsa_select_blocks_tiled32_mma_body(
+    const device half* idxQ,
+    const device half* idxKCache,
+    device int*        tileBlockList,
+    device uint*       tileBlockMask,
+    device uint*       tileBlockCount,
+    constant uint4&    p0,
+    constant uint4&    p1,
+    constant uint4&    p2,
+    uint2 tg,
+    uint  tid,
+    threadgroup half (&sK)[32][72],
+    threadgroup int* sRowBlks,
+    threadgroup MBSASelectMMAScratch& scratch,
+    threadgroup float* sSubMax,
+    threadgroup uchar* sIsDense,
+    threadgroup uint* sCurBlk,
+    threadgroup uint* sLocalStart,
+    threadgroup uint* sSgCounts,
+    threadgroup uint* sSgBases,
+    threadgroup uint& sNextOutCount
+) {
     const uint kvh = tg.x, tileIdx = tg.y;
     const uint rows = p2.x, listStride = p2.y;
     const uint tile0 = tileIdx * 32u;
@@ -60,20 +79,6 @@ kernel void qwg_mbsa_select_blocks_tiled32_mma(const device half* idxQ          
     const uint rKeep = min(remoteBlks, 32u);
     const uint kDim = min(headDim, 128u);
     const float idxScale = rsqrt(float(headDim));
-
-    threadgroup half sK[32][72];
-    threadgroup int sRowBlks[32 * 32];
-    threadgroup union {
-        float topScores[32 * 32];
-        atomic_uint maskWin[256];
-    } scratch;
-    threadgroup float sSubMax[32];
-    threadgroup uchar sIsDense[32];
-    threadgroup uint sCurBlk[32];
-    threadgroup uint sLocalStart[32];
-    threadgroup uint sSgCounts[4];
-    threadgroup uint sSgBases[4];
-    threadgroup uint sNextOutCount;
 
     const uint sg = tid >> 5u, lane = tid & 31u;
     const uint rl = qw_mbsa_mma_row(lane), cl = qw_mbsa_mma_col(lane);
@@ -116,7 +121,21 @@ kernel void qwg_mbsa_select_blocks_tiled32_mma(const device half* idxQ          
                 simdgroup_float8x8 s0(0.0f), s1(0.0f), s2(0.0f), s3(0.0f);
                 for (uint dBase = 0u; dBase < kDim; dBase += 64u) {
                     const uint dChunk = min(64u, kDim - dBase);
-                    if (dChunk == 64u && subLen == 32u && (headDim & 7u) == 0u) {
+                    if (POLAR_LM4) {
+                        const uint kr = tid >> 2u;
+                        const uint d16 = (tid & 3u) << 4u;
+                        const size_t polarRmsByteOff = size_t(p2.z);
+                        threadgroup half* dst = &sK[kr][d16];
+                        if (kr < subLen && polarRmsByteOff != 0ul && headDim == 128u) {
+                            const size_t tok = (size_t)(tStart + off + kr);
+                            const half rms = ((const device half*)((const device uchar*)idxKCache + polarRmsByteOff))[tok];
+                            const uint2 p2u = *(const device uint2*)((const device uchar*)idxKCache + tok * 64ul + ((dBase + d16) >> 1u));
+                            qw_mzf_unpack_lm4_8(p2u.x, rms, dst);
+                            qw_mzf_unpack_lm4_8(p2u.y, rms, dst + 8u);
+                        } else {
+                            for (uint z = 0u; z < 4u; ++z) *((threadgroup half4*)dst + z) = half4(0.0h);
+                        }
+                    } else if (dChunk == 64u && subLen == 32u && (headDim & 7u) == 0u) {
                         const uint kr = tid >> 2u;
                         const uint d16 = (tid & 3u) << 4u;
                         const device half4* src = (const device half4*)(idxKCache + (size_t)(tStart + off + kr) * headDim + dBase + d16);
@@ -264,6 +283,35 @@ kernel void qwg_mbsa_select_blocks_tiled32_mma(const device half* idxQ          
     }
     if (tid == 0u) tileBlockCount[(size_t)tileIdx * kvHeads + kvh] = outCount;
 }
+
+#define QW_MBSA_SELECT_TILED32_MMA_ENTRY(NAME, POLAR) \
+kernel void NAME(const device half* idxQ           [[buffer(0)]], \
+                 const device half* idxKCache      [[buffer(1)]], \
+                 device int*        tileBlockList  [[buffer(2)]], \
+                 device uint*       tileBlockMask  [[buffer(3)]], \
+                 device uint*       tileBlockCount [[buffer(4)]], \
+                 constant uint4&    p0             [[buffer(5)]], \
+                 constant uint4&    p1             [[buffer(6)]], \
+                 constant uint4&    p2             [[buffer(7)]], \
+                 uint2 tg  [[threadgroup_position_in_grid]], \
+                 uint  tid [[thread_index_in_threadgroup]]) { \
+    threadgroup half sK[32][72]; \
+    threadgroup int sRowBlks[32 * 32]; \
+    threadgroup MBSASelectMMAScratch scratch; \
+    threadgroup float sSubMax[32]; \
+    threadgroup uchar sIsDense[32]; \
+    threadgroup uint sCurBlk[32]; \
+    threadgroup uint sLocalStart[32]; \
+    threadgroup uint sSgCounts[4]; \
+    threadgroup uint sSgBases[4]; \
+    threadgroup uint sNextOutCount; \
+    mbsa_select_blocks_tiled32_mma_body<POLAR>( \
+        idxQ, idxKCache, tileBlockList, tileBlockMask, tileBlockCount, p0, p1, p2, tg, tid, \
+        sK, sRowBlks, scratch, sSubMax, sIsDense, sCurBlk, sLocalStart, sSgCounts, sSgBases, sNextOutCount); \
+}
+QW_MBSA_SELECT_TILED32_MMA_ENTRY(qwg_mbsa_select_blocks_tiled32_mma, false)
+QW_MBSA_SELECT_TILED32_MMA_ENTRY(qwg_mbsa_select_blocks_tiled32_mma_lm4, true)
+#undef QW_MBSA_SELECT_TILED32_MMA_ENTRY
 
 template <uint MODE>
 static inline void mbsa_prefill_paged_mma_body(

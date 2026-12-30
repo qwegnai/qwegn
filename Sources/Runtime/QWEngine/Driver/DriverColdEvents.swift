@@ -238,7 +238,9 @@ extension QWEngineDriver {
         let maxPossibleMisses = min(totalRoutes, max(0, st.totalExperts - st.residentExperts))
         let effectiveSlots = st.effectiveColdBudget(isVerifyWindow: isVerifyWindow).slots
         guard effectiveSlots >= maxPossibleMisses else { return false }
-        if coldEvents == nil { coldEvents = ColdEventPipeline(device: hal.device) }
+        if coldEvents == nil {
+            coldEvents = ColdEventPipeline(device: hal.device, promoCapacity: max(64, 8 * max(1, geometry.expertsPerTok)))
+        }
         return coldEvents != nil && totalRoutes <= coldEvents!.promoCapacity
     }
 

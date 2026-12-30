@@ -78,7 +78,10 @@ public final class QWSettingsManager: @unchecked Sendable {
         let targetDescriptor = QWServerSettings.loadPrimaryDescriptor(
             packPath: descPack.isEmpty ? packPath : descPack
         )
-        resolved.reconcileStaleDrafterSelection(for: targetDescriptor)
+        resolved.reconcileStaleDrafterSelection(
+            for: targetDescriptor,
+            preserveExplicitDrafts: appliedProfile?.values["mtpDrafts"] != nil
+        )
         return (resolved, appliedProfile)
     }
 

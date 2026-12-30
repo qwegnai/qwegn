@@ -11,6 +11,8 @@ import QWGEMM
 import QWKV
 
 extension QWMLAAttnOperator {
+    internal static let flashIndexerDecodeEnvEnabled =
+        ProcessInfo.processInfo.environment["QW_MLA_FLASHINDEXER_DECODE"] != "0"
 
     internal struct DSALatentPrepParams {
         var T: UInt32
@@ -47,6 +49,7 @@ extension QWMLAAttnOperator {
         var ropeFlags: UInt32
         var rmsEps: Float
         var mscale: Float
+        var polarRmsByteOff: UInt32 = 0
     }
 
     internal struct QRopeIdxPrepParams {
@@ -121,11 +124,16 @@ extension QWMLAAttnOperator {
                                                 mropePositions: [Int32]? = nil) {
         guard fullAttnLayer >= 0, fullAttnLayer < layers.count, rows > 0 else { return }
         let ls = layers[fullAttnLayer]
-        let kPe = ls.kPeCache ?? mlaLatentScratch
+        let stagePolarKPe = mzfMode.usesPolarSidecars && ls.kPePolarScaleByteOff > 0
+        let stagePolarIdx = mzfMode.usesPolarSidecars && ls.pooledPolarRmsByteOff > 0 && !ls.hasKeyCompressor
+        let stagePolar = stagePolarKPe || stagePolarIdx
+        let kPe = stagePolarKPe ? mzfScratch.stageKPe : (ls.kPeCache ?? mlaLatentScratch)
+        let pooledDst = stagePolarIdx ? mzfScratch.stageKIdx : ls.pooledKeys
         let hasMRoPE = stageMRoPEPositions(mropePositions, rows: rows)
         var dsaP = buildDSALatentPrepParams(
             mlaW: mlaW, state: ls, kvMode: kv.k.mode, pos0: pos0, rows: rows, hasMRoPE: hasMRoPE
         )
+        if stagePolar { dsaP.ropeFlags |= 32 }
         let qAW = mlaW.qAGatedNorm?.weight ?? mlaW.qANormW
         let kvAW = mlaW.kvAGatedNorm?.weight ?? mlaW.kvANormW
         let tgHBytes = ((max(512, max(qLoraRank, kvLoraRank)) * 2 + 15) & ~15)
@@ -145,7 +153,7 @@ extension QWMLAAttnOperator {
         kv.k.table.bind(enc, index: 9)
         kv.v.table.bind(enc, index: 10)
         kPe.bind(enc, index: 11)
-        ls.pooledKeys.bind(enc, index: 12)
+        pooledDst.bind(enc, index: 12)
         enc.setBytes(&dsaP, length: MemoryLayout<DSALatentPrepParams>.stride, index: 13)
         mropePosScratch.bind(enc, index: 14)
         ropeAxisMapBuf.bind(enc, index: 15)
@@ -158,6 +166,14 @@ extension QWMLAAttnOperator {
         enc.setThreadgroupMemoryLength(tgHBytes, index: 0)
         enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        if stagePolar {
+            QWCoarsePoolIndex.barrierIfConcurrent(enc)
+            encodeMZFPackSidecars(enc, ls: ls, stageRowOffset: 0, pos0: pos0, rows: rows)
+        }
+        if mzfMode.usesFMSA2, ls.multipoleState != nil {
+            QWCoarsePoolIndex.barrierIfConcurrent(enc)
+            encodeMZFUpdateMultipoles(enc, ls: ls, kv: kv, completedTokens: pos0 + rows)
+        }
 
         if ls.hasKeyCompressor, let compW = mlaW.keyCompressor, let psoComp = psoCompressKeysGated,
            let mpPend = ls.mropePosPending {
@@ -170,7 +186,8 @@ extension QWMLAAttnOperator {
                     startGroup: UInt32(startG), numGroups: UInt32(endG - startG),
                     idxDim: UInt32(idxDim), ropeDim: UInt32(ropeDim), kpool: UInt32(kp),
                     ringMask: UInt32(ringCap - 1), ropeFlags: hasMRoPE ? 2 : 0,
-                    rmsEps: compW.rmsEps, mscale: ropeMscale
+                    rmsEps: compW.rmsEps, mscale: ropeMscale,
+                    polarRmsByteOff: UInt32(ls.pooledPolarRmsByteOff)
                 )
                 enc.setComputePipelineState(psoComp)
                 ls.kPending.bind(enc, index: 0)
@@ -232,7 +249,7 @@ extension QWMLAAttnOperator {
         let effIdxHeads = activeIdxHeads ?? idxHeads
         let effQChannels = activeQChannels ?? qChannels
         let effQFullStride = effQChannels + effIdxHeads * idxDim
-        let effSplit = (effIdxHeads == 16 || effIdxHeads == 32 || effIdxHeads == 64) ? psoIndexerSplit : nil
+        let effSplit = (effIdxHeads == 8 || effIdxHeads == 16 || effIdxHeads == 32 || effIdxHeads == 64) ? psoIndexerSplit : nil
         let expandFlag: UInt32 = ls.hasKeyCompressor ? 0x2000 : 0
         let packedIdxHeads: UInt32 = (poolShift == 2 && windowBlocks == 0 && expandFlag == 0)
             ? UInt32(effIdxHeads)
@@ -257,14 +274,26 @@ extension QWMLAAttnOperator {
                     pos0: pos0 + rowStart, units: batchRows, budgetBlocks: budgetPools,
                     windowBlocks: windowBlocks, hasSink: false, writeCount: true,
                     probeClusters: probeClusters, poolShift: poolShift)
-                if bg.shouldPrune {
+                let coarseSpec = coarseRooflineSpec(
+                    effIdxHeads: effIdxHeads, expandGroups: ls.hasKeyCompressor,
+                    usesZonoCone: false, probeClusters: probeClusters,
+                    candCap: coarsePipeline.scratch.candCap
+                )
+                let useCoarse = QWIndexerCoarseRoofline.shouldUseCoarseEmeans(
+                    activePools: bg.middleEnd, spec: coarseSpec, rows: rows
+                )
+                if bg.shouldPrune && useCoarse {
+                    coarsePipeline.ensureClustersUpToDate(
+                        enc, pooledKeys: ls.pooledKeys, csr: csr,
+                        layerIndex: ls.fullAttentionIndex, targetMacros: bg.numMacros,
+                        indexDim: idxDim, polarRmsByteOff: ls.pooledPolarRmsByteOff, postBarrier: true)
                     var ePrm = QWCoarsePoolIndex.SelectParams(
                         T: batchRows, pos0: pos0 + rowStart, indexDim: idxDim,
                         budgetBlocks: budgetPools, windowBlocks: windowBlocks, hasSink: false,
                         writeCount: true, listStride: listStride, rowStep: 1, maxRow: batchRows,
                         clusterStride: coarsePipeline.scratch.clusterStride, probeClusters: probeClusters,
                         candCap: coarsePipeline.scratch.candCap, qChannels: effQChannels, idxHeads: effIdxHeads,
-                        poolShift: poolShift)
+                        poolShift: poolShift, polarRmsByteOff: ls.pooledPolarRmsByteOff)
                     coarsePipeline.encodeSelection(
                         enc, query: qFullSub, idxWeights: idxWSub, pooledKeys: ls.pooledKeys,
                         csr: csr, blockList: listSub, blockCount: countSub, params: &ePrm,
@@ -303,12 +332,16 @@ extension QWMLAAttnOperator {
                     enc.dispatchThreadgroups(MTLSize(width: (midPools + 63) / 64, height: batchRows, depth: 1),
                                              threadsPerThreadgroup: tg256)
                     QWCoarsePoolIndex.barrierIfConcurrent(enc)
-                    enc.setComputePipelineState(split.select)
+                    let minRowMid = ls.hasKeyCompressor
+                        ? ((pos0 + rowStart) >> poolShift)
+                        : (((pos0 + rowStart + 1) >> poolShift) - windowBlocks)
+                    encodeFlatTopKSelect(enc, selectPSO: split.select, idxP: &idxP, listSub: listSub, countSub: countSub,
+                                         batchRows: batchRows, minMidPools: minRowMid, budgetPools: budgetPools, alwaysBarrier: false)
                 } else {
                     guard let psoIndexerScoreSelect else { return }
                     enc.setComputePipelineState(psoIndexerScoreSelect)
+                    enc.dispatchThreadgroups(MTLSize(width: batchRows, height: 1, depth: 1), threadsPerThreadgroup: tg256)
                 }
-                enc.dispatchThreadgroups(MTLSize(width: batchRows, height: 1, depth: 1), threadsPerThreadgroup: tg256)
                 QWCoarsePoolIndex.barrierIfConcurrent(enc)
             } else if !isDecoupledDSA {
                 var idxP = IndexerParams(
@@ -370,9 +403,9 @@ extension QWMLAAttnOperator {
         let effectiveKeys = ls.isSliding
             ? min(pos0 + rows, lsWin)
             : (effTopK > 0 ? min(pos0 + rows, effTopK + lsWin) : (pos0 + rows))
-        let lsSplits = (ls.isSliding && effectiveKeys >= 512)
-            ? min(attnSplits, max(4, (effectiveKeys + 127) / 128))
-            : ((ls.isSliding && attnSplits > 4) ? 4 : attnSplits)
+        let lsSplits = ls.isSliding
+            ? min(attnSplits, max(4, (effectiveKeys + 31) / 32))
+            : attnSplits
         let callQChannels = qChannels(for: mlaW, state: ls)
         let callQFullStride = qFullStride(for: mlaW, state: ls)
         let effOGateInQKV = oGateInQKV || mlaW.oGateInQKV
@@ -391,7 +424,7 @@ extension QWMLAAttnOperator {
             qChannels: UInt32(callQChannels),
             qFullStride: UInt32(callQFullStride),
             mscale: ropeMscale,
-            useHadamard: useFastHadamard ? 1 : 0,
+            useHadamard: (useFastHadamard || ls.pooledPolarRmsByteOff > 0) ? 1 : 0,
             ropeFlags: ropeFlags
         )
         guard let psoQRopeIdxPrep else { return }
@@ -435,8 +468,9 @@ extension QWMLAAttnOperator {
         // 1. Exact dense bypass at seqLen <= topK + windowTokens (or O(1)-SRAM dense stream when effDense).
         mark("mla.score_select")
         if !effDense, pos0 + rows > effTopK + lsWin {
+            let allowFlashDecode = Self.flashIndexerDecodeEnvEnabled
             let useFlashIndexer = flashIndexerEnabled
-                && rows >= 16
+                && (rows >= 16 || allowFlashDecode)
                 && effIdxHeads > Self.flashIndexerSelHeads
                 && effIdxHeads <= 64
                 && geometry.hidden > 0
@@ -471,14 +505,23 @@ extension QWMLAAttnOperator {
                     pipeline: psoFlashIndexerSelectHeads
                 )
                 QWCoarsePoolIndex.barrierIfConcurrent(enc)
-                encodeIndexerSelection(enc, ls: ls, pos0: pos0, rows: rows,
-                                       probeClusters: Self.dsaEmeansProbeClusters,
-                                       windowBlocks: windowTokens,
-                                       qFullOverride: flashQSelScratch,
-                                       idxWeightsOverride: flashWSelScratch,
-                                       activeIdxHeads: Self.flashIndexerSelHeads,
-                                       activeQChannels: 0)
-            } else {
+                if !encodeMZFIndexerSelection(
+                    enc, ls: ls, fullAttnLayer: fullAttnLayer, pos0: pos0, rows: rows,
+                    windowBlocks: windowTokens, effIdxHeads: Self.flashIndexerSelHeads, effQChannels: 0,
+                    qFullOverride: flashQSelScratch, idxWeightsOverride: flashWSelScratch
+                ) {
+                    encodeIndexerSelection(enc, ls: ls, pos0: pos0, rows: rows,
+                                           probeClusters: Self.dsaEmeansProbeClusters,
+                                           windowBlocks: windowTokens,
+                                           qFullOverride: flashQSelScratch,
+                                           idxWeightsOverride: flashWSelScratch,
+                                           activeIdxHeads: Self.flashIndexerSelHeads,
+                                           activeQChannels: 0)
+                }
+            } else if !encodeMZFIndexerSelection(
+                enc, ls: ls, fullAttnLayer: fullAttnLayer, pos0: pos0, rows: rows, windowBlocks: windowTokens,
+                effIdxHeads: effIdxHeads, effQChannels: callQChannels
+            ) {
                 encodeIndexerSelection(enc, ls: ls, pos0: pos0, rows: rows,
                                        probeClusters: Self.dsaEmeansProbeClusters,
                                        windowBlocks: windowTokens,
@@ -519,6 +562,10 @@ extension QWMLAAttnOperator {
         // 3. Decoupled-RoPE DSA or dense-stream attention (c_KV + k_pe + attn_sink) -> uLat
         QWCoarsePoolIndex.barrierIfConcurrent(enc)
         let sinkTensor = mlaW.attnSink ?? zeroSinkBuf
+        let maxSeq = pos0 + rows
+        let fmsaActive = mzfMode.usesFMSA2 && !effDense && ls.multipoleState != nil
+            && effTopK > 0 && maxSeq > effTopK + lsWin && (maxSeq >> 8) > 0
+        let nearMLRelOff = fmsaActive ? (mzfScratch.nearML.offset - uLatScratch.offset) : 0
         var attnP = DSASparseAttnParams(
             T: UInt32(rows),
             pos0: UInt32(pos0),
@@ -529,31 +576,40 @@ extension QWMLAAttnOperator {
             windowTokens: UInt32(lsWin),
             listStride: UInt32(listStride),
             kvMode: Self.kvModeCode(kv.k.mode),
-            ropeDim: UInt32(ropeDim),
+            ropeDim: UInt32(ropeDim) | UInt32(nearMLRelOff),
             qRopeOffset: UInt32(lsQRopeOffset),
             qFullStride: UInt32(callQFullStride),
-            hasSink: mlaW.attnSink != nil ? 1 : 0,
+            hasSink: (mlaW.attnSink != nil ? UInt32(1) : UInt32(0)) | UInt32(ls.kPePolarScaleByteOff),
             softmaxScale: effectiveSoftmaxScale(for: mlaW),
             kPeRingMask: lsKPeRingMask
         )
         mark("mla.sparse_attn")
         let supportsNAXRopeDim = (ropeDim == 0 || ropeDim == 32 || ropeDim == 64 || ropeDim == 128)
         let supportsMMARopeDim = supportsNAXRopeDim
-        let naxAvail = (psoDSASparseAttnNAX != nil) && supportsNAXRopeDim
+        let dsaNaxH16PSO = psoDSASparseAttnNAX?.forMode(attnP.kvMode)
+        let naxAvail = (dsaNaxH16PSO != nil) && supportsNAXRopeDim
+        let dsaMMA256Ok = supportsMMARopeDim
+            && (psoDSASparseAttnMMA?.effectiveMaxThreadsPerThreadgroup ?? 0) >= 256
         let useMMA = sparseAttnMMAEnabled && attnP.kvMode <= 2 && rows >= 16
             && kvLoraRank == 512 && lsQHeads % 16 == 0
-            && (naxAvail || supportsMMARopeDim)
-        let split = (sparseAttnMMAEnabled && !useMMA && attnP.kvMode <= 2 && rows <= Self.splitMaxRows
+            && (naxAvail || dsaMMA256Ok)
+        let rawSplit = (sparseAttnMMAEnabled && !useMMA && attnP.kvMode <= 2 && rows <= Self.splitMaxRows
             && lsQHeads % 16 == 0 && kvLoraRank == 512 && supportsNAXRopeDim)
             ? psoDSASparseAttnSplit : nil
+        let rawSplitAttend = rawSplit.map { (ls.kPePolarScaleByteOff > 0 ? $0.attendPolar : nil) ?? $0.attend.forMode(attnP.kvMode) }
+        let splitAttendOk = rawSplit.map { sp in
+            (rawSplitAttend?.effectiveMaxThreadsPerThreadgroup ?? 0) >= sp.attendThreads
+        } ?? false
+        let split = splitAttendOk ? rawSplit : nil
+        let splitAttendPSO = splitAttendOk ? rawSplitAttend : nil
         let allowShared = dsaSharedMode != "0" && dsaSharedMode != "h16"
         let useH64 = (split == nil) && useMMA && naxAvail && allowShared && dsaSharedMode != "h32"
             && lsQHeads % 64 == 0 && (psoDSASparseAttnNAXH64?.effectiveMaxThreadsPerThreadgroup ?? 0) >= 512
         let useH32 = (split == nil) && useMMA && naxAvail && allowShared && !useH64
             && lsQHeads % 32 == 0 && (psoDSASparseAttnNAXH32?.effectiveMaxThreadsPerThreadgroup ?? 0) >= 256
-        let dsaNaxPSO = useH64 ? psoDSASparseAttnNAXH64 : (useH32 ? psoDSASparseAttnNAXH32 : psoDSASparseAttnNAX)
+        let dsaNaxPSO = useH64 ? psoDSASparseAttnNAXH64 : (useH32 ? psoDSASparseAttnNAXH32 : dsaNaxH16PSO)
         let dsaFallbackPSO = useMMA ? (naxAvail ? dsaNaxPSO : psoDSASparseAttnMMA) : psoDSASparseAttn
-        guard let activeAttnPSO = split?.attend ?? dsaFallbackPSO else { return }
+        guard let activeAttnPSO = splitAttendPSO ?? dsaFallbackPSO else { return }
         enc.setComputePipelineState(activeAttnPSO)
         let activeBlockList: QWTensorValue = if let inheritedMTPRow {
             blockListScratch.slice(byteOffset: inheritedMTPRow * listStride * 4, count: listStride, dtype: .i32)
@@ -568,15 +624,18 @@ extension QWMLAAttnOperator {
         activeBlockList.bind(enc, index: 5)
         (split != nil ? partOScratch : uLatScratch).bind(enc, index: 6)
         enc.setBytes(&attnP, length: MemoryLayout<DSASparseAttnParams>.stride, index: 7)
-        if let split {
+        if let split, let splitAttend = splitAttendPSO {
             partMLScratch.bind(enc, index: 8)
             mlaQFullScratch.bind(enc, index: 9)
             kPe.bind(enc, index: 10)
             sinkTensor.bind(enc, index: 11)
             enc.dispatchCheckedThreadgroups(
                 MTLSize(width: rows, height: lsQHeads / 16, depth: lsSplits),
-                threadsPerThreadgroup: MTLSize(width: split.attend.clampedPowerOfTwoThreads(split.attendThreads, unit: 128), height: 1, depth: 1),
-                pipeline: split.attend
+                threadsPerThreadgroup: MTLSize(
+                    width: splitAttend.clampedPowerOfTwoThreads(split.attendThreads, unit: split.attendThreads),
+                    height: 1, depth: 1
+                ),
+                pipeline: splitAttend
             )
             var nSplitU = UInt32(lsSplits)
             QWCoarsePoolIndex.barrierIfConcurrent(enc)
@@ -629,6 +688,14 @@ extension QWMLAAttnOperator {
                 MTLSize(width: lsQHeads * rows, height: 1, depth: 1),
                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
                 pipeline: activeAttnPSO
+            )
+        }
+        if fmsaActive {
+            encodeMZFFMSA2Blend(
+                enc, ls: ls, mlaW: mlaW, activeBlockList: activeBlockList,
+                qAbs: qAbsScratch, qFull: mlaQFullScratch, nearML: mzfScratch.nearML,
+                uLat: uLatScratch, pos0: pos0, rows: rows, lsQHeads: lsQHeads,
+                effTopK: effTopK, lsWin: lsWin, callQFullStride: callQFullStride
             )
         }
 

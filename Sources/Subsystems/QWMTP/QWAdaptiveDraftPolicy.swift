@@ -54,28 +54,35 @@ public struct QWAdaptiveDraftPolicy: Sendable {
 
     public init(
         mode: Mode, geometry: QWModelGeometry, effectiveLayerVisits: Int? = nil,
-        drafterWeightBytes: Double? = nil, flatNAXTile16: Bool = false
+        drafterWeightBytes: Double? = nil, flatNAXTile16: Bool = false,
+        denseMaxPairRows: Int = 16, headBits: Double? = nil, headMaxPairRows: Int? = nil
     ) {
         self.init(mode: mode, flatNAXTile16: flatNAXTile16)
         seedBlockCosts(
             geometry: geometry, effectiveLayerVisits: effectiveLayerVisits,
-            drafterWeightBytes: drafterWeightBytes
+            drafterWeightBytes: drafterWeightBytes, denseMaxPairRows: denseMaxPairRows,
+            headBits: headBits, headMaxPairRows: headMaxPairRows
         )
     }
 
     public mutating func seedBlockCosts(
         geometry: QWModelGeometry, effectiveLayerVisits: Int? = nil,
-        drafterWeightBytes: Double? = nil
+        drafterWeightBytes: Double? = nil, denseMaxPairRows: Int = 16,
+        headBits: Double? = nil, headMaxPairRows: Int? = nil
     ) {
         guard case .blockDiffusion(let isSparseMoE) = mode else { return }
         let costModel = QWMoECostDraftPolicy(
             geometry: geometry, effectiveLayerVisits: effectiveLayerVisits,
-            draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0, fixedWindow: false
+            headBits: headBits,
+            draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0,
+            denseMaxPairRows: denseMaxPairRows, headMaxPairRows: headMaxPairRows, fixedWindow: false
         )
         let ref = max(1.0, costModel.draftOverheadBytes + costModel.verifyCostBytes(verifyRows: 4))
         let scale = isSparseMoE ? 20.0 : 47.0
         func ratio(_ drafts: Int) -> Double {
-            let total = costModel.draftOverheadBytes + costModel.verifyCostBytes(verifyRows: 1 + drafts)
+            let draftPasses = Double((1 + drafts + 7) / 8)
+            let draftCost = costModel.draftOverheadBytes * (0.60 + 0.40 * draftPasses)
+            let total = draftCost + costModel.verifyCostBytes(verifyRows: 1 + drafts)
             return max(0.5, total / ref)
         }
         let r2 = ratio(2), r5 = ratio(5), r7 = ratio(7), r15 = ratio(15)
@@ -192,6 +199,7 @@ public struct QWAdaptiveDraftPolicy: Sendable {
     /// Chooses the optimal draft depth `k` in `1...maxDrafts` from model weight bytes and acceptance rate.
     public static func optimalDraftCount(
         geometry: QWModelGeometry, trunkBits: Int = 4, expertBits: Int = 4,
+        headBits: Double? = nil,
         acceptRate: Double, maxDrafts: Int, expertOverlap: Double = 0.25
     ) -> Int {
         let clampedMax = max(1, min(maxSupportedDrafts, maxDrafts))
@@ -199,10 +207,11 @@ public struct QWAdaptiveDraftPolicy: Sendable {
         let alpha = min(1.0, max(0.0, acceptRate.isFinite ? acceptRate : 0.0))
         let h = Double(max(1, geometry.hidden))
         let tB = Double(max(1, trunkBits)) / 8.0, eB = Double(max(1, expertBits)) / 8.0
+        let hB = max(1.0, headBits ?? Double(max(1, trunkBits))) / 8.0
         let (trunkParams, moeLayers) = QWMoECostDraftPolicy.accumulateTrunkAndMoELayers(
             geometry: geometry, trunkBytesPerParam: tB
         )
-        let headBytes = Double(geometry.vocab) * h * tB
+        let headBytes = Double(geometry.vocab) * h * hB
         let bTrunk = trunkParams * tB + headBytes
         let bRouted: Double
         if moeLayers > 0 && geometry.numExperts > 0 && geometry.expertsPerTok > 0 {

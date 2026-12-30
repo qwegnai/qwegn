@@ -111,14 +111,18 @@ public enum QWModuleRegistry {
         mtpBackend: String = "variational",
         prefillChunkSize: Int = QWPrefillLimits.chunkRows,
         tuning: QWEngineTuning = .default,
-        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes()
+        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes(),
+        lsaConfig: QWLSAConfig = QWLSAConfig(),
+        mzfMode: QWMZFMode = .auto,
+        dflashPackPath: String? = nil
     ) -> QWContextMemoryEstimate {
         let module = moduleType(for: descriptor.family) ?? DenseModule.self
         return module.estimateContextMemory(
             descriptor: descriptor, packPath: packPath, contextTokens: contextTokens,
             kvMode: kvMode, mtpDrafts: mtpDrafts, mtpBackend: mtpBackend,
             prefillChunkSize: prefillChunkSize, tuning: tuning,
-            physicalMemoryBytes: physicalMemoryBytes
+            physicalMemoryBytes: physicalMemoryBytes, lsaConfig: lsaConfig, mzfMode: mzfMode,
+            dflashPackPath: dflashPackPath
         )
     }
 }

@@ -331,6 +331,11 @@ extension QWHttpServer {
             logger.log(.warn, "HTTP POST \(path) context length exceeded\(tag): \(ctxErr.description)")
             sendOpenAIError(connection, status: 400, message: ctxErr.description,
                             type: "invalid_request_error", code: "context_length_exceeded")
+        } else if let visErr = error as? QWVisionError,
+                  case .insufficientMemoryForOnDemandVision = visErr {
+            logger.log(.warn, "HTTP POST \(path) insufficient memory for on-demand vision\(tag): \(visErr)")
+            sendOpenAIError(connection, status: 507, message: "\(visErr)",
+                            type: "insufficient_storage", code: "insufficient_memory_for_vision")
         } else if let mmErr = error as? QWMultimodalError {
             logger.log(.warn, "HTTP POST \(path) bad multimodal request\(tag): \(mmErr)")
             sendOpenAIError(connection, status: 400, message: "\(mmErr)", type: "invalid_request_error")

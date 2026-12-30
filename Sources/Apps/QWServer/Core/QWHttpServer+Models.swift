@@ -266,12 +266,18 @@ extension QWHttpServer {
         let packHasVision = entry.discovered?.hasVision
             ?? (entry.isActivePrimary && entry.loaded ? loadedDescHasVision : false)
         let visionAvailable: Bool
+        let visionResident: Bool
         if entry.isActivePrimary && entry.loaded {
-            visionAvailable = packHasVision && snapshot.config.loadVision
+            visionAvailable = packHasVision
+                && !snapshot.config.visionDisabledExplicitly
+                && (actor.isVisionEnabled() ?? true)
+            visionResident = actor.isVisionResident() ?? (packHasVision && snapshot.config.loadVision)
         } else if entry.isActiveSidecar && entry.loaded {
             visionAvailable = snapshot.sidecar.visionEnabled ?? packHasVision
+            visionResident = snapshot.sidecar.visionEnabled ?? false
         } else {
             visionAvailable = packHasVision
+            visionResident = false
         }
         let inputModalities = visionAvailable ? ["text", "image"] : ["text"]
         let outputModalities = ["text"]
@@ -335,7 +341,9 @@ extension QWHttpServer {
             capabilities: capabilities,
             reasoning: reasoning,
             supportedReasoningLevels: supportedReasoningLevels,
-            defaultReasoningLevel: defaultReasoningLevel
+            defaultReasoningLevel: defaultReasoningLevel,
+            visionAvailable: visionAvailable,
+            visionResident: visionResident
         )
     }
 
@@ -391,8 +399,22 @@ extension QWHttpServer {
             }
             var settings = QWSettingsManager.shared.loadSettings(from: settingsFileURL)
             if settings.modelPackPath != cfg.packPath || settings.modelName != cfg.modelName {
-                settings.modelPackPath = cfg.packPath
-                settings.modelName = cfg.modelName
+                let (effective, _) = QWSettingsManager.shared.effectiveSettings(
+                    forModel: cfg.modelName,
+                    packPath: cfg.packPath,
+                    base: settings,
+                    from: settingsFileURL
+                )
+                settings = effective
+                if let draftPack = cfg.dflashDraftPackPath {
+                    settings.dflashDraftPackPath = draftPack
+                } else if QWServerSettings.normalizeExternalDrafterBackend(cfg.mtpBackend) == nil {
+                    settings.dflashDraftPackPath = ""
+                }
+                if let backend = cfg.mtpBackend {
+                    settings.mtpBackend = backend
+                }
+                settings.mtpDrafts = cfg.mtpDrafts
                 try? QWSettingsManager.shared.saveSettings(settings, to: settingsFileURL)
             }
         }

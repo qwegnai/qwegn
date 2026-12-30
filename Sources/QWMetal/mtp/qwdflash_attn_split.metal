@@ -269,6 +269,121 @@ kernel void qwg_dflash_attn_split_d256(
 #error "NAX cooperative_tensor kernels require -mmacosx-version-min=26.2 or newer (Apple MPP operand_index ABI)."
 #endif
 
+METAL_FUNC void qwg_dflash_apply_tile_softmax_and_pv(
+    uint fcol,
+    thread vec<float, 8> (&s)[2],
+    bool okMask[2][2][4],
+    device const half* vPtr0, device const half* vPtr1,
+    device const half* vPtr2, device const half* vPtr3,
+    thread float (&max_s)[2], thread float (&sum_s)[2], thread bool (&has_valid)[2],
+    thread vec<float, 8> (&of0)[2], thread vec<float, 8> (&of1)[2],
+    thread vec<float, 8> (&of2)[2], thread vec<float, 8> (&of3)[2]
+) {
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+    using pa_t = metal::remove_addrspace_t<decltype(pv_op.template get_left_input_cooperative_tensor<half, half, float>())>;
+    using vb_t = metal::remove_addrspace_t<decltype(pv_op.template get_right_input_cooperative_tensor<half, half, float>())>;
+    constexpr float scale2 = 0.08838834764831845f * 1.4426950408889634f;
+    float factor[2];
+    #pragma unroll
+    for (short i = 0; i < 2; ++i) {
+        float m = -1e30f;
+        bool any_local = false;
+        #pragma unroll
+        for (short f = 0; f < 2; ++f) {
+            #pragma unroll
+            for (short j = 0; j < 4; ++j) {
+                if (okMask[i][f][j]) {
+                    const float v = s[f][4 * i + j] * scale2;
+                    s[f][4 * i + j] = v;
+                    m = max(m, v);
+                    any_local = true;
+                } else {
+                    s[f][4 * i + j] = -1e30f;
+                }
+            }
+        }
+        m = max(m, simd_shuffle_xor(m, ushort(1)));
+        m = max(m, simd_shuffle_xor(m, ushort(8)));
+        uint any_ok = any_local ? 1u : 0u;
+        any_ok |= simd_shuffle_xor(any_ok, ushort(1));
+        any_ok |= simd_shuffle_xor(any_ok, ushort(8));
+        if (any_ok != 0u) {
+            const float new_max = has_valid[i] ? max(max_s[i], m) : m;
+            float rs = 0.0f;
+            #pragma unroll
+            for (short f = 0; f < 2; ++f) {
+                #pragma unroll
+                for (short j = 0; j < 4; ++j) {
+                    const float p = okMask[i][f][j] ? fast::exp2(s[f][4 * i + j] - new_max) : 0.0f;
+                    s[f][4 * i + j] = p;
+                    rs += p;
+                }
+            }
+            rs += simd_shuffle_xor(rs, ushort(1));
+            rs += simd_shuffle_xor(rs, ushort(8));
+            factor[i] = has_valid[i] ? fast::exp2(max_s[i] - new_max) : 0.0f;
+            max_s[i] = new_max;
+            sum_s[i] = sum_s[i] * factor[i] + rs;
+            has_valid[i] = true;
+        } else {
+            factor[i] = 1.0f;
+            #pragma unroll
+            for (short f = 0; f < 2; ++f) {
+                #pragma unroll
+                for (short j = 0; j < 4; ++j) s[f][4 * i + j] = 0.0f;
+            }
+        }
+    }
+    if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) {
+        #pragma unroll
+        for (short h = 0; h < 2; ++h) {
+            #pragma unroll
+            for (short j = 0; j < 4; ++j) {
+                of0[h][j] *= factor[0]; of0[h][4 + j] *= factor[1];
+                of1[h][j] *= factor[0]; of1[h][4 + j] *= factor[1];
+                of2[h][j] *= factor[0]; of2[h][4 + j] *= factor[1];
+                of3[h][j] *= factor[0]; of3[h][4 + j] *= factor[1];
+            }
+        }
+    }
+    auto pa_ct = pv_op.template get_left_input_cooperative_tensor<half, half, float>();
+    #pragma unroll
+    for (short i = 0; i < 8; ++i) {
+        pa_ct[i]     = half(s[0][i]);
+        pa_ct[8 + i] = half(s[1][i]);
+    }
+    #pragma unroll
+    for (short jj = 0; jj < 4; ++jj) {
+        auto vb_ct = pv_op.template get_right_input_cooperative_tensor<half, half, float>();
+        auto oc = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+        const uint d0 = fcol + uint(32 * jj);
+        const vec<half, 8> ra = vPtr0 ? *(device const vec<half, 8>*)(vPtr0 + d0) : vec<half, 8>(0.0h);
+        const vec<half, 8> rb = vPtr1 ? *(device const vec<half, 8>*)(vPtr1 + d0) : vec<half, 8>(0.0h);
+        const vec<half, 8> rc = vPtr2 ? *(device const vec<half, 8>*)(vPtr2 + d0) : vec<half, 8>(0.0h);
+        const vec<half, 8> rd = vPtr3 ? *(device const vec<half, 8>*)(vPtr3 + d0) : vec<half, 8>(0.0h);
+        #pragma unroll
+        for (short j = 0; j < 4; ++j) {
+            vb_ct[j] = ra[j]; vb_ct[4 + j] = rb[j]; vb_ct[8 + j] = ra[4 + j]; vb_ct[12 + j] = rb[4 + j];
+            vb_ct[16 + j] = rc[j]; vb_ct[20 + j] = rd[j]; vb_ct[24 + j] = rc[4 + j]; vb_ct[28 + j] = rd[4 + j];
+        }
+        #pragma unroll
+        for (short e = 0; e < 8; ++e) {
+            oc[e]     = (jj == 0) ? of0[0][e] : ((jj == 1) ? of1[0][e] : ((jj == 2) ? of2[0][e] : of3[0][e]));
+            oc[8 + e] = (jj == 0) ? of0[1][e] : ((jj == 1) ? of1[1][e] : ((jj == 2) ? of2[1][e] : of3[1][e]));
+        }
+        pv_op.run(pa_ct, vb_ct, oc);
+        #pragma unroll
+        for (short e = 0; e < 8; ++e) {
+            if (jj == 0)      { of0[0][e] = oc[e]; of0[1][e] = oc[8 + e]; }
+            else if (jj == 1) { of1[0][e] = oc[e]; of1[1][e] = oc[8 + e]; }
+            else if (jj == 2) { of2[0][e] = oc[e]; of2[1][e] = oc[8 + e]; }
+            else              { of3[0][e] = oc[e]; of3[1][e] = oc[8 + e]; }
+        }
+    }
+}
+
 // Metal 4 NAX 1-simdgroup (0 TG mem, 0 barriers) Split-KV D=128 DFlash2 / DSpine attention.
 // Grid = (kvHeads, (gqaRatio * M + 15) / 16, splits), threadsPerThreadgroup = (32, 1, 1).
 kernel void qwg_dflash_attn_nax_split_d128(
@@ -324,138 +439,23 @@ kernel void qwg_dflash_attn_nax_split_d128(
     }
 
     const uint qDim = qHeads * D, kvDim = kvHeads * D, qkvStride = qDim + 2u * kvDim;
-    vec<half, 8> q0_reg[4], q1_reg[4];
-    #pragma unroll
-    for (short jj = 0; jj < 4; ++jj) {
-        const uint d0 = fcol + uint(32 * jj);
-        q0_reg[jj] = r_ok[0]
-            ? *(device const vec<half, 8>*)(qkvProp + size_t(m_row[0]) * qkvStride + qh_row[0] * D + d0)
-            : vec<half, 8>(0.0h);
-        q1_reg[jj] = r_ok[1]
-            ? *(device const vec<half, 8>*)(qkvProp + size_t(m_row[1]) * qkvStride + qh_row[1] * D + d0)
-            : vec<half, 8>(0.0h);
-    }
+    device const half* qp0 = r_ok[0] ? (qkvProp + size_t(m_row[0]) * qkvStride + qh_row[0] * D) : nullptr;
+    device const half* qp1 = r_ok[1] ? (qkvProp + size_t(m_row[1]) * qkvStride + qh_row[1] * D) : nullptr;
 
     constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
         16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
-    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, 32, 32, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+    using qa_t = metal::remove_addrspace_t<decltype(qk_op.template get_left_input_cooperative_tensor<half, half, float>())>;
+    using kb_t = metal::remove_addrspace_t<decltype(qk_op.template get_right_input_cooperative_tensor<half, half, float>())>;
 
-    auto qa_ct = qk_op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto kb_ct = qk_op.template get_right_input_cooperative_tensor<half, half, float>();
-    using qa_t = metal::remove_addrspace_t<decltype(qa_ct)>;
-    using kb_t = metal::remove_addrspace_t<decltype(kb_ct)>;
-    auto pa_ct = pv_op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto vb_ct = pv_op.template get_right_input_cooperative_tensor<half, half, float>();
-    using pa_t = metal::remove_addrspace_t<decltype(pa_ct)>;
-    using vb_t = metal::remove_addrspace_t<decltype(vb_ct)>;
+    vec<float, 8> of0[2] = {vec<float, 8>(0.0f), vec<float, 8>(0.0f)};
+    vec<float, 8> of1[2] = {vec<float, 8>(0.0f), vec<float, 8>(0.0f)};
+    vec<float, 8> of2[2] = {vec<float, 8>(0.0f), vec<float, 8>(0.0f)};
+    vec<float, 8> of3[2] = {vec<float, 8>(0.0f), vec<float, 8>(0.0f)};
 
-    auto of0 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    auto of1 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    auto of2 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    auto of3 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
-    #pragma unroll
-    for (short i = 0; i < 16; ++i) { of0[i] = 0.0f; of1[i] = 0.0f; of2[i] = 0.0f; of3[i] = 0.0f; }
-
-    constexpr float scale2 = 0.08838834764831845f * 1.4426950408889634f;
     float max_s[2] = {-1e30f, -1e30f};
     float sum_s[2] = {0.0f, 0.0f};
     bool has_valid[2] = {false, false};
-
-    auto apply_tile_softmax_and_pv = [&](
-        thread vec<float, 8> (&s)[2],
-        bool okMask[2][2][4],
-        device const half* vPtr0, device const half* vPtr1,
-        device const half* vPtr2, device const half* vPtr3
-    ) {
-        float factor[2];
-        #pragma unroll
-        for (short i = 0; i < 2; ++i) {
-            float m = -1e30f;
-            bool any_local = false;
-            #pragma unroll
-            for (short f = 0; f < 2; ++f) {
-                #pragma unroll
-                for (short j = 0; j < 4; ++j) {
-                    if (okMask[i][f][j]) {
-                        const float v = s[f][4 * i + j] * scale2;
-                        s[f][4 * i + j] = v;
-                        m = max(m, v);
-                        any_local = true;
-                    } else {
-                        s[f][4 * i + j] = -1e30f;
-                    }
-                }
-            }
-            m = max(m, simd_shuffle_xor(m, ushort(1)));
-            m = max(m, simd_shuffle_xor(m, ushort(8)));
-            uint any_ok = any_local ? 1u : 0u;
-            any_ok |= simd_shuffle_xor(any_ok, ushort(1));
-            any_ok |= simd_shuffle_xor(any_ok, ushort(8));
-            if (any_ok != 0u) {
-                const float new_max = has_valid[i] ? max(max_s[i], m) : m;
-                float rs = 0.0f;
-                #pragma unroll
-                for (short f = 0; f < 2; ++f) {
-                    #pragma unroll
-                    for (short j = 0; j < 4; ++j) {
-                        const float p = okMask[i][f][j] ? fast::exp2(s[f][4 * i + j] - new_max) : 0.0f;
-                        s[f][4 * i + j] = p;
-                        rs += p;
-                    }
-                }
-                rs += simd_shuffle_xor(rs, ushort(1));
-                rs += simd_shuffle_xor(rs, ushort(8));
-                factor[i] = has_valid[i] ? fast::exp2(max_s[i] - new_max) : 0.0f;
-                max_s[i] = new_max;
-                sum_s[i] = sum_s[i] * factor[i] + rs;
-                has_valid[i] = true;
-            } else {
-                factor[i] = 1.0f;
-                #pragma unroll
-                for (short f = 0; f < 2; ++f) {
-                    #pragma unroll
-                    for (short j = 0; j < 4; ++j) s[f][4 * i + j] = 0.0f;
-                }
-            }
-        }
-        if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) {
-            #pragma unroll
-            for (short h = 0; h < 2; ++h) {
-                #pragma unroll
-                for (short j = 0; j < 4; ++j) {
-                    of0[8 * h + j] *= factor[0]; of0[8 * h + 4 + j] *= factor[1];
-                    of1[8 * h + j] *= factor[0]; of1[8 * h + 4 + j] *= factor[1];
-                    of2[8 * h + j] *= factor[0]; of2[8 * h + 4 + j] *= factor[1];
-                    of3[8 * h + j] *= factor[0]; of3[8 * h + 4 + j] *= factor[1];
-                }
-            }
-        }
-        #pragma unroll
-        for (short i = 0; i < 8; ++i) {
-            pa_ct[i]     = half(s[0][i]);
-            pa_ct[8 + i] = half(s[1][i]);
-        }
-        #pragma unroll
-        for (short jj = 0; jj < 4; ++jj) {
-            const uint d0 = fcol + uint(32 * jj);
-            const vec<half, 8> ra = vPtr0 ? *(device const vec<half, 8>*)(vPtr0 + d0) : vec<half, 8>(0.0h);
-            const vec<half, 8> rb = vPtr1 ? *(device const vec<half, 8>*)(vPtr1 + d0) : vec<half, 8>(0.0h);
-            const vec<half, 8> rc = vPtr2 ? *(device const vec<half, 8>*)(vPtr2 + d0) : vec<half, 8>(0.0h);
-            const vec<half, 8> rd = vPtr3 ? *(device const vec<half, 8>*)(vPtr3 + d0) : vec<half, 8>(0.0h);
-            #pragma unroll
-            for (short j = 0; j < 4; ++j) {
-                vb_ct[j] = ra[j]; vb_ct[4 + j] = rb[j]; vb_ct[8 + j] = ra[4 + j]; vb_ct[12 + j] = rb[4 + j];
-                vb_ct[16 + j] = rc[j]; vb_ct[20 + j] = rd[j]; vb_ct[24 + j] = rc[4 + j]; vb_ct[28 + j] = rd[4 + j];
-            }
-            if (jj == 0) pv_op.run(pa_ct, vb_ct, of0);
-            else if (jj == 1) pv_op.run(pa_ct, vb_ct, of1);
-            else if (jj == 2) pv_op.run(pa_ct, vb_ct, of2);
-            else pv_op.run(pa_ct, vb_ct, of3);
-        }
-    };
 
     const bool isPow2Cache = (maxCache > 0u) && ((maxCache & (maxCache - 1u)) == 0u);
     const uint cacheMask = maxCache - 1u;
@@ -487,28 +487,33 @@ kernel void qwg_dflash_attn_nax_split_d128(
                 }
             }
         }
-        auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
-        #pragma unroll
-        for (short i = 0; i < 16; ++i) s_ct[i] = 0.0f;
-        #pragma unroll
-        for (short jj = 0; jj < 4; ++jj) {
-            const uint d0 = fcol + uint(32 * jj);
-            const vec<half, 8> qa = q0_reg[jj], qb = q1_reg[jj];
-            const vec<half, 8> a0 = kPtr[0] ? *(device const vec<half, 8>*)(kPtr[0] + d0) : vec<half, 8>(0.0h);
-            const vec<half, 8> a1 = kPtr[1] ? *(device const vec<half, 8>*)(kPtr[1] + d0) : vec<half, 8>(0.0h);
-            const vec<half, 8> a2 = kPtr[2] ? *(device const vec<half, 8>*)(kPtr[2] + d0) : vec<half, 8>(0.0h);
-            const vec<half, 8> a3 = kPtr[3] ? *(device const vec<half, 8>*)(kPtr[3] + d0) : vec<half, 8>(0.0h);
-            #pragma unroll
-            for (short j = 0; j < 4; ++j) {
-                qa_ct[j] = qa[j]; qa_ct[4 + j] = qb[j]; qa_ct[8 + j] = qa[4 + j]; qa_ct[12 + j] = qb[4 + j];
-                kb_ct[j] = a0[j]; kb_ct[4 + j] = a1[j]; kb_ct[8 + j] = a2[j]; kb_ct[12 + j] = a3[j];
-                kb_ct[16 + j] = a0[4 + j]; kb_ct[20 + j] = a1[4 + j]; kb_ct[24 + j] = a2[4 + j]; kb_ct[28 + j] = a3[4 + j];
-            }
-            qk_op.run(qa_ct, kb_ct, s_ct);
-        }
         vec<float, 8> s[2];
-        #pragma unroll
-        for (short i = 0; i < 8; ++i) { s[0][i] = s_ct[i]; s[1][i] = s_ct[8 + i]; }
+        {
+            auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
+            #pragma unroll
+            for (short i = 0; i < 16; ++i) s_ct[i] = 0.0f;
+            #pragma unroll
+            for (short jj = 0; jj < 4; ++jj) {
+                auto qa_ct = qk_op.template get_left_input_cooperative_tensor<half, half, float>();
+                auto kb_ct = qk_op.template get_right_input_cooperative_tensor<half, half, float>();
+                const uint d0 = fcol + uint(32 * jj);
+                const vec<half, 8> qa = qp0 ? *(device const vec<half, 8>*)(qp0 + d0) : vec<half, 8>(0.0h);
+                const vec<half, 8> qb = qp1 ? *(device const vec<half, 8>*)(qp1 + d0) : vec<half, 8>(0.0h);
+                const vec<half, 8> a0 = kPtr[0] ? *(device const vec<half, 8>*)(kPtr[0] + d0) : vec<half, 8>(0.0h);
+                const vec<half, 8> a1 = kPtr[1] ? *(device const vec<half, 8>*)(kPtr[1] + d0) : vec<half, 8>(0.0h);
+                const vec<half, 8> a2 = kPtr[2] ? *(device const vec<half, 8>*)(kPtr[2] + d0) : vec<half, 8>(0.0h);
+                const vec<half, 8> a3 = kPtr[3] ? *(device const vec<half, 8>*)(kPtr[3] + d0) : vec<half, 8>(0.0h);
+                #pragma unroll
+                for (short j = 0; j < 4; ++j) {
+                    qa_ct[j] = qa[j]; qa_ct[4 + j] = qb[j]; qa_ct[8 + j] = qa[4 + j]; qa_ct[12 + j] = qb[4 + j];
+                    kb_ct[j] = a0[j]; kb_ct[4 + j] = a1[j]; kb_ct[8 + j] = a2[j]; kb_ct[12 + j] = a3[j];
+                    kb_ct[16 + j] = a0[4 + j]; kb_ct[20 + j] = a1[4 + j]; kb_ct[24 + j] = a2[4 + j]; kb_ct[28 + j] = a3[4 + j];
+                }
+                qk_op.run(qa_ct, kb_ct, s_ct);
+            }
+            #pragma unroll
+            for (short i = 0; i < 8; ++i) { s[0][i] = s_ct[i]; s[1][i] = s_ct[8 + i]; }
+        }
         bool okMask[2][2][4];
         if (fullInterior) {
             #pragma unroll
@@ -530,7 +535,8 @@ kernel void qwg_dflash_attn_nax_split_d128(
                 }
             }
         }
-        apply_tile_softmax_and_pv(s, okMask, vPtr[0], vPtr[1], vPtr[2], vPtr[3]);
+        qwg_dflash_apply_tile_softmax_and_pv(fcol, s, okMask, vPtr[0], vPtr[1], vPtr[2], vPtr[3],
+                                             max_s, sum_s, has_valid, of0, of1, of2, of3);
     }
 
     if (doProp) {
@@ -549,28 +555,33 @@ kernel void qwg_dflash_attn_nax_split_d128(
                     vPtr[r] = nullptr;
                 }
             }
-            auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
-            #pragma unroll
-            for (short i = 0; i < 16; ++i) s_ct[i] = 0.0f;
-            #pragma unroll
-            for (short jj = 0; jj < 4; ++jj) {
-                const uint d0 = fcol + uint(32 * jj);
-                const vec<half, 8> qa = q0_reg[jj], qb = q1_reg[jj];
-                const vec<half, 8> a0 = kPtr[0] ? *(device const vec<half, 8>*)(kPtr[0] + d0) : vec<half, 8>(0.0h);
-                const vec<half, 8> a1 = kPtr[1] ? *(device const vec<half, 8>*)(kPtr[1] + d0) : vec<half, 8>(0.0h);
-                const vec<half, 8> a2 = kPtr[2] ? *(device const vec<half, 8>*)(kPtr[2] + d0) : vec<half, 8>(0.0h);
-                const vec<half, 8> a3 = kPtr[3] ? *(device const vec<half, 8>*)(kPtr[3] + d0) : vec<half, 8>(0.0h);
-                #pragma unroll
-                for (short j = 0; j < 4; ++j) {
-                    qa_ct[j] = qa[j]; qa_ct[4 + j] = qb[j]; qa_ct[8 + j] = qa[4 + j]; qa_ct[12 + j] = qb[4 + j];
-                    kb_ct[j] = a0[j]; kb_ct[4 + j] = a1[j]; kb_ct[8 + j] = a2[j]; kb_ct[12 + j] = a3[j];
-                    kb_ct[16 + j] = a0[4 + j]; kb_ct[20 + j] = a1[4 + j]; kb_ct[24 + j] = a2[4 + j]; kb_ct[28 + j] = a3[4 + j];
-                }
-                qk_op.run(qa_ct, kb_ct, s_ct);
-            }
             vec<float, 8> s[2];
-            #pragma unroll
-            for (short i = 0; i < 8; ++i) { s[0][i] = s_ct[i]; s[1][i] = s_ct[8 + i]; }
+            {
+                auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
+                #pragma unroll
+                for (short i = 0; i < 16; ++i) s_ct[i] = 0.0f;
+                #pragma unroll
+                for (short jj = 0; jj < 4; ++jj) {
+                    auto qa_ct = qk_op.template get_left_input_cooperative_tensor<half, half, float>();
+                    auto kb_ct = qk_op.template get_right_input_cooperative_tensor<half, half, float>();
+                    const uint d0 = fcol + uint(32 * jj);
+                    const vec<half, 8> qa = qp0 ? *(device const vec<half, 8>*)(qp0 + d0) : vec<half, 8>(0.0h);
+                    const vec<half, 8> qb = qp1 ? *(device const vec<half, 8>*)(qp1 + d0) : vec<half, 8>(0.0h);
+                    const vec<half, 8> a0 = kPtr[0] ? *(device const vec<half, 8>*)(kPtr[0] + d0) : vec<half, 8>(0.0h);
+                    const vec<half, 8> a1 = kPtr[1] ? *(device const vec<half, 8>*)(kPtr[1] + d0) : vec<half, 8>(0.0h);
+                    const vec<half, 8> a2 = kPtr[2] ? *(device const vec<half, 8>*)(kPtr[2] + d0) : vec<half, 8>(0.0h);
+                    const vec<half, 8> a3 = kPtr[3] ? *(device const vec<half, 8>*)(kPtr[3] + d0) : vec<half, 8>(0.0h);
+                    #pragma unroll
+                    for (short j = 0; j < 4; ++j) {
+                        qa_ct[j] = qa[j]; qa_ct[4 + j] = qb[j]; qa_ct[8 + j] = qa[4 + j]; qa_ct[12 + j] = qb[4 + j];
+                        kb_ct[j] = a0[j]; kb_ct[4 + j] = a1[j]; kb_ct[8 + j] = a2[j]; kb_ct[12 + j] = a3[j];
+                        kb_ct[16 + j] = a0[4 + j]; kb_ct[20 + j] = a1[4 + j]; kb_ct[24 + j] = a2[4 + j]; kb_ct[28 + j] = a3[4 + j];
+                    }
+                    qk_op.run(qa_ct, kb_ct, s_ct);
+                }
+                #pragma unroll
+                for (short i = 0; i < 8; ++i) { s[0][i] = s_ct[i]; s[1][i] = s_ct[8 + i]; }
+            }
             bool okMask[2][2][4];
             #pragma unroll
             for (short i = 0; i < 2; ++i) {
@@ -583,7 +594,8 @@ kernel void qwg_dflash_attn_nax_split_d128(
                     }
                 }
             }
-            apply_tile_softmax_and_pv(s, okMask, vPtr[0], vPtr[1], vPtr[2], vPtr[3]);
+            qwg_dflash_apply_tile_softmax_and_pv(fcol, s, okMask, vPtr[0], vPtr[1], vPtr[2], vPtr[3],
+                                                 max_s, sum_s, has_valid, of0, of1, of2, of3);
         }
     }
 
@@ -597,13 +609,13 @@ kernel void qwg_dflash_attn_nax_split_d128(
         const size_t outBase = (qSlot * splits + splitIdx) * D + fcol;
         #pragma unroll
         for (short jj = 0; jj < 4; ++jj) {
+            const vec<float, 8> rLo = (jj == 0) ? of0[0] : ((jj == 1) ? of1[0] : ((jj == 2) ? of2[0] : of3[0]));
+            const vec<float, 8> rHi = (jj == 0) ? of0[1] : ((jj == 1) ? of1[1] : ((jj == 2) ? of2[1] : of3[1]));
             float w[8];
             #pragma unroll
             for (short j = 0; j < 4; ++j) {
-                if (jj == 0) { w[j] = of0[4 * i + j]; w[4 + j] = of0[8 + 4 * i + j]; }
-                else if (jj == 1) { w[j] = of1[4 * i + j]; w[4 + j] = of1[8 + 4 * i + j]; }
-                else if (jj == 2) { w[j] = of2[4 * i + j]; w[4 + j] = of2[8 + 4 * i + j]; }
-                else { w[j] = of3[4 * i + j]; w[4 + j] = of3[8 + 4 * i + j]; }
+                w[j]     = rLo[4 * i + j];
+                w[4 + j] = rHi[4 * i + j];
             }
             *(device float4*)(partO + outBase + uint(32 * jj))      = float4(w[0], w[1], w[2], w[3]);
             *(device float4*)(partO + outBase + uint(32 * jj) + 4u) = float4(w[4], w[5], w[6], w[7]);

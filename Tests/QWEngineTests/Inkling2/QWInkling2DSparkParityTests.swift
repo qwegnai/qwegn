@@ -578,4 +578,137 @@ final class QWInkling2DSparkParityTests: XCTestCase {
             for i in 0..<floatCount { XCTAssertEqual(fPtr[i], cpuSlab[i], "mismatch at float[\(i)] kept=\(kept)") }
         }
     }
+
+    private struct AttnSplitP {
+        var B, nH, nKV, headDim, ctxStart, ctxEnd, sliding, ringCap, qStride, kvPropStride: UInt32
+        var qRowOffset, activeQRows, splits: UInt32
+        var scale: Float
+    }
+    private struct AttnCombineP { var nH, headDim, qRowOffset, activeQRows, splits: UInt32 }
+
+    func testDSparkSplitKVVectorized8x4ParityAndEdgeCases() throws {
+        let hal = try makeHAL()
+        let pSplit = try hal.pipeline("qwg_ink2_dspark_attn_gqa_split")
+        try XCTSkipUnless(pSplit.effectiveMaxThreadsPerThreadgroup >= 512, "512-thread DSpark split requires TPTG >= 512")
+        let pComb = try hal.pipeline("qwg_ink2_dspark_attn_gqa_combine")
+        let pRef = try hal.pipeline("qwg_ink2_dspark_attn_gqa")
+
+        struct CaseCfg {
+            let nH, nKV, headDim, B, activeRows, qRowOff, splits, ctxKeys, ringCap, sliding: Int
+            let seed: UInt64
+        }
+        let cases: [CaseCfg] = [
+            CaseCfg(nH: 24, nKV: 8, headDim: 128, B: 8, activeRows: 8, qRowOff: 0, splits: 10, ctxKeys: 600, ringCap: 640, sliding: 0, seed: 701),
+            CaseCfg(nH: 24, nKV: 8, headDim: 128, B: 8, activeRows: 3, qRowOff: 1, splits: 1, ctxKeys: 20, ringCap: 64, sliding: 16, seed: 711),
+            CaseCfg(nH: 12, nKV: 2, headDim: 64, B: 8, activeRows: 5, qRowOff: 1, splits: 16, ctxKeys: 6, ringCap: 32, sliding: 16, seed: 721),
+            CaseCfg(nH: 6, nKV: 2, headDim: 46, B: 4, activeRows: 4, qRowOff: 0, splits: 4, ctxKeys: 30, ringCap: 40, sliding: 0, seed: 731),
+        ]
+
+        for c in cases {
+            let qDim = c.nH * c.headDim, kvDim = c.nKV * c.headDim
+            let qP = R.randomBF16Floats(count: c.B * qDim, seed: c.seed)
+            let kP = R.randomBF16Floats(count: c.B * kvDim, seed: c.seed + 1)
+            let vP = R.randomBF16Floats(count: c.B * kvDim, seed: c.seed + 2)
+            let kC = R.randomBF16Floats(count: c.ringCap * kvDim, seed: c.seed + 3)
+            let vC = R.randomBF16Floats(count: c.ringCap * kvDim, seed: c.seed + 4)
+            let qB = buf(hal, R.bf16Array(qP)), kPB = buf(hal, R.bf16Array(kP)), vPB = buf(hal, R.bf16Array(vP))
+            let kCB = buf(hal, R.bf16Array(kC)), vCB = buf(hal, R.bf16Array(vC))
+            let outRef = emptyBuf(hal, bytes: c.B * qDim * 2)
+            let outSplit1 = emptyBuf(hal, bytes: c.B * qDim * 2)
+            let outSplit2 = emptyBuf(hal, bytes: c.B * qDim * 2)
+            let partO = emptyBuf(hal, bytes: c.B * c.nH * c.splits * c.headDim * 4)
+            let partML = emptyBuf(hal, bytes: c.B * c.nH * c.splits * 8)
+            // Poison partML with stale positive mass to prove empty splits overwrite it cleanly.
+            let mlPtr = partML.contents().assumingMemoryBound(to: Float.self)
+            for i in 0..<(c.B * c.nH * c.splits * 2) { mlPtr[i] = 9.0 }
+
+            let ctxStart = c.sliding > 0 ? 4 : 0
+            let ctxEnd = ctxStart + c.ctxKeys
+            var ap = AttnP(
+                B: UInt32(c.B), nH: UInt32(c.nH), nKV: UInt32(c.nKV), headDim: UInt32(c.headDim),
+                ctxStart: UInt32(ctxStart), ctxEnd: UInt32(ctxEnd),
+                sliding: UInt32(c.sliding), ringCap: UInt32(c.ringCap),
+                scale: 1.0 / Float(c.headDim).squareRoot()
+            )
+            var sp = AttnSplitP(
+                B: UInt32(c.B), nH: UInt32(c.nH), nKV: UInt32(c.nKV), headDim: UInt32(c.headDim),
+                ctxStart: UInt32(ctxStart), ctxEnd: UInt32(ctxEnd),
+                sliding: UInt32(c.sliding), ringCap: UInt32(c.ringCap),
+                qStride: 0, kvPropStride: 0, qRowOffset: UInt32(c.qRowOff),
+                activeQRows: UInt32(c.activeRows), splits: UInt32(c.splits),
+                scale: 1.0 / Float(c.headDim).squareRoot()
+            )
+            var cp = AttnCombineP(
+                nH: UInt32(c.nH), headDim: UInt32(c.headDim),
+                qRowOffset: UInt32(c.qRowOff), activeQRows: UInt32(c.activeRows), splits: UInt32(c.splits)
+            )
+            let gqa = c.nH / c.nKV
+            let splitDepth = (gqa + 3) / 4
+            let qRowGroups = (c.activeRows + 7) / 8
+
+            func runSplit(into dst: any MTLBuffer) throws {
+                try runCmd(hal) { enc in
+                    enc.setComputePipelineState(pSplit)
+                    enc.setBuffer(qB, offset: 0, index: 0)
+                    enc.setBuffer(kPB, offset: 0, index: 1)
+                    enc.setBuffer(vPB, offset: 0, index: 2)
+                    enc.setBuffer(kCB, offset: 0, index: 3)
+                    enc.setBuffer(vCB, offset: 0, index: 4)
+                    enc.setBuffer(partO, offset: 0, index: 5)
+                    enc.setBuffer(partML, offset: 0, index: 6)
+                    enc.setBuffer(dst, offset: 0, index: 7)
+                    enc.setBytes(&sp, length: MemoryLayout<AttnSplitP>.stride, index: 8)
+                    enc.dispatchCheckedThreadgroups(
+                        MTLSize(width: c.nKV, height: qRowGroups * c.splits, depth: splitDepth),
+                        threadsPerThreadgroup: MTLSize(width: 512, height: 1, depth: 1),
+                        pipeline: pSplit
+                    )
+                    if c.splits > 1 {
+                        enc.memoryBarrier(scope: .buffers)
+                        enc.setComputePipelineState(pComb)
+                        enc.setBuffer(partO, offset: 0, index: 0)
+                        enc.setBuffer(partML, offset: 0, index: 1)
+                        enc.setBuffer(dst, offset: 0, index: 2)
+                        enc.setBytes(&cp, length: MemoryLayout<AttnCombineP>.stride, index: 3)
+                        enc.dispatchThreadgroups(
+                            MTLSize(width: c.nH, height: c.activeRows, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                        )
+                    }
+                }
+            }
+
+            try runCmd(hal) { enc in
+                enc.setComputePipelineState(pRef)
+                enc.setBuffer(qB, offset: 0, index: 0)
+                enc.setBuffer(kPB, offset: 0, index: 1)
+                enc.setBuffer(vPB, offset: 0, index: 2)
+                enc.setBuffer(kCB, offset: 0, index: 3)
+                enc.setBuffer(vCB, offset: 0, index: 4)
+                enc.setBuffer(outRef, offset: 0, index: 5)
+                enc.setBytes(&ap, length: MemoryLayout<AttnP>.stride, index: 6)
+                enc.dispatchThreadgroups(
+                    MTLSize(width: c.nKV, height: c.B, depth: (gqa + 3) / 4),
+                    threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1)
+                )
+            }
+            try runSplit(into: outSplit1)
+            try runSplit(into: outSplit2)
+
+            let refF = R.floatsFromBF16Buffer(outRef, count: c.B * qDim)
+            let gotF = R.floatsFromBF16Buffer(outSplit1, count: c.B * qDim)
+            let p1 = outSplit1.contents().assumingMemoryBound(to: UInt16.self)
+            let p2 = outSplit2.contents().assumingMemoryBound(to: UInt16.self)
+            for row in c.qRowOff..<(c.qRowOff + c.activeRows) {
+                for j in 0..<qDim {
+                    let idx = row * qDim + j
+                    XCTAssertEqual(p1[idx], p2[idx], "non-deterministic BF16 bit at case seed=\(c.seed) idx=\(idx)")
+                    XCTAssertLessThanOrEqual(
+                        abs(gotF[idx] - refF[idx]), 2e-2,
+                        "split vs ref mismatch seed=\(c.seed) row=\(row) j=\(j): got=\(gotF[idx]) ref=\(refF[idx])"
+                    )
+                }
+            }
+        }
+    }
 }

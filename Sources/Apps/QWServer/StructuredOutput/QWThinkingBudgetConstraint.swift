@@ -24,12 +24,16 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
     private let recentCap: Int
     private let openThinkTokenId: Int?
     private let inner: (any QWTokenConstraint)?
+    private let isSpeculativeProbe: Bool
 
     private var awaitingThinkOpen: Bool
     private var inThinking: Bool
     private var thinkingTokens: Int = 0
+    private var thinkingBytes: Int = 0
     private var recentUTF8: [UInt8] = []
+    private var loopTailUTF8: [UInt8] = []
     private var forceCloseTriggered: Bool = false
+    private var loopBreakReason: QWThinkingLoopDetector.Reason? = nil
     private var needsLeadingNewline: Bool = false
     private var postEndThinkActive: Bool = false
     private var postEndThinkIndex: Int = 0
@@ -92,6 +96,7 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         let cap = max(64, targets.map(\.count).max() ?? 8)
         self.recentCap = cap
         self.inner = inner
+        self.isSpeculativeProbe = false
         self.recentUTF8.reserveCapacity(cap * 2)
     }
 
@@ -122,6 +127,7 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         self.recentCap = other.recentCap
         self.openThinkTokenId = other.openThinkTokenId
         self.inner = innerClone
+        self.isSpeculativeProbe = true
         self.awaitingThinkOpen = awaitingThinkOpen
         self.inThinking = inThinking
         self.thinkingTokens = thinkingTokens
@@ -130,6 +136,11 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         self.needsLeadingNewline = needsLeadingNewline
         self.postEndThinkActive = postEndThinkActive
         self.postEndThinkIndex = postEndThinkIndex
+    }
+
+    /// Non-nil when the in-engine `<think>` paraphrase loop-breaker forced an early close.
+    public var triggeredLoopBreakReason: QWThinkingLoopDetector.Reason? {
+        lock.withLock { loopBreakReason }
     }
 
     public var allowsSpeculation: Bool {
@@ -373,6 +384,8 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
             forceCloseTriggered = false
             needsLeadingNewline = false
             recentUTF8.removeAll(keepingCapacity: false)
+            loopTailUTF8.removeAll(keepingCapacity: false)
+            thinkingBytes = 0
             let checkPost = wasForced && !postEndThinkTokenIds.isEmpty
             return .endThinkForced(emitEndThink: forwardEndThinkToInner, checkPost: checkPost)
         }
@@ -386,9 +399,24 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         if let tokenBytes, token >= 0, token < tokenBytes.count, token < vocabularySize,
            let bytes = tokenBytes[token], !bytes.isEmpty {
             appendRecentBytesLocked(bytes)
+            if !isSpeculativeProbe {
+                appendLoopTailBytesLocked(bytes)
+            }
             if let action = checkMultiTokenEndThinkLocked() {
                 return action
             }
+        }
+        if inThinking && hasValidEndThink && !forceCloseTriggered && !isSpeculativeProbe
+            && thinkingBytes >= QWThinkingLoopDetector.minThinkingBytes
+            && (thinkingTokens % QWThinkingLoopDetector.checkStrideTokens == 0),
+           let reason = QWThinkingLoopDetector.detect(
+               tailUTF8: loopTailUTF8,
+               totalThinkingBytes: thinkingBytes
+           ) {
+            forceCloseTriggered = true
+            loopBreakReason = reason
+            needsLeadingNewline = (newlineTokenId != nil) && (recentUTF8.last != UInt8(ascii: "\n"))
+            return .none
         }
         if inThinking && hasValidEndThink && thinkingTokens >= maxThinkingTokens {
             let hardCap = maxThinkingTokens + softCloseGraceTokens
@@ -398,6 +426,20 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
             }
         }
         return .none
+    }
+
+    private func appendLoopTailBytesLocked(_ bytes: [UInt8]) {
+        thinkingBytes += bytes.count
+        loopTailUTF8.append(contentsOf: bytes)
+        if loopTailUTF8.count > QWThinkingLoopDetector.tailCompactThresholdBytes {
+            let keep = QWThinkingLoopDetector.tailRetainBytes
+            let drop = loopTailUTF8.count - keep
+            loopTailUTF8.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                memmove(base, base.advanced(by: drop), keep)
+            }
+            loopTailUTF8.removeLast(drop)
+        }
     }
 
     private func appendRecentBytesLocked(_ bytes: [UInt8]) {
@@ -425,6 +467,8 @@ public final class QWThinkingBudgetConstraint: QWTokenConstraint, @unchecked Sen
         needsLeadingNewline = false
         let trailingBytes = Array(recentUTF8[matchEnd...])
         recentUTF8.removeAll(keepingCapacity: false)
+        loopTailUTF8.removeAll(keepingCapacity: false)
+        thinkingBytes = 0
         let emitEndThink = hasValidEndThink && forwardEndThinkToInner
         if !emitEndThink && trailingBytes.isEmpty { return AcceptAction.none }
         if emitEndThink && trailingBytes.isEmpty { return .single(endThinkTokenId) }

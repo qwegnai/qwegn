@@ -435,15 +435,20 @@ METAL_FUNC void qwg_attn_prefill_paged_mma_sparse_body(
     const uint kvh = tg.x % num_groups;
     const uint tile0 = (tg.x / num_groups) * tileRows;
     const uint headBase = kvh * QW_GQA_RATIO + tg.y * headsPerTG;
-    const uint qRef = min(tile0 + tileRows - 1u, T - 1u);
+    const uint qRef = min(tile0 | 31u, T - 1u);
     const uint kEnd = pos + min(tile0 + tileRows, T);
 
     const uint totalCompleteBlocks = kEnd >> 2u;
-    const uint uCount = min(blockCountBuf[qRef], totalCompleteBlocks);
+    const device int* myList = blockList + (uint64_t)qRef * listStride;
+    uint lo = 0u, hi = blockCountBuf[qRef];
+    while (lo < hi) {
+        const uint mid = (lo + hi) >> 1u;
+        if (uint(myList[mid]) < totalCompleteBlocks) lo = mid + 1u; else hi = mid;
+    }
+    const uint uCount = lo;
     const uint tailStart = totalCompleteBlocks * 4u;
     const uint nTail = (kEnd > tailStart) ? (kEnd - tailStart) : 0u;
     const uint totalSlots = uCount * 4u + nTail;
-    const device int* myList = blockList + (uint64_t)qRef * listStride;
 
     const uint sgi_h = twoSG ? (sgi >> 1u) : sgi;
     const uint sgi_local = twoSG ? (sgi & 1u) : 0u;

@@ -454,6 +454,7 @@ extension QWHttpServer {
             model: req.model,
             kvMode: req.kvMode,
             lsaMode: req.lsaMode,
+            mzfMode: req.mzfMode,
             scope: req.scope,
             maxCortexTokens: req.maxCortexTokens,
             includeTests: req.includeTests,
@@ -594,12 +595,23 @@ extension QWHttpServer {
                 )
                 resolvedPackPath = packCand
                 let targetModelName = ref.modelName.isEmpty ? newSettings.modelName : ref.modelName
-                if let profile = QWSettingsManager.shared.loadProfile(forModel: targetModelName, from: settingsFileURL) {
+                let savedProfile = QWSettingsManager.shared.loadProfile(forModel: targetModelName, from: settingsFileURL)
+                if let profile = savedProfile {
                     newSettings.applyModelConfigDefaults(packPath: resolvedPackPath)
                     newSettings.apply(knobProfile: profile)
-                } else if newSettings.maxContext == oldSettings.maxContext {
+                } else {
+                    let requestedMaxContext = newSettings.maxContext
+                    let maxContextChanged = requestedMaxContext != oldSettings.maxContext
                     newSettings.applyModelConfigDefaults(packPath: resolvedPackPath)
+                    if maxContextChanged {
+                        newSettings.maxContext = requestedMaxContext
+                    }
                 }
+                let desc = QWModelCatalog.loadPrimaryDescriptor(at: resolvedPackPath)
+                newSettings.reconcileStaleDrafterSelection(
+                    for: desc,
+                    preserveExplicitDrafts: savedProfile?.values["mtpDrafts"] != nil
+                )
             } else {
                 resolvedPackPath = newSettings.resolveModelReference(
                     newSettings.modelPackPath.isEmpty ? newSettings.modelName : newSettings.modelPackPath
@@ -616,10 +628,33 @@ extension QWHttpServer {
                     existingAllowedPath: oldSettings.dflashDraftPackPath,
                     label: "Drafter model pack"
                 )
+                let isExtBackend = QWServerSettings.normalizeExternalDrafterBackend(newSettings.mtpBackend) != nil
+                if !modelChanged && isExtBackend {
+                    let inferred = QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: trimmedDraftPack)
+                    if newSettings.mtpBackend.lowercased() != inferred.backend {
+                        newSettings.mtpBackend = inferred.backend
+                    }
+                    let oldTrimmedPack = oldSettings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let oldMaxDrafts = oldTrimmedPack.isEmpty
+                        ? nil
+                        : QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: oldTrimmedPack).maxDrafts
+                    if (newSettings.mtpDrafts == oldSettings.mtpDrafts
+                        && (oldMaxDrafts == nil || oldSettings.mtpDrafts == oldMaxDrafts))
+                        || newSettings.mtpDrafts > inferred.maxDrafts
+                        || newSettings.mtpDrafts <= 0 {
+                        newSettings.mtpDrafts = inferred.maxDrafts
+                    }
+                }
             }
-            if modelChanged || (backendChanged && !packExplicitlyChanged) {
+            if !modelChanged && backendChanged && !packExplicitlyChanged {
                 let desc = QWModelCatalog.loadPrimaryDescriptor(at: resolvedPackPath)
-                newSettings.reconcileStaleDrafterSelection(for: desc)
+                let changed = newSettings.reconcileStaleDrafterSelection(for: desc)
+                let isExtBackend = QWServerSettings.normalizeExternalDrafterBackend(newSettings.mtpBackend) != nil
+                let currPack = newSettings.dflashDraftPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !changed && isExtBackend && !currPack.isEmpty
+                    && newSettings.mtpDrafts == oldSettings.mtpDrafts {
+                    newSettings.mtpDrafts = QWServerSettings.inferDrafterBackendAndMaxDrafts(packPath: currPack).maxDrafts
+                }
             }
             if let mounted = actor.getMountedMemoryPackInfo(), mounted.enforcesKVMode {
                 newSettings.kvMode = mounted.enforcedKVMode

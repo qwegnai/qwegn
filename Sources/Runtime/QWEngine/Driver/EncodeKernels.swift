@@ -129,27 +129,31 @@ extension QWEngineDriver {
             y16: y16, y32: y32, aLog: aLog, dtBias: dtBias, betas: betas, glog: glog)
     }
 
+    @discardableResult
     func gemmBatchedH16(_ enc: any MTLComputeCommandEncoder,
                         m: Int, n: Int, k: Int,
                         x: QWTensorValue, wQ4: QWWeightView,
                         y16: QWTensorValue,
                         xStride: Int? = nil, yStride: Int? = nil,
-                        y32Out: QWTensorValue? = nil) throws {
+                        y32Out: QWTensorValue? = nil,
+                        skipQuantA8: Bool = false,
+                        quantLease: QWA8QuantLease? = nil) throws -> QWA8QuantLease? {
         if wQ4.isSWAR {
             let target = y32Out ?? y16
             try QWGemmSWAR.encodeProjection(
                 enc, hal: hal, weight: wQ4, x: x, y: target,
                 rows: m, nOverride: n, xStride: xStride, yStride: yStride
             )
-            return
+            return nil
         }
         if wQ4.isInt8NAX {
             let target = y32Out ?? y16
-            try QWGemmW4A8.encodeProjection(
+            return try QWGemmW4A8.encodeProjection(
                 enc, hal: hal, weight: wQ4, x: x, y: target,
-                rows: m, nOverride: n, xStride: xStride, yStride: yStride
+                rows: m, nOverride: n, xStride: xStride, yStride: yStride,
+                skipQuantA8: skipQuantA8,
+                quantLease: quantLease
             )
-            return
         }
         if wQ4.containerKind == .bf16 {
             let inDt = QWFPElemDtype(qwdType: x.shape.dtype) ?? .f16
@@ -161,13 +165,13 @@ extension QWEngineDriver {
                 x: QWFPBufferSlice(x), y: QWFPBufferSlice(target),
                 m: m, inDtype: inDt, outDtype: outDt,
                 strideX: xStride, strideY: yStride)
-            return
+            return nil
         }
         if let y32Out, xStride == nil, yStride == nil,
            wQ4.containerKind != .f16, wQ4.n == n, wQ4.k == k, wQ4.k % 64 == 0,
            hal.caps.supportsSimdgroupMMA {
             try QWGemm.encodeNaxF32(enc, hal: hal, weight: wQ4, x16: x, y16: x, y32: y32Out, rows: m)
-            return
+            return nil
         }
         let useNAX = hal.caps.isMetal4TensorCapable
         guard hal.caps.supportsSimdgroupMMA else {
@@ -185,29 +189,33 @@ extension QWEngineDriver {
         if let y32Out {
             try QWGemm.encodeCastF16ToF32(enc, hal: hal, x16: y16, y32: y32Out, count: m * n)
         }
+        return nil
     }
 
+    @discardableResult
     func gemmBatchedH16SwiGLU(_ enc: any MTLComputeCommandEncoder,
                               m: Int, i: Int, k: Int,
                               x: QWTensorValue, wQ4: QWWeightView,
                               out16: QWTensorValue,
                               xStride: Int? = nil, yStride: Int? = nil,
-                              swigluClamp: QWSwiGLUClampSpec? = nil) throws {
+                              swigluClamp: QWSwiGLUClampSpec? = nil,
+                              skipQuantA8: Bool = false,
+                              quantLease: QWA8QuantLease? = nil) throws -> QWA8QuantLease? {
         if wQ4.isSWAR {
             try QWGemmSWAR.encodeSwiGLU(
                 enc, hal: hal, weight: wQ4, x: x, out16: out16,
                 rows: m, intermediate: i, xStride: xStride, yStride: yStride,
                 swigluClamp: swigluClamp
             )
-            return
+            return nil
         }
         if wQ4.isInt8NAX {
-            try QWGemmW4A8.encodeSwiGLU(
+            return try QWGemmW4A8.encodeSwiGLU(
                 enc, hal: hal, weight: wQ4, x: x, out16: out16,
                 rows: m, intermediate: i, xStride: xStride, yStride: yStride,
-                swigluClamp: swigluClamp
+                swigluClamp: swigluClamp, skipQuantA8: skipQuantA8,
+                quantLease: quantLease
             )
-            return
         }
         let useNAX = hal.caps.isMetal4TensorCapable
         guard hal.caps.supportsSimdgroupMMA else {
@@ -223,6 +231,7 @@ extension QWEngineDriver {
         QWGemm.encodeBatchedH16SwiGLU(
             enc, hal: hal, pso: pso, m: m, i: i, k: k,
             x: x, wQ4: wQ4, out16: out16, xStride: xStride, yStride: yStride)
+        return nil
     }
 
     func gemmBatchedH16GdnInProj(_ enc: any MTLComputeCommandEncoder,
@@ -358,10 +367,19 @@ extension QWEngineDriver {
                         h16: QWTensorValue, fuseFwht32: Bool = false,
                         swigluClamp: QWSwiGLUClampSpec? = nil) throws {
         _ = gs
+        if wQ4.isSWAR {
+            try QWGemmSWAR.encodeSwiGLU(
+                enc, hal: hal, weight: wQ4, x: x, out16: h16,
+                rows: 1, intermediate: wQ4.n / 2, swigluClamp: swigluClamp,
+                rotateOut: fuseFwht32 && wQ4.isRotated
+            )
+            return
+        }
         if wQ4.isInt8NAX {
             try QWGemmW4A8.encodeSwiGLU(
                 enc, hal: hal, weight: wQ4, x: x, out16: h16,
-                rows: 1, intermediate: wQ4.n / 2, swigluClamp: swigluClamp
+                rows: 1, intermediate: wQ4.n / 2, swigluClamp: swigluClamp,
+                rotateOut: fuseFwht32 && wQ4.isRotated
             )
             return
         }
@@ -398,6 +416,7 @@ extension QWEngineDriver {
         enc.setPod(geometry.rmsEps, index: 4)
         enc.dispatchThreadgroups(MTLSize(width: rows, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        hal.w4a8Scratch?.invalidateQuantTag()
     }
 
     /// The norm family's contract: uint4 rows that rotate into the H_32
@@ -429,7 +448,7 @@ extension QWEngineDriver {
             && scratch.tileE != nil && scratch.tileR != nil
             && scratch.tileCount != nil && scratch.dnHi != nil
             && scratch.naxX16 != nil
-            && (scratch.gu16 != nil || QWGemm.supportsMoEGateUpNaxSwiglu(moe.gateUp))
+            && (scratch.gu16 != nil || QWGemm.supportsMoEGateUpNaxSwiglu(moe.gateUp, useNAX: hal.caps.isMetal4TensorCapable))
         guard hasGroupedNaxScratch else { return false }
         let H = geometry.hidden
         let ISh = geometry.sharedExpertIntermediate
@@ -471,6 +490,7 @@ extension QWEngineDriver {
                 threadsPerThreadgroup: MTLSize(width: hiddenU4, height: 1, depth: 1),
                 pipeline: pso
             )
+            hal.w4a8Scratch?.invalidateQuantTag()
             return
         }
         enc.dispatchCheckedThreadgroups(
@@ -478,6 +498,7 @@ extension QWEngineDriver {
             threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1),
             pipeline: pso
         )
+        hal.w4a8Scratch?.invalidateQuantTag()
     }
 
     /// Post-MLP layer boundary: fuses residual + next-layer norm except at inter-loop

@@ -38,6 +38,7 @@ extension QWServerSettings {
         out["gdnPrefill"] = .string(gdnPrefill)
         out["evictPrefillScratch"] = .string(evictPrefillScratch)
         out["lsaMode"] = .string(lsaMode)
+        out["mzfMode"] = .string(mzfMode)
         out["lsaBudget"] = .int(lsaBudget)
         out["lsaClusterBlock"] = .int(lsaClusterBlock)
         out["lsaSidecarPath"] = .string(lsaSidecarPath)
@@ -78,7 +79,7 @@ extension QWServerSettings {
         "mtpAdaptiveDepth", "mtpEntropyThreshold",
         "dflashDraftPackPath", "dflashSelectorTopK", "dsparkConfidenceSchedule",
         "gdnPrefill", "evictPrefillScratch", "prefillChunkSize", "maxConcurrentSessions",
-        "lsaMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse", "engineTuning"
+        "lsaMode", "mzfMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse", "engineTuning"
     ]
 
     /// Maps knob IDs from `QWKnobProfile` to `QWServerSettings` CodingKey names.
@@ -113,6 +114,7 @@ extension QWServerSettings {
             case "gdnPrefill": keys.insert("gdnPrefill")
             case "evictPrefillScratch": keys.insert("evictPrefillScratch")
             case "lsaMode": keys.insert("lsaMode")
+            case "mzfMode": keys.insert("mzfMode")
             case "lsaBudget": keys.insert("lsaBudget")
             case "lsaClusterBlock": keys.insert("lsaClusterBlock")
             case "lsaSidecarPath": keys.insert("lsaSidecarPath")
@@ -194,6 +196,7 @@ extension QWServerSettings {
         if let v = values["gdnPrefill"]?.stringValue { gdnPrefill = v }
         if let v = values["evictPrefillScratch"]?.stringValue { evictPrefillScratch = v }
         if let v = values["lsaMode"]?.stringValue { lsaMode = v }
+        if let v = values["mzfMode"]?.stringValue { mzfMode = v }
         if let v = values["lsaBudget"]?.intValue { lsaBudget = v }
         if let v = values["lsaClusterBlock"]?.intValue { lsaClusterBlock = v }
         if let v = values["lsaSidecarPath"]?.stringValue { lsaSidecarPath = v }
@@ -239,45 +242,33 @@ extension QWServerSettings {
     /// `generation_config.json`) with built-in engine defaults for everything outside
     /// the model config, while preserving host/network/system/alias settings.
     public mutating func applyModelConfigDefaults(packPath: String) {
-        let defaults = QWServerSettings()
         let expanded = packPath.trimmingCharacters(in: .whitespacesAndNewlines).expandingTildePath
         let assets = !expanded.isEmpty ? (try? QWModelRuntimeAssets.load(packPath: expanded)) : nil
+        applyLoadedModelConfigDefaults(assets: assets, expandedPackPath: expanded)
+    }
+
+    @inline(never)
+    private mutating func applyLoadedModelConfigDefaults(
+        assets: QWModelRuntimeAssets?,
+        expandedPackPath expanded: String
+    ) {
+        let defaults = QWServerSettings()
         let descriptor = assets?.descriptor
         let genDefaults = assets?.generationDefaults
-
-        speculativeParameters = QWSpeculativeParameters.topPerformanceDefaults(for: descriptor)
-        if let ds = descriptor?.dsparkConfig,
-           !expanded.isEmpty,
-           QWModelDescriptor.DSparkConfig.resolvePackURL(near: expanded) != nil,
-           descriptor?.supportsNativeMTP != true {
-            speculativeParameters = QWSpeculativeParameters(
-                enabled: true,
-                mtpDrafts: min(7, ds.maxDrafts),
-                mtpBackend: "dspark",
-                mtpRelaxedMargin: 0.0,
-                mtpDraftStrategy: "hybrid",
-                mtpQuadraticSeeding: false,
-                adaptiveDepth: false,
-                entropyThreshold: 0.7,
-                dsparkConfidenceSchedule: true
-            )
-        } else if let df = descriptor?.dflyConfig,
-                  !expanded.isEmpty,
-                  QWDFlyConfig.resolvePackURL(near: expanded) != nil,
-                  descriptor?.supportsNativeMTP != true {
-            let defaultDFlyDrafts = (descriptor?.numExperts ?? 0) >= 256 ? 3 : 7
-            speculativeParameters = QWSpeculativeParameters(
-                enabled: true,
-                mtpDrafts: min(defaultDFlyDrafts, df.maxDrafts),
-                mtpBackend: "dfly2",
-                mtpRelaxedMargin: 0.0,
-                mtpDraftStrategy: "hybrid",
-                mtpQuadraticSeeding: false,
-                adaptiveDepth: false,
-                entropyThreshold: 0.7,
-                dsparkConfidenceSchedule: false
-            )
-        }
+        let canonicalName = expanded.isEmpty
+            ? modelName
+            : QWModelRoot.canonicalModelName(for: URL(fileURLWithPath: expanded))
+        let resolvedDrafters = Self.scanDrafterModelsDirectory(in: resolvedModelsDirectoryURL.path)
+        let rec = Self.resolveRecommendedSpeculation(
+            for: descriptor,
+            packPath: expanded,
+            drafters: resolvedDrafters,
+            targetModelName: canonicalName,
+            preferExactBackend: false
+        )
+        speculativeParameters = rec.speculation
+        dflashDraftPackPath = rec.dflashPackPath ?? defaults.dflashDraftPackPath
+        dflashSelectorTopK = defaults.dflashSelectorTopK
         maxContext = descriptor?.maxPositionEmbeddings ?? defaults.maxContext
         kvMode = defaults.kvMode
         ropeScalingType = defaults.ropeScalingType
@@ -288,13 +279,14 @@ extension QWServerSettings {
         maxTokens = genDefaults?.maxNewTokens ?? defaults.maxTokens
         repetitionPenalty = genDefaults?.repetitionPenalty ?? defaults.repetitionPenalty
         seed = defaults.seed
-        enableThinking = defaults.enableThinking
+        enableThinking = assets?.chatTemplate.defaultsToThinking ?? defaults.enableThinking
         reasoningEffort = defaults.reasoningEffort
         systemPrompt = defaults.systemPrompt
         loadVision = defaults.loadVision
         gdnPrefill = defaults.gdnPrefill
         evictPrefillScratch = defaults.evictPrefillScratch
         lsaMode = defaults.lsaMode
+        mzfMode = defaults.mzfMode
         lsaBudget = defaults.lsaBudget
         lsaClusterBlock = defaults.lsaClusterBlock
         lsaSidecarPath = defaults.lsaSidecarPath

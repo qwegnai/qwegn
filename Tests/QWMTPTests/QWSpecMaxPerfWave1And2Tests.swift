@@ -45,8 +45,9 @@ final class QWSpecMaxPerfWave1And2Tests: XCTestCase {
         let geom = QWModelGeometry(descriptor: Self.makeMoETarget(vocab: 248_320, hidden: 2048))
         var policy = QWMoECostDraftPolicy(geometry: geom, draftOverheadBytes: 180_000_000.0)
         XCTAssertTrue(policy.isApplicable)
-        XCTAssertFalse(policy.shouldFuseFullWindow(maxDrafts: 7, contextPosition: 512))
-        XCTAssertFalse(policy.shouldFuseFullWindow(maxDrafts: 7, isStochastic: true, contextPosition: 512))
+        let kInit = policy.predictedOptimalDraftCount(maxDrafts: 7, minDrafts: 1, contextPosition: 512)
+        XCTAssertEqual(policy.shouldFuseAdaptiveSingleCB(maxDrafts: 7, contextPosition: 512), kInit <= 5)
+        XCTAssertEqual(policy.shouldFuseAdaptiveSingleCB(maxDrafts: 7, isStochastic: true, contextPosition: 512), kInit <= 5)
 
         let highProbs = [Float](repeating: 0.95, count: 7)
         for _ in 0..<6 {
@@ -54,16 +55,19 @@ final class QWSpecMaxPerfWave1And2Tests: XCTestCase {
         }
         XCTAssertGreaterThan(policy.emaStepSurvival, 0.90)
         XCTAssertGreaterThanOrEqual(policy.emaFullWindowRate, 0.72)
-        XCTAssertTrue(policy.shouldFuseFullWindow(maxDrafts: 7, contextPosition: 512, qsaPairwiseShared: true))
-        XCTAssertTrue(policy.shouldFuseFullWindow(maxDrafts: 7, isStochastic: true, contextPosition: 512, qsaPairwiseShared: true))
+        XCTAssertTrue(policy.shouldFuseAdaptiveSingleCB(maxDrafts: 7, contextPosition: 512, qsaPairwiseShared: true))
+        XCTAssertTrue(policy.shouldFuseAdaptiveSingleCB(maxDrafts: 7, isStochastic: true, contextPosition: 512, qsaPairwiseShared: true))
         let kHigh = policy.predictedOptimalDraftCount(maxDrafts: 7, minDrafts: 2, contextPosition: 512, qsaPairwiseShared: true)
         XCTAssertEqual(kHigh, 7, "High right-censored survival must predict full window 7")
 
         let lowProbs = [Float](repeating: 0.30, count: 7)
         policy.observe(draftProbs: lowProbs, verifiedDrafts: kHigh, accepted: 0)
-        XCTAssertFalse(
-            policy.shouldFuseFullWindow(maxDrafts: 7, contextPosition: 512, qsaPairwiseShared: true),
-            "A single low-confidence fork round must immediately exit greedy 1-CB full-window fusion"
+        XCTAssertLessThan(policy.emaFullWindowRate, 0.72)
+        let kAfterFork = policy.predictedOptimalDraftCount(maxDrafts: 7, minDrafts: 1, contextPosition: 512, qsaPairwiseShared: true)
+        XCTAssertEqual(
+            policy.shouldFuseAdaptiveSingleCB(maxDrafts: 7, contextPosition: 512, qsaPairwiseShared: true),
+            kAfterFork <= 5,
+            "Wide 1-CB fusion (kPred >= 6) must exit immediately when full-window rate drops below 0.72"
         )
         for _ in 0..<7 {
             policy.observe(draftProbs: lowProbs, verifiedDrafts: kHigh, accepted: 0)

@@ -1,0 +1,209 @@
+// qw_wide_residual_helpers.metalh — Reduction and float4-vectorized emit helpers for Wide Residual norms.
+#pragma once
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include "qw_dequant_fp.metalh"
+using namespace metal;
+
+METAL_FUNC float wr_reduce_sum(
+    float ss,
+    threadgroup float* sgPart,
+    uint sg,
+    uint lane
+) {
+    ss = simd_sum(ss);
+    if (lane == 0u) sgPart[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float v = simd_sum((lane < 8u) ? sgPart[lane] : 0.0f);
+        if (lane == 0u) sgPart[0] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sgPart[0];
+}
+
+METAL_FUNC float2 wr_dual_reduce_inv(
+    float ssA, float ssB, uint D, float epsA, float epsB,
+    threadgroup float* sgPart, uint sg, uint lane
+) {
+    ssA = simd_sum(ssA);
+    ssB = simd_sum(ssB);
+    if (lane == 0u) { sgPart[sg] = ssA; sgPart[8u + sg] = ssB; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float vA = simd_sum((lane < 8u) ? sgPart[lane] : 0.0f);
+        const float vB = simd_sum((lane < 8u) ? sgPart[8u + lane] : 0.0f);
+        if (lane == 0u) {
+            sgPart[0] = rsqrt(vA / float(D) + epsA);
+            sgPart[1] = rsqrt(vB / float(D) + epsB);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return float2(sgPart[0], sgPart[1]);
+}
+
+METAL_FUNC float wr_rmsnorm_mix_ss(
+    device const float* streamsT,
+    thread const float (&readW)[8],
+    uint D,
+    uint S,
+    uint tid,
+    threadgroup float* sgPart,
+    uint sg,
+    uint lane
+) {
+    float ss = 0.0f;
+    for (uint d = tid; d < D; d += 256u) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < S; ++s) acc = fma(readW[s], streamsT[(size_t)s * D + d], acc);
+        ss = fma(acc, acc, ss);
+    }
+    return wr_reduce_sum(ss, sgPart, sg, lane);
+}
+
+METAL_FUNC void wr_emit_mix4(
+    thread const float4 (&mix)[4],
+    device const bfloat* normW,
+    device half* outRotT,
+    device bfloat* outRawT,
+    uint D,
+    uint outFlags,
+    float invRms,
+    uint tid,
+    uint lane
+) {
+    const uint D4 = D >> 2u;
+    const uint kLim = (D4 + 255u) >> 8u;
+    device const bfloat4* nw4 = (device const bfloat4*)normW;
+    device half4* rot4 = (device half4*)outRotT;
+    device bfloat4* raw4 = (device bfloat4*)outRawT;
+    for (uint k = 0u; k < kLim; ++k) {
+        const uint d4 = k * 256u + tid;
+        const bool active = d4 < D4;
+        const float4 y = active ? (mix[k] * invRms * float4(nw4[d4])) : float4(0.0f);
+        if (active && (outFlags & 2u) != 0u) {
+            raw4[d4] = bfloat4(qwg_fp_bf16(y.x), qwg_fp_bf16(y.y), qwg_fp_bf16(y.z), qwg_fp_bf16(y.w));
+        }
+        if ((outFlags & 1u) != 0u) {
+            const float4 r = qwg_fwht32_8lane_f32(y, lane);
+            if (active) rot4[d4] = half4(r);
+        }
+    }
+}
+
+METAL_FUNC void wr_emit_mix16(
+    thread const float (&mix)[16],
+    device const bfloat* normW,
+    device half* outRotT,
+    device bfloat* outRawT,
+    uint D,
+    uint outFlags,
+    float invRms,
+    uint tid,
+    uint lane
+) {
+    for (uint k = 0u, d = tid; d < D; ++k, d += 256u) {
+        const float y = mix[k] * invRms * float(normW[d]);
+        if ((outFlags & 2u) != 0u) outRawT[d] = qwg_fp_bf16(y);
+        if ((outFlags & 1u) != 0u) outRotT[d] = half(qwg_fwht32_lane_f32(y, lane));
+    }
+}
+
+METAL_FUNC void wr_rmsnorm_emit(
+    device const float* streamsT,
+    thread const float (&readW)[8],
+    device const bfloat* normW,
+    device half* outRotT,
+    device bfloat* outRawT,
+    uint D,
+    uint S,
+    uint outFlags,
+    float invRms,
+    uint tid,
+    uint lane
+) {
+    for (uint d = tid; d < D; d += 256u) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < S; ++s) acc = fma(readW[s], streamsT[(size_t)s * D + d], acc);
+        const float y = acc * invRms * float(normW[d]);
+        if ((outFlags & 2u) != 0u) outRawT[d] = qwg_fp_bf16(y);
+        if ((outFlags & 1u) != 0u) outRotT[d] = half(qwg_fwht32_lane_f32(y, lane));
+    }
+}
+
+METAL_FUNC void wr_read_emit_single(
+    device const float* sT,
+    thread const float (&rw)[8],
+    device const bfloat* normW,
+    device half* outRotT,
+    device bfloat* outRawT,
+    uint D,
+    uint S,
+    uint outFlags,
+    float eps,
+    threadgroup float* sgPart,
+    uint tid,
+    uint sg,
+    uint lane
+) {
+    if (D <= 4096u && (D & 31u) == 0u) {
+        const uint D4 = D >> 2u;
+        const uint kLim = (D4 + 255u) >> 8u;
+        device const float4* s4 = (device const float4*)sT;
+        float4 mix[4];
+        float ss = 0.0f;
+        for (uint k = 0u; k < kLim; ++k) {
+            const uint d4 = k * 256u + tid;
+            float4 acc = float4(0.0f);
+            if (d4 < D4) {
+                for (uint s = 0u; s < S; ++s) acc = fma(rw[s], s4[(size_t)s * D4 + d4], acc);
+                ss += dot(acc, acc);
+            }
+            mix[k] = acc;
+        }
+        const float invRms = rsqrt(wr_reduce_sum(ss, sgPart, sg, lane) / float(D) + eps);
+        wr_emit_mix4(mix, normW, outRotT, outRawT, D, outFlags, invRms, tid, lane);
+        return;
+    }
+    if (D <= 4096u) {
+        float mix[16];
+        float ss = 0.0f;
+        for (uint k = 0u, d = tid; d < D; ++k, d += 256u) {
+            float acc = 0.0f;
+            for (uint s = 0u; s < S; ++s) acc = fma(rw[s], sT[(size_t)s * D + d], acc);
+            mix[k] = acc;
+            ss = fma(acc, acc, ss);
+        }
+        const float invRms = rsqrt(wr_reduce_sum(ss, sgPart, sg, lane) / float(D) + eps);
+        wr_emit_mix16(mix, normW, outRotT, outRawT, D, outFlags, invRms, tid, lane);
+        return;
+    }
+    const float ss = wr_rmsnorm_mix_ss(sT, rw, D, S, tid, sgPart, sg, lane);
+    const float invRms = rsqrt(ss / float(D) + eps);
+    wr_rmsnorm_emit(sT, rw, normW, outRotT, outRawT, D, S, outFlags, invRms, tid, lane);
+}
+
+METAL_FUNC void wr_dual_emit_fallback(
+    device const float* sT,
+    thread const float (&rwA)[8], thread const float (&rwB)[8],
+    device const bfloat* normWA, device const bfloat* normWB,
+    device half* outRotA, device bfloat* outRawA,
+    device half* outRotB, device bfloat* outRawB,
+    uint D, uint S, uint flagsA, uint flagsB,
+    float2 inv, uint tid, uint lane
+) {
+    for (uint d = tid; d < D; d += 256u) {
+        float accA = 0.0f, accB = 0.0f;
+        for (uint s = 0u; s < S; ++s) {
+            const float sv = sT[(size_t)s * D + d];
+            accA = fma(rwA[s], sv, accA);
+            accB = fma(rwB[s], sv, accB);
+        }
+        const float yA = accA * inv.x * float(normWA[d]);
+        const float yB = accB * inv.y * float(normWB[d]);
+        if ((flagsA & 2u) != 0u) outRawA[d] = qwg_fp_bf16(yA);
+        if ((flagsA & 1u) != 0u) outRotA[d] = half(qwg_fwht32_lane_f32(yA, lane));
+        if ((flagsB & 2u) != 0u) outRawB[d] = qwg_fp_bf16(yB);
+        if ((flagsB & 1u) != 0u) outRotB[d] = half(qwg_fwht32_lane_f32(yB, lane));
+    }
+}

@@ -6,6 +6,7 @@ import Metal
 import os
 import QWCore
 import QWHAL
+import QWAttn
 import QWHead
 import QWGDN
 import QWKV
@@ -137,7 +138,7 @@ extension QWEngineDriver {
         requestedSessions: Int? = nil
     ) -> (weights: Int, scratch: Int) {
         guard isDFlash, mtpDrafts > 0 else { return (0, 0) }
-        let slots = min(4, gdnSlotCount(physicalMemoryBytes: physicalMemoryBytes, requestedSessions: requestedSessions))
+        let slots = dflashSlotCount(physicalMemoryBytes: physicalMemoryBytes, requestedSessions: requestedSessions)
         if isDFlyBackend {
             let resolvedURL: URL? = {
                 if let p = draftPackPath, !p.isEmpty { return URL(fileURLWithPath: p) }
@@ -215,14 +216,18 @@ extension QWEngineDriver {
         mtpDrafts: Int, mtpWeightDrafts: Int, kvMode: QWKVMode,
         allowExpertReduction: Bool = true,
         requestedSessions: Int? = nil,
-        pack: QWQuant.Pack? = nil
+        pack: QWQuant.Pack? = nil,
+        lsaConfig: QWLSAConfig = QWLSAConfig(),
+        mzfMode: QWMZFMode = .auto,
+        subSampledBudget: Bool = false
     ) throws -> (geometry: QWModelGeometry, prefillChunkSize: Int) {
         try QWScratchArenaBuilder.planResidencyAndChunk(
             raw: raw, cfg: cfg, hal: hal, format: format, tuning: tuning,
             osReserveGiB: osReserveGiB, prefillChunkSize: prefillChunkSize, maxTokens: maxTokens,
             ropeRows: ropeRows, mtpDrafts: mtpDrafts, mtpWeightDrafts: mtpWeightDrafts,
             kvMode: kvMode, allowExpertReduction: allowExpertReduction,
-            requestedSessions: requestedSessions, pack: pack)
+            requestedSessions: requestedSessions, pack: pack,
+            lsaConfig: lsaConfig, mzfMode: mzfMode, subSampledBudget: subSampledBudget)
     }
 
     /// Predicts the GPU memory footprint (weights, KV cache, activations/GDN scratch) and
@@ -236,13 +241,17 @@ extension QWEngineDriver {
         mtpBackend: String = "variational",
         prefillChunkSize: Int = QWPrefillLimits.chunkRows,
         tuning: QWEngineTuning = .default,
-        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes()
+        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes(),
+        lsaConfig: QWLSAConfig = QWLSAConfig(),
+        mzfMode: QWMZFMode = .auto,
+        dflashPackPath: String? = nil
     ) -> QWContextMemoryEstimate {
         QWModuleRegistry.estimateContextMemory(
             descriptor: descriptor, packPath: packPath, contextTokens: contextTokens,
             kvMode: kvMode, mtpDrafts: mtpDrafts, mtpBackend: mtpBackend,
             prefillChunkSize: prefillChunkSize, tuning: tuning,
-            physicalMemoryBytes: physicalMemoryBytes
+            physicalMemoryBytes: physicalMemoryBytes, lsaConfig: lsaConfig, mzfMode: mzfMode,
+            dflashPackPath: dflashPackPath
         )
     }
 
@@ -270,6 +279,84 @@ extension QWEngineDriver {
         return max(1, min(cap, req))
     }
 
+    /// Concurrent DFlash/DSpine drafter slots sized to host RAM (up to 8 on >=32 GiB, 4 on tighter hosts).
+    static func dflashSlotCount(
+        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes(),
+        requestedSessions: Int? = nil
+    ) -> Int {
+        let gdnSlots = gdnSlotCount(physicalMemoryBytes: physicalMemoryBytes, requestedSessions: requestedSessions)
+        let phys = physicalMemoryBytes ?? 0
+        let cap = (phys == 0 || phys >= (32 << 30)) ? 8 : 4
+        return max(1, min(cap, gdnSlots))
+    }
+
+    /// Live Metal host MZF hardware capability flags for admission planners (`qwg plan`).
+    public static var currentHostMZFHardwareCaps: (isMetal4TensorCapable: Bool, supportsSimdgroupMMA: Bool) {
+        let caps = QWDeviceCaps.current
+        return (caps?.isMetal4TensorCapable == true, caps?.supportsSimdgroupMMA == true)
+    }
+
+    static func resolveStartupResidencyWithM1M4Promotion(
+        packPath: String, rawGeometry: QWModelGeometry, cfg: StartupConfig, hal: QWHal,
+        format: QWWeightFormat, tuning: QWEngineTuning, osReserveGiB: Double?,
+        prefillChunkSize: Int, maxTokens: Int, ropeRows: Int, mtpDrafts: Int, mtpWeightDrafts: Int,
+        kvMode: QWKVMode, allowExpertReduction: Bool, requestedSessions: Int?, pack: QWQuant.Pack?,
+        lsaConfig: QWLSAConfig, mzfMode: QWMZFMode, subSampledBudget: Bool
+    ) throws -> (geometry: QWModelGeometry, prefillChunkSize: Int, effectiveLSAConfig: QWLSAConfig) {
+        let (geometry, plannedChunk) = try planResidencyAndChunk(
+            raw: rawGeometry, cfg: cfg, hal: hal, format: format, tuning: tuning,
+            osReserveGiB: osReserveGiB, prefillChunkSize: prefillChunkSize, maxTokens: maxTokens,
+            ropeRows: ropeRows, mtpDrafts: mtpDrafts, mtpWeightDrafts: mtpWeightDrafts, kvMode: kvMode,
+            allowExpertReduction: allowExpertReduction, requestedSessions: requestedSessions, pack: pack,
+            lsaConfig: lsaConfig, mzfMode: mzfMode, subSampledBudget: subSampledBudget)
+        guard !hal.caps.isMetal4TensorCapable, hal.caps.supportsSimdgroupMMA,
+              !mzfMode.isExplicitOverride,
+              QWMZFPolicy.capabilities(
+                  descriptor: rawGeometry.descriptor, isMetal4TensorCapable: false,
+                  supportsSimdgroupMMA: true, m1m4UMAPromote: true,
+                  lsaConfig: lsaConfig, maxContext: maxTokens
+              ).supportsPolar else {
+            return (geometry, plannedChunk, lsaConfig)
+        }
+        let steppedDown = geometry.effectiveResidentExperts < rawGeometry.effectiveResidentExperts
+        let requestedChunk = max(32, min(QWPrefillLimits.maxRows, (prefillChunkSize / 32) * 32))
+        let shrunkChunk = plannedChunk < requestedChunk
+        var effectiveTuning = tuning
+        if let osReserveGiB { effectiveTuning.osReserveGiB = osReserveGiB }
+        let estOff = estimateDriverContextMemory(
+            descriptor: rawGeometry.descriptor, packPath: packPath, contextTokens: maxTokens,
+            kvMode: kvMode, mtpDrafts: mtpDrafts, mtpBackend: cfg.mtpBackend.rawValue,
+            prefillChunkSize: plannedChunk, tuning: effectiveTuning,
+            physicalMemoryBytes: QWAdmission.physicalMemoryBytes(),
+            lsaConfig: lsaConfig, mzfMode: .off, halCaps: hal.caps)
+        let arenaCap = max(0, hal.caps.maxWorkingSetBytes - (64 << 20))
+        let isMoE = rawGeometry.numExperts > 0
+        let defaultNonMoEReserveGiB = Double(QWCapacityBudget.defaultOSReserveBytes(
+            physicalBytes: QWAdmission.physicalMemoryBytes()
+        )) / Double(1 << 30)
+        let effectiveReserveGiB = isMoE
+            ? effectiveOSReserveGiB(policy: tuning.memoryPolicy, explicitReserveGiB: osReserveGiB)
+            : (osReserveGiB ?? defaultNonMoEReserveGiB)
+        let liveAvailBytes = residencyBudgetBytes(
+            policy: tuning.memoryPolicy, osReserveGiB: effectiveReserveGiB, arenaCap: arenaCap)
+        let exceedsLiveBudget = liveAvailBytes > 0 && estOff.requiredBytes > liveAvailBytes
+        let offConstrained = steppedDown || shrunkChunk || !estOff.fits || exceedsLiveBudget
+        guard offConstrained else { return (geometry, plannedChunk, lsaConfig) }
+        var polarLSA = lsaConfig
+        polarLSA.mzfMode = .polarNAX
+        let (polarGeo, polarChunk) = try planResidencyAndChunk(
+            raw: rawGeometry, cfg: cfg, hal: hal, format: format, tuning: tuning,
+            osReserveGiB: osReserveGiB, prefillChunkSize: prefillChunkSize, maxTokens: maxTokens,
+            ropeRows: ropeRows, mtpDrafts: mtpDrafts, mtpWeightDrafts: mtpWeightDrafts, kvMode: kvMode,
+            allowExpertReduction: allowExpertReduction, requestedSessions: requestedSessions, pack: pack,
+            lsaConfig: polarLSA, mzfMode: .polarNAX, subSampledBudget: subSampledBudget)
+        if polarGeo.effectiveResidentExperts > geometry.effectiveResidentExperts
+            || polarChunk > plannedChunk || !estOff.fits || exceedsLiveBudget {
+            return (polarGeo, polarChunk, polarLSA)
+        }
+        return (geometry, plannedChunk, lsaConfig)
+    }
+
     static func estimateDriverContextMemory(
         descriptor: QWModelDescriptor,
         packPath: String? = nil,
@@ -279,30 +366,117 @@ extension QWEngineDriver {
         mtpBackend: String = "variational",
         prefillChunkSize: Int = QWPrefillLimits.chunkRows,
         tuning: QWEngineTuning = .default,
-        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes()
+        physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes(),
+        lsaConfig: QWLSAConfig = QWLSAConfig(),
+        mzfMode: QWMZFMode = .auto,
+        dflashPackPath: String? = nil,
+        halCaps: QWDeviceCaps? = nil
     ) -> QWContextMemoryEstimate {
-        if case .recurrentLoop(_, let ink) = descriptor.executionTopology, ink != nil {
-            return QWInkling2Runtime.estimateContextMemory(
+        let caps = halCaps ?? QWDeviceCaps.current
+        let baseEst: QWContextMemoryEstimate
+        if descriptor.wideResidualConfig != nil {
+            baseEst = estimateWideResidualContextMemory(
                 descriptor: descriptor, packPath: packPath, contextTokens: contextTokens,
                 kvMode: kvMode, mtpDrafts: mtpDrafts, prefillChunkSize: prefillChunkSize,
+                tuning: tuning, physicalMemoryBytes: physicalMemoryBytes, mzfMode: mzfMode, halCaps: halCaps)
+        } else if case .recurrentLoop(_, let ink) = descriptor.executionTopology, ink != nil {
+            baseEst = QWInkling2Runtime.estimateContextMemory(
+                descriptor: descriptor, packPath: packPath, contextTokens: contextTokens,
+                kvMode: kvMode, mtpDrafts: mtpDrafts, prefillChunkSize: prefillChunkSize,
+                lsaConfig: lsaConfig, mzfMode: mzfMode, halCaps: halCaps,
                 tuning: tuning, physicalMemoryBytes: physicalMemoryBytes)
-        }
-        if (descriptor.hcCount ?? 0) > 1 {
-            return estimateHyperStreamContextMemory(
+        } else if (descriptor.hcCount ?? 0) > 1 {
+            baseEst = estimateHyperStreamContextMemory(
                 descriptor: descriptor, packPath: packPath, contextTokens: contextTokens,
                 kvMode: kvMode, mtpDrafts: mtpDrafts, mtpBackend: mtpBackend,
                 prefillChunkSize: prefillChunkSize, tuning: tuning,
-                physicalMemoryBytes: physicalMemoryBytes)
+                physicalMemoryBytes: physicalMemoryBytes, mzfMode: mzfMode,
+                dflashPackPath: dflashPackPath, halCaps: halCaps)
+        } else {
+            baseEst = QWScratchArenaBuilder.estimateDriverContextMemory(
+                descriptor: descriptor, packPath: packPath, contextTokens: contextTokens,
+                kvMode: kvMode, mtpDrafts: mtpDrafts, mtpBackend: mtpBackend,
+                prefillChunkSize: prefillChunkSize, tuning: tuning,
+                physicalMemoryBytes: physicalMemoryBytes, lsaConfig: lsaConfig, mzfMode: mzfMode,
+                dflashPackPath: dflashPackPath, halCaps: halCaps,
+                resolveFormat: { path, desc, rawGeo, weightDrafts in
+                    resolvePackFormatForEstimate(
+                        packPath: path, descriptor: desc, rawGeometry: rawGeo, mtpWeightDrafts: weightDrafts)
+                })
         }
-        return QWScratchArenaBuilder.estimateDriverContextMemory(
-            descriptor: descriptor, packPath: packPath, contextTokens: contextTokens,
-            kvMode: kvMode, mtpDrafts: mtpDrafts, mtpBackend: mtpBackend,
-            prefillChunkSize: prefillChunkSize, tuning: tuning,
-            physicalMemoryBytes: physicalMemoryBytes,
-            resolveFormat: { path, desc, rawGeo, weightDrafts in
-                resolvePackFormatForEstimate(
-                    packPath: path, descriptor: desc, rawGeometry: rawGeo, mtpWeightDrafts: weightDrafts)
-            })
+        if !baseEst.fits,
+           caps?.isMetal4TensorCapable != true,
+           caps?.supportsSimdgroupMMA == true,
+           !mzfMode.isExplicitOverride,
+           !lsaConfig.mzfMode.isExplicitOverride,
+           QWMZFPolicy.capabilities(
+               descriptor: descriptor, isMetal4TensorCapable: false,
+               supportsSimdgroupMMA: true, m1m4UMAPromote: true,
+               lsaConfig: lsaConfig, maxContext: contextTokens
+           ).supportsPolar {
+            var polarLSA = lsaConfig
+            polarLSA.mzfMode = .polarNAX
+            let polarEst = estimateDriverContextMemory(
+                descriptor: descriptor, packPath: packPath, contextTokens: contextTokens,
+                kvMode: kvMode, mtpDrafts: mtpDrafts, mtpBackend: mtpBackend,
+                prefillChunkSize: prefillChunkSize, tuning: tuning,
+                physicalMemoryBytes: physicalMemoryBytes, lsaConfig: polarLSA,
+                mzfMode: .polarNAX, dflashPackPath: dflashPackPath, halCaps: halCaps)
+            if polarEst.requiredBytes < baseEst.requiredBytes {
+                return polarEst
+            }
+        }
+        return baseEst
+    }
+
+    private static func estimateWideResidualContextMemory(
+        descriptor: QWModelDescriptor, packPath: String?, contextTokens: Int,
+        kvMode: QWKVMode, mtpDrafts: Int, prefillChunkSize: Int,
+        tuning: QWEngineTuning, physicalMemoryBytes: Int?, mzfMode: QWMZFMode,
+        halCaps: QWDeviceCaps? = nil
+    ) -> QWContextMemoryEstimate {
+        let clampedContext = max(64, min(QWKVCache.hardMaxTokensPerSeq, contextTokens))
+        let baseWeights: Int = {
+            if let packPath {
+                let loc = try? QWModelLocation(url: URL(fileURLWithPath: packPath.expandingTildePath))
+                if let url = loc?.weights,
+                   let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                   let sz = attrs[.size] as? Int, sz > 0 {
+                    return sz
+                }
+            }
+            return (try? QWAdmissionPlan.modelResidentBytes(descriptor: descriptor)) ?? 0
+        }()
+        let reserveGiB = tuning.osReserveGiB ?? (Double(QWCapacityBudget.defaultOSReserveBytes(
+            physicalBytes: physicalMemoryBytes
+        )) / Double(1 << 30))
+        let availBytes = max(0, (physicalMemoryBytes ?? 0) - max(0, Int((reserveGiB * Double(1 << 30)).rounded())))
+        let hasMTP = descriptor.mtpLayers > 0 && mtpDrafts > 0
+        let rawKV = switch kvMode { case .f16: "f16"; case .q8: "q8"; case .q4: "q4" }
+        let caps = halCaps ?? QWDeviceCaps.current
+        guard let sizing = try? QWWideResidualRuntime.computeAdmissionSizing(
+            descriptor: descriptor, baseModelBytes: baseWeights, rawKVMode: rawKV,
+            requestedTokens: clampedContext, prefillChunkSize: prefillChunkSize,
+            hasMTP: hasMTP, mtpDrafts: mtpDrafts,
+            availableBytes: availBytes > 0 ? availBytes : Int.max / 4, mzfMode: mzfMode,
+            isMetal4TensorCapable: caps?.isMetal4TensorCapable == true,
+            supportsSimdgroupMMA: caps?.supportsSimdgroupMMA == true
+        ) else {
+            return QWContextMemoryEstimate(
+                contextTokens: clampedContext, weightsBytes: baseWeights, kvBytes: 0,
+                scratchAndStateBytes: 0, requiredBytes: baseWeights,
+                availableBytes: availBytes, maxFittingContext: 0, fits: false)
+        }
+        let kvBytes = clampedContext * sizing.perTokBytes
+        let fixedBytes = sizing.weightsEst + sizing.fixedScratchEst
+        let requiredBytes = fixedBytes + kvBytes
+        let maxFitting = availBytes > fixedBytes
+            ? min(QWKVCache.hardMaxTokensPerSeq, (availBytes - fixedBytes) / max(1, sizing.perTokBytes)) : 0
+        return QWContextMemoryEstimate(
+            contextTokens: clampedContext, weightsBytes: sizing.weightsEst, kvBytes: kvBytes,
+            scratchAndStateBytes: sizing.fixedScratchEst, requiredBytes: requiredBytes,
+            availableBytes: availBytes, maxFittingContext: maxFitting,
+            fits: availBytes == 0 || requiredBytes <= availBytes)
     }
 
     private static func estimateHyperStreamContextMemory(
@@ -314,7 +488,10 @@ extension QWEngineDriver {
         mtpBackend: String,
         prefillChunkSize: Int,
         tuning: QWEngineTuning,
-        physicalMemoryBytes: Int?
+        physicalMemoryBytes: Int?,
+        mzfMode: QWMZFMode = .auto,
+        dflashPackPath: String? = nil,
+        halCaps: QWDeviceCaps? = QWDeviceCaps.current
     ) -> QWContextMemoryEstimate {
         let clampedContext = max(64, min(QWKVCache.hardMaxTokensPerSeq, contextTokens))
         let isDFlash = mtpDrafts > 0 && QWDFlashFootprint.isDFlashName(mtpBackend)
@@ -327,7 +504,25 @@ extension QWEngineDriver {
         }
         let idxDim = descriptor.indexerHeadDim ?? 0
         let compress = max(1, descriptor.indexerCompressRatio ?? 4)
-        let idxPerLayer = idxDim > 0 ? (idxDim * 2 + (idxDim * 2) / compress) : 0
+        let caps = halCaps ?? QWDeviceCaps.current
+        let effMZF = QWQSACacheState.effectiveRuntimeMZFMode(
+            descriptor: descriptor,
+            isMetal4TensorCapable: caps?.isMetal4TensorCapable == true,
+            supportsSimdgroupMMA: caps?.supportsSimdgroupMMA == true,
+            explicit: mzfMode.isExplicitOverride ? mzfMode : nil
+        )
+        let idxPerLayer: Int
+        if idxDim <= 0 {
+            idxPerLayer = 0
+        } else if effMZF.usesPolarSidecars {
+            let polarPoolBytes = idxDim / 2 + 2
+            let fmsaPerTok = effMZF.usesFMSA2
+                ? ((descriptor.kvHeads * QWQSACacheState.mzfHeadMultipoleBytes + 255) / 256)
+                : 0
+            idxPerLayer = (polarPoolBytes + compress - 1) / compress + fmsaPerTok
+        } else {
+            idxPerLayer = idxDim * 2 + (idxDim * 2) / compress
+        }
         let rawPerTokBytes = qsaLayers * (kvPerLayer + idxPerLayer) + descriptor.rotaryDims * 8
         let perTokBytes = QWDFlashFootprint.adjustedPerTokenKVBytes(rawPerTokBytes, usesDFlash: isDFlash)
 
@@ -359,8 +554,12 @@ extension QWEngineDriver {
         let onDisk = QWResidencyAdmission.hyperStreamOnDiskFootprint(
             packPath: packPath, minWeightsBytes: minWeights, streamNgrams: tuning.streamNgrams
         )
+        let dflashSlots = QWHyperStreamRuntime.hyperStreamDFlashSlotCount(
+            isColdStreaming: tuning.residentExpertsPerLayer != nil,
+            physicalMemoryBytes: physicalMemoryBytes)
         let dflashDelta = QWDFlashFootprint.estimateFootprint(
-            targetDescriptor: descriptor, targetPackPath: packPath, dflashPackPath: nil, isDFlash: isDFlash)
+            targetDescriptor: descriptor, targetPackPath: packPath, dflashPackPath: dflashPackPath,
+            isDFlash: isDFlash, sessionSlotCount: dflashSlots)
         let rawWeightsBytes = max(512 << 20, onDisk.weightsBytes - dflashDelta.nativeMTPWeightBytes + dflashDelta.dflashWeightBytes)
 
         let alignedCap = QWCapacityPlan.steppedCapacity(clampedContext)
@@ -382,13 +581,15 @@ extension QWEngineDriver {
         let fixedScratch = QWHyperStreamRuntime.fixedRuntimeScratchBytes(
             descriptor: descriptor, hasMTP: hasNativeMTP, hasDFlash: isDFlash,
             dflashScratchBytes: dflashDelta.dflashScratchBytes, capacity: alignedCap,
-            maxSlots: willStream ? 1 : 4, hasVerifyStack: isDFlash || hasNativeMTP)
+            maxSlots: willStream ? 1 : 4, hasVerifyStack: isDFlash || hasNativeMTP,
+            mzfMode: effMZF)
         let prefillRows = willStream ? min(max(256, prefillChunkSize), 512) : min(max(256, prefillChunkSize), 1024)
         let prefillScratch = QWHyperStreamRuntime.prefillActivationBytes(
             descriptor: descriptor, maxRows: prefillRows, capacity: alignedCap)
         let lsaClusterBytes = idxDim > 0 ? (qsaLayers * max(1, (alignedCap + 2047) / 2048) * 64 * idxDim * 2) : 0
         let scratchBytes = fixedScratch + (willStream ? 0 : prefillScratch) + lsaClusterBytes
         let weightsBytes: Int
+        let effResidentExperts: Int?
         if willStream {
             let pleOverhead = descriptor.pleModuleIndices.isEmpty ? 0 : QWHyperStreamRuntime.ngramRowCacheBytes
             let isTightHost = (physicalMemoryBytes ?? 0) > 0 && (physicalMemoryBytes ?? 0) <= (24 << 30)
@@ -405,8 +606,10 @@ extension QWEngineDriver {
                 minKVBytes: alignedCap * perTokBytes,
                 safetyMarginBytes: isTightHost ? (1536 << 20) : (256 << 20))
             weightsBytes = plan.effectiveWeightsBytes + pleOverhead
+            effResidentExperts = plan.residentExperts
         } else {
             weightsBytes = rawWeightsBytes + onDisk.pleBytes
+            effResidentExperts = moeCount > 0 ? moeCount : nil
         }
 
         let fixedBytes = weightsBytes + scratchBytes
@@ -425,7 +628,8 @@ extension QWEngineDriver {
             contextTokens: clampedContext, weightsBytes: weightsBytes, kvBytes: kvBytes,
             scratchAndStateBytes: scratchBytes, requiredBytes: requiredBytes,
             availableBytes: availBytes, maxFittingContext: maxFitting,
-            fits: availBytes == 0 || requiredBytes <= availBytes)
+            fits: availBytes == 0 || requiredBytes <= availBytes,
+            residentExpertsPerLayer: effResidentExperts)
     }
 
     private static func resolvePackFormatForEstimate(

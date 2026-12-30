@@ -155,6 +155,13 @@ public enum QWModelCatalog {
                     decisionArchetype: "optionMarkers+CoreAI"
                 )
             }
+            if root.kind == nil && root.firstIncompletePartFile() != nil {
+                return QWModelCatalogEntry(
+                    name: name, path: path, modelType: nil, family: nil,
+                    nativeWindow: nil,
+                    reason: "Incomplete weight download (.part file present); run qwg pull to resume"
+                )
+            }
             return QWModelCatalogEntry(name: name, path: path, modelType: nil, family: nil,
                                        nativeWindow: nil, reason: "no config.json")
         }
@@ -175,6 +182,18 @@ public enum QWModelCatalog {
                 return QWModelCatalogEntry(name: name, path: path, modelType: desc.modelType,
                                            family: desc.family, nativeWindow: resolvedWindow,
                                            reason: "model_type '\(desc.modelType)' is not officially supported yet",
+                                           capabilities: desc.capabilities,
+                                           maxSpeculativeDrafts: desc.maxSpeculativeDrafts,
+                                           hasLSASidecar: sidecarURL != nil,
+                                           lsaSidecarPath: sidecarURL?.path,
+                                           isDecisionCapable: isDecision,
+                                           isCoreAIBundle: isCoreAI,
+                                           decisionArchetype: archetype)
+            }
+            if root.kind == nil && root.firstIncompletePartFile() != nil {
+                return QWModelCatalogEntry(name: name, path: path, modelType: desc.modelType,
+                                           family: desc.family, nativeWindow: resolvedWindow,
+                                           reason: "Incomplete weight download (.part file present); run qwg pull to resume",
                                            capabilities: desc.capabilities,
                                            maxSpeculativeDrafts: desc.maxSpeculativeDrafts,
                                            hasLSASidecar: sidecarURL != nil,

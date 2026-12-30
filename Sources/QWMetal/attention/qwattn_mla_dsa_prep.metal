@@ -4,6 +4,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup>
 #include "../include/qw_mla_dequant.metalh"
+#include "../include/qw_mla_mzf.metalh"
 #include "../include/qw_fastmath_safe.metalh"
 #include "../include/qw_geometry_constants.metalh"
 using namespace metal;
@@ -407,12 +408,13 @@ kernel void qwg_mla_dsa_latent_prep(
     const uint halfRope = p.ropeDim >> 1u;
     const bool interleaveRope = (p.ropeFlags & 1u) != 0u;
     const bool hasMRoPE = (p.ropeFlags & 2u) != 0u;
+    const bool stageLocal = (p.ropeFlags & 32u) != 0u;
     for (uint pairIdx = tid; pairIdx < halfRope; pairIdx += 256u) {
         const uint ax = hasMRoPE ? ropeAxisMap[pairIdx] : 0u;
         const float rotPos = hasMRoPE ? float(mropePos[(size_t)ax * p.T + t]) : float(pos);
         const float ang = rotPos * invFreq[pairIdx];
         const float c = cos(ang) * p.mscale, s = sin(ang) * p.mscale;
-        const uint kpIdx = (p.kPeRingMask != 0u) ? (pos & p.kPeRingMask) : pos;
+        const uint kpIdx = stageLocal ? t : ((p.kPeRingMask != 0u) ? (pos & p.kPeRingMask) : pos);
         device half* dstPe = kPeCache + (size_t)kpIdx * p.ropeDim;
         if (interleaveRope) {
             const float even = float(kPeRaw[2u * pairIdx]), odd = float(kPeRaw[2u * pairIdx + 1u]);
@@ -487,7 +489,8 @@ kernel void qwg_mla_dsa_latent_prep(
         if (sg == 0u && p.idxDim == 128u) {
             float4 kv4 = float4(*(threadgroup const half4*)(shX + lane * 4u));
             if (p.useHadamard != 0u) kv4 = qw_mla_fwht128_ortho(kv4, lane);
-            *(device half4*)(pooledKeys + (size_t)pos * 128u + lane * 4u) = half4(kv4);
+            const uint idxDst = stageLocal ? t : pos;
+            *(device half4*)(pooledKeys + (size_t)idxDst * 128u + lane * 4u) = half4(kv4);
         }
     }
 }
@@ -640,6 +643,32 @@ kernel void qwg_mla_compress_keys_gated_f32(
         const float o = shOut[ropeStart + 2u * pairIdx + 1u];
         outV = ((rel & 1u) == 0u) ? (e * c - o * s) : (o * c + e * s);
     }
-    pooledKeys[(size_t)g * p.idxDim + d] = half(outV);
+    if (p.polarRmsByteOff != 0u && p.idxDim == 128u) {
+        shOut[d] = outV;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float4 v = float4(
+                shOut[lane * 4u + 0u], shOut[lane * 4u + 1u],
+                shOut[lane * 4u + 2u], shOut[lane * 4u + 3u]
+            );
+            v = qw_mla_fwht128_ortho(v, lane);
+            const float sq = simd_sum(dot(v, v));
+            const float cleanSq = qw_is_finite_bits(sq) ? max(0.0f, sq) : 0.0f;
+            const half rmsH = half(max(sqrt(cleanSq * 0.0078125f), 6.103515625e-5f));
+            const float invRms = 1.0f / float(rmsH);
+            const uint q0 = qw_mla_mzf_quant_lm4(qw_is_finite_bits(v.x) ? (v.x * invRms) : 0.0f);
+            const uint q1 = qw_mla_mzf_quant_lm4(qw_is_finite_bits(v.y) ? (v.y * invRms) : 0.0f);
+            const uint q2 = qw_mla_mzf_quant_lm4(qw_is_finite_bits(v.z) ? (v.z * invRms) : 0.0f);
+            const uint q3 = qw_mla_mzf_quant_lm4(qw_is_finite_bits(v.w) ? (v.w * invRms) : 0.0f);
+            const ushort packed2 = ushort((q0 | (q1 << 4u)) | ((q2 | (q3 << 4u)) << 8u));
+            device uchar* dstBase = (device uchar*)pooledKeys;
+            *((device ushort*)(dstBase + (size_t)g * 64ul) + lane) = packed2;
+            if (lane == 0u) {
+                *((device half*)(dstBase + p.polarRmsByteOff) + g) = rmsH;
+            }
+        }
+    } else {
+        pooledKeys[(size_t)g * p.idxDim + d] = half(outV);
+    }
     (void)halfRope;
 }

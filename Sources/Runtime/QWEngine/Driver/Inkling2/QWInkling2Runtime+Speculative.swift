@@ -2,7 +2,9 @@
 import Foundation
 import Metal
 import QWCore
+import QWGEMM
 import QWHead
+import QWMTP
 
 extension QWInkling2Runtime {
     struct SpeculativeStats {
@@ -26,6 +28,110 @@ extension QWInkling2Runtime {
                 stepTokenCounts: stepTokenCounts
             )
         }
+    }
+
+    struct Ink2DSparkAdaptivePolicy: Sendable {
+        static let cooldownStepsDefault = 16
+        var costPolicy: QWMoECostDraftPolicy
+        var consecutiveZeroPredictions: Int = 0
+        var cooldownStepsRemaining: Int = 0
+        var lastRoundWasReprobe: Bool = false
+
+        init(costPolicy: QWMoECostDraftPolicy) {
+            self.costPolicy = costPolicy
+        }
+
+        var isCoolingDown: Bool { cooldownStepsRemaining > 0 }
+
+        func nextDraftCount(maxDrafts: Int) -> Int {
+            guard maxDrafts > 0 else { return 0 }
+            guard costPolicy.isApplicable else { return maxDrafts }
+            if cooldownStepsRemaining > 0 { return 0 }
+            let pred = costPolicy.predictedOptimalDraftCount(maxDrafts: maxDrafts, minDrafts: 0)
+            if pred == 0 {
+                return lastRoundWasReprobe ? min(3, maxDrafts) : min(2, maxDrafts)
+            }
+            return pred
+        }
+
+        mutating func observeRound(verifiedDrafts: Int, accepted: Int, maxDrafts: Int) {
+            guard verifiedDrafts > 0, costPolicy.isApplicable else { return }
+            costPolicy.observe(draftProbs: [], verifiedDrafts: verifiedDrafts, accepted: accepted)
+            let pred = costPolicy.predictedOptimalDraftCount(maxDrafts: maxDrafts, minDrafts: 0)
+            if pred == 0 {
+                consecutiveZeroPredictions += 1
+                if lastRoundWasReprobe || consecutiveZeroPredictions >= 2 {
+                    cooldownStepsRemaining = Self.cooldownStepsDefault
+                    consecutiveZeroPredictions = 0
+                }
+            } else {
+                consecutiveZeroPredictions = 0
+            }
+            lastRoundWasReprobe = false
+        }
+
+        mutating func consumeCooldownStep() {
+            guard cooldownStepsRemaining > 0 else { return }
+            cooldownStepsRemaining -= 1
+            if cooldownStepsRemaining == 0 {
+                lastRoundWasReprobe = true
+            }
+        }
+
+        mutating func clearCooldownForPLD() {
+            cooldownStepsRemaining = 0
+            lastRoundWasReprobe = false
+        }
+    }
+
+    func makeDSparkAdaptivePolicy(
+        dspark: QWInkling2DSpark,
+        requestedDrafts: Int,
+        disabled: Bool
+    ) -> Ink2DSparkAdaptivePolicy {
+        let V = ink2.unpaddedVocabSize
+        let trunkWeight: QWWeightView? = weights.layers.first.flatMap { lw in
+            if case .quant(let v) = lw.qProjW { return v }
+            return nil
+        }
+        let denseMaxPairRows = QWGemm.denseVerifySinglePassRows(caps: hal.caps, weight: trunkWeight)
+        var denseBPWSum = 0.0
+        var expertBPWSum = 0.0
+        for lIdx in session.executionPlan {
+            let lw = weights.layers[lIdx]
+            let dB: Double = switch lw.qProjW {
+            case .quant(let v): 8.0 * Double(v.containerKind.rowBytes(k: max(1, v.k))) / Double(max(1, v.k))
+            case .bf16: 16.0
+            }
+            let eB: Double = switch lw.experts {
+            case .nvfp4, .mxfp4: 4.5
+            case .mxfp8: 8.25
+            case .bf16: 16.0
+            case .qwp(let gu, _): 8.0 * Double(gu.containerKind.rowBytes(k: max(1, gu.k))) / Double(max(1, gu.k))
+            }
+            denseBPWSum += dB
+            expertBPWSum += eB
+        }
+        let visitCount = Double(max(1, session.executionPlan.count))
+        let denseBPW = denseBPWSum / visitCount
+        let expertBPW = expertBPWSum / visitCount
+        let headBPW = weights.lmHeadStorage.bitsPerWeight
+        let headMaxPairRows = weights.lmHeadStorage.singlePassMaxRows(vocab: V)
+        let linCap = min(requestedDrafts, max(1, dspark.config.blockSize - 1))
+        let policy = QWMoECostDraftPolicy(
+            geometry: geometry,
+            effectiveLayerVisits: session.executionPlan.count,
+            denseBits: denseBPW,
+            expertBits: expertBPW,
+            headBits: headBPW,
+            draftOverheadBytes: dspark.streamedProposalBytes(
+                headStorage: weights.lmHeadStorage, draftCount: linCap
+            ),
+            denseMaxPairRows: denseMaxPairRows,
+            headMaxPairRows: headMaxPairRows,
+            fixedWindow: disabled || QWAdaptiveDraftPolicy.fixedWindow
+        )
+        return Ink2DSparkAdaptivePolicy(costPolicy: policy)
     }
 
     private enum PendingVerify {
@@ -100,6 +206,10 @@ extension QWInkling2Runtime {
         }
 
         let explicitTreeEnv = ProcessInfo.processInfo.environment["QWG_DSPARK_TREE"] != nil
+        var adaptivePolicy = makeDSparkAdaptivePolicy(
+            dspark: dspark, requestedDrafts: requestedDrafts,
+            disabled: explicitTreeEnv || dspark.treeMode != .linear
+        )
 
         func maxVerifyDrafts(cap: Int) -> Int {
             let remB = effectiveMaxNew - generated.count
@@ -118,16 +228,16 @@ extension QWInkling2Runtime {
                     return .tree(tpl)
                 }
             }
-            let lin = maxVerifyDrafts(cap: linCap)
-            return lin > 0 ? .linear(lin) : .none
+            let budgetCap = maxVerifyDrafts(cap: linCap)
+            let chosen = adaptivePolicy.nextDraftCount(maxDrafts: budgetCap)
+            return chosen > 0 ? .linear(chosen) : .none
         }
 
         var pending: PendingVerify?
         let initPldBudget = maxVerifyDrafts(cap: pldCap)
         let initPld = pldDrafts(maxCount: initPldBudget)
         var pendingWasPLD = !initPld.isEmpty
-        var lowYieldStreak = 0
-        var cooldownSteps = 0
+        let allowAsyncSidecar = (gpuTurnArbitrator == nil)
         if !initPld.isEmpty {
             pending = .linear(drafts: initPld)
         } else {
@@ -135,14 +245,18 @@ extension QWInkling2Runtime {
             case .none:
                 return (stats, false)
             case .linear(let cnt):
-                let drafts = try dspark.draftBlock(
-                    anchor: generated[generated.count - 1], count: cnt, profiler: profiler
-                )
+                let drafts = try withGPUTurn {
+                    try dspark.draftBlock(
+                        anchor: generated[generated.count - 1], count: cnt, profiler: profiler
+                    )
+                }
                 if !drafts.isEmpty { pending = .linear(drafts: drafts) }
             case .tree(let tpl):
-                let toks = try dspark.draftTree(
-                    anchor: generated[generated.count - 1], template: tpl, profiler: profiler
-                )
+                let toks = try withGPUTurn {
+                    try dspark.draftTree(
+                        anchor: generated[generated.count - 1], template: tpl, profiler: profiler
+                    )
+                }
                 pending = .tree(tokens: toks, plan: tpl.plan)
             }
         }
@@ -185,19 +299,21 @@ extension QWInkling2Runtime {
             }
             let B = verifyTokens.count
 
-            try forwardPass.forward(
-                tokens: verifyTokens,
-                posOffset: pos,
-                runHeadRows: B,
-                greedyHead: true,
-                updateState: true,
-                captureTapBuf: dspark.tapBuf,
-                tapVisits: dspark.config.targetLayerIds,
-                recordVerifyConv: true,
-                treePlan: activePlan,
-                profiler: profiler,
-                moeSpecBudget: activeMoESpecBudget(verifyRows: B)
-            )
+            try withGPUTurn {
+                try forwardPass.forward(
+                    tokens: verifyTokens,
+                    posOffset: pos,
+                    runHeadRows: B,
+                    greedyHead: true,
+                    updateState: true,
+                    captureTapBuf: dspark.tapBuf,
+                    tapVisits: dspark.config.targetLayerIds,
+                    recordVerifyConv: true,
+                    treePlan: activePlan,
+                    profiler: profiler,
+                    moeSpecBudget: activeMoESpecBudget(verifyRows: B)
+                )
+            }
             try drainPendingRoundCB()
 
             var accepted = 0
@@ -256,31 +372,41 @@ extension QWInkling2Runtime {
             pos += safeKept.count
             let continueSpec = !stopped && !cancelled && generated.count < effectiveMaxNew
             let pldNext = continueSpec ? pldDrafts(maxCount: maxVerifyDrafts(cap: pldCap)) : []
-            if !explicitTreeEnv && !pendingWasPLD {
-                if accepted == 0 { lowYieldStreak += 1 } else { lowYieldStreak = 0 }
-                if lowYieldStreak >= 2 { cooldownSteps = 3; lowYieldStreak = 0 }
+            if !pendingWasPLD && maxDepthProposals > 0 {
+                adaptivePolicy.observeRound(
+                    verifiedDrafts: maxDepthProposals, accepted: accepted, maxDrafts: linCap
+                )
             }
-            let inCooldown = !explicitTreeEnv && continueSpec && pldNext.isEmpty && cooldownSteps > 0
+            let inCooldown = continueSpec && pldNext.isEmpty && adaptivePolicy.isCoolingDown
             let gpuNextReq = (continueSpec && !inCooldown) ? planNextGPU(pldCount: pldNext.count) : .none
             let nextAnchor = generated[generated.count - 1]
 
-            let (gpuResult, roundCB) = try dspark.finishUnifiedSpeculativeRound(
-                session: session,
-                oldPos: oldPos,
-                rowStride: B,
-                keptNodes: safeKept,
-                ingestTaps: continueSpec,
-                nextAnchor: nextAnchor,
-                nextDraft: gpuNextReq,
-                profiler: profiler,
-                allowAsyncNoDraft: true
-            )
+            let (gpuResult, roundCB) = try withGPUTurn {
+                try dspark.finishUnifiedSpeculativeRound(
+                    session: session,
+                    oldPos: oldPos,
+                    rowStride: B,
+                    keptNodes: safeKept,
+                    ingestTaps: continueSpec,
+                    nextAnchor: nextAnchor,
+                    nextDraft: gpuNextReq,
+                    profiler: profiler,
+                    allowAsyncNoDraft: allowAsyncSidecar
+                )
+            }
             pendingRoundCB = roundCB
 
             let elapsedMs = elapsedSeconds(roundStart.duration(to: clock.now)) * 1000.0
             stepMs.append(elapsedMs)
             stepCounts.append(emitted)
             stats.recordRound(emitted: emitted, proposals: maxDepthProposals, accepted: accepted)
+            if !pendingWasPLD && maxDepthProposals > 0 {
+                sharedBatchModeSelector().observeSingleSpecStep(
+                    isStochastic: false, roundMs: elapsedMs,
+                    accepted: accepted, proposed: maxDepthProposals,
+                    kvTokens: effectiveLSAKVTokens(pos: oldPos)
+                )
+            }
 
             if stopped || cancelled {
                 try drainPendingRoundCB()
@@ -292,25 +418,27 @@ extension QWInkling2Runtime {
             } else if !pldNext.isEmpty {
                 pending = .linear(drafts: pldNext)
                 pendingWasPLD = true
-                cooldownSteps = 0
+                adaptivePolicy.clearCooldownForPLD()
             } else if inCooldown {
                 pending = nil
-                while cooldownSteps > 0 && generated.count < effectiveMaxNew {
+                while adaptivePolicy.isCoolingDown && generated.count < effectiveMaxNew {
                     let pldTry = pldDrafts(maxCount: maxVerifyDrafts(cap: pldCap))
                     if !pldTry.isEmpty {
                         pending = .linear(drafts: pldTry)
                         pendingWasPLD = true
-                        cooldownSteps = 0
+                        adaptivePolicy.clearCooldownForPLD()
                         break
                     }
                     let cStart = clock.now
                     let stepPos = pos
                     let anchorTok = generated[generated.count - 1]
-                    try forwardPass.forward(
-                        tokens: [anchorTok], posOffset: stepPos, runHeadRows: 1, greedyHead: true,
-                        updateState: true, captureTapBuf: dspark.tapBuf,
-                        tapVisits: dspark.config.targetLayerIds, profiler: profiler
-                    )
+                    try withGPUTurn {
+                        try forwardPass.forward(
+                            tokens: [anchorTok], posOffset: stepPos, runHeadRows: 1, greedyHead: true,
+                            updateState: true, captureTapBuf: dspark.tapBuf,
+                            tapVisits: dspark.config.targetLayerIds, profiler: profiler
+                        )
+                    }
                     try drainPendingRoundCB()
                     pos = stepPos + 1
                     let cTok = Int(headTokPtr[0])
@@ -326,23 +454,29 @@ extension QWInkling2Runtime {
                         return (stats, true)
                     }
                     let canContinue = generated.count < effectiveMaxNew
-                    if cooldownSteps > 1 && canContinue {
-                        pendingRoundCB = try dspark.ingestContextTaps(
-                            count: 1, posOffset: stepPos, rowStride: 1, profiler: profiler, wait: false
-                        )
+                    adaptivePolicy.consumeCooldownStep()
+                    if adaptivePolicy.isCoolingDown && canContinue {
+                        pendingRoundCB = try withGPUTurn {
+                            try dspark.ingestContextTaps(
+                                count: 1, posOffset: stepPos, rowStride: 1,
+                                profiler: profiler, wait: !allowAsyncSidecar
+                            )
+                        }
                         stepMs.append(elapsedSeconds(cStart.duration(to: clock.now)) * 1000.0)
                         stepCounts.append(1)
                         if onToken?(cTok) == false {
                             try drainPendingRoundCB()
                             return (stats, true)
                         }
-                        cooldownSteps -= 1
                     } else if canContinue {
                         let pldAfter = pldDrafts(maxCount: maxVerifyDrafts(cap: pldCap))
                         if !pldAfter.isEmpty {
-                            pendingRoundCB = try dspark.ingestContextTaps(
-                                count: 1, posOffset: stepPos, rowStride: 1, profiler: profiler, wait: false
-                            )
+                            pendingRoundCB = try withGPUTurn {
+                                try dspark.ingestContextTaps(
+                                    count: 1, posOffset: stepPos, rowStride: 1,
+                                    profiler: profiler, wait: !allowAsyncSidecar
+                                )
+                            }
                             stepMs.append(elapsedSeconds(cStart.duration(to: clock.now)) * 1000.0)
                             stepCounts.append(1)
                             if onToken?(cTok) == false {
@@ -351,7 +485,7 @@ extension QWInkling2Runtime {
                             }
                             pending = .linear(drafts: pldAfter)
                             pendingWasPLD = true
-                            cooldownSteps = 0
+                            adaptivePolicy.clearCooldownForPLD()
                         } else {
                             stepMs.append(elapsedSeconds(cStart.duration(to: clock.now)) * 1000.0)
                             stepCounts.append(1)
@@ -361,26 +495,32 @@ extension QWInkling2Runtime {
                             let nextReq = planNextGPU(pldCount: 0)
                             switch nextReq {
                             case .none:
-                                pendingRoundCB = try dspark.ingestContextTaps(
-                                    count: 1, posOffset: stepPos, rowStride: 1, profiler: profiler, wait: false
-                                )
+                                pendingRoundCB = try withGPUTurn {
+                                    try dspark.ingestContextTaps(
+                                        count: 1, posOffset: stepPos, rowStride: 1,
+                                        profiler: profiler, wait: !allowAsyncSidecar
+                                    )
+                                }
                                 pending = nil
                             case .linear:
-                                let drafts = try dspark.ingestAndDraft(
-                                    count: 1, posOffset: stepPos, rowStride: 1,
-                                    anchor: cTok, nextDraft: nextReq, profiler: profiler
-                                )
+                                let drafts = try withGPUTurn {
+                                    try dspark.ingestAndDraft(
+                                        count: 1, posOffset: stepPos, rowStride: 1,
+                                        anchor: cTok, nextDraft: nextReq, profiler: profiler
+                                    )
+                                }
                                 pending = drafts.isEmpty ? nil : .linear(drafts: drafts)
                                 pendingWasPLD = false
                             case .tree(let tpl):
-                                let toks = try dspark.ingestAndDraft(
-                                    count: 1, posOffset: stepPos, rowStride: 1,
-                                    anchor: cTok, nextDraft: nextReq, profiler: profiler
-                                )
+                                let toks = try withGPUTurn {
+                                    try dspark.ingestAndDraft(
+                                        count: 1, posOffset: stepPos, rowStride: 1,
+                                        anchor: cTok, nextDraft: nextReq, profiler: profiler
+                                    )
+                                }
                                 pending = toks.isEmpty ? nil : .tree(tokens: toks, plan: tpl.plan)
                                 pendingWasPLD = false
                             }
-                            cooldownSteps = 0
                         }
                     } else {
                         stepMs.append(elapsedSeconds(cStart.duration(to: clock.now)) * 1000.0)
@@ -388,7 +528,6 @@ extension QWInkling2Runtime {
                         if onToken?(cTok) == false {
                             return (stats, true)
                         }
-                        cooldownSteps -= 1
                     }
                 }
             } else {

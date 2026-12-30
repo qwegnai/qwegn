@@ -346,11 +346,7 @@ public final class QWAttnSinkRel: @unchecked Sendable {
 
     /// Fixed key-block span (128 sliding / 256 global) keeping Split-KV reduction order identical across T=1 and T=2...16.
     public static func splitSpan(ringCap: Int, slidingWindow: Int, maxSplits: Int = maxSplits) -> Int {
-        let spanCap = slidingWindow > 0 ? (slidingWindow + maxDecodeBatchTokens) : max(1, ringCap)
-        let denom = slidingWindow > 0 ? max(1, maxSplits - 1) : max(1, maxSplits)
-        let minSpan = (spanCap + denom - 1) / denom
-        if slidingWindow > 0 { return max(128, ((minSpan + 127) / 128) * 128) }
-        return max(256, ((minSpan + 255) / 256) * 256)
+        splitSpan(ringCap: ringCap, slidingWindow: slidingWindow, activeKVLen: nil, maxSplits: maxSplits)
     }
 
     /// Wave-aligned Split-KV count across sliding (> 128) and global (> 256) windows.
@@ -675,6 +671,18 @@ public final class QWAttnSinkRel: @unchecked Sendable {
         treeMeta: TreeMeta? = nil
     ) throws {
         let resolvedKVLen = kvLen ?? (posOffset + T)
+        if config.slidingWindow == 0 && splits == nil && T >= 2 && treeMeta == nil && resolvedKVLen == posOffset + T {
+            let spanFirst = Self.splitSpan(ringCap: kv.ringCap, slidingWindow: 0, activeKVLen: posOffset + 1)
+            let spanLast = Self.splitSpan(ringCap: kv.ringCap, slidingWindow: 0, activeKVLen: resolvedKVLen)
+            if spanFirst != spanLast {
+                try encodeDecodeAcrossBucketBoundary(
+                    enc, config: config, q: q, r: r, relProj: relProj, sink: sink, gate: gate,
+                    kv: kv, partials: partials, out: out, T: T, posOffset: posOffset,
+                    resolvedKVLen: resolvedKVLen
+                )
+                return
+            }
+        }
         try validateCommon(
             config: config, q: q, r: r, relProj: relProj, sink: sink, gate: gate,
             kv: kv, out: out, T: T, posOffset: posOffset, kvLen: resolvedKVLen, isPrefill: false
@@ -683,12 +691,21 @@ public final class QWAttnSinkRel: @unchecked Sendable {
         let useBatch4 = useBatch && T <= 4
         let useBatch8 = useBatch && !useBatch4 && T <= 8
         let gqa = config.nH / config.nKV
-        let span = Self.splitSpan(ringCap: kv.ringCap, slidingWindow: config.slidingWindow)
+        let activeSpanLen: Int? = {
+            guard config.slidingWindow == 0 else { return nil }
+            if let treeMeta {
+                let maxDepth = Int(treeMeta.depths.prefix(T).max() ?? 0)
+                return min(resolvedKVLen, posOffset + maxDepth + 1)
+            }
+            return resolvedKVLen
+        }()
+        let span = Self.splitSpan(ringCap: kv.ringCap, slidingWindow: config.slidingWindow, activeKVLen: activeSpanLen)
         let globalMin = (config.slidingWindow > 0 && posOffset + 1 > config.slidingWindow)
             ? (posOffset + 1 - config.slidingWindow) : 0
         let clampedMin = min(globalMin, resolvedKVLen)
         let firstBlock = clampedMin / span
-        let endBlock = resolvedKVLen > clampedMin ? ((resolvedKVLen + span - 1) / span) : (firstBlock + 1)
+        let spanEndLen = activeSpanLen ?? resolvedKVLen
+        let endBlock = spanEndLen > clampedMin ? ((spanEndLen + span - 1) / span) : (firstBlock + 1)
         let activeBlocks = max(1, endBlock - firstBlock)
         let resolvedSplits: Int
         let effectiveSplitSpan: UInt32

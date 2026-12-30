@@ -29,13 +29,20 @@ public struct QWMuseGlimmerVisionWeights: Sendable {
     public let visionOutHidden: Int
 
     public var residentBytes: Int {
-        var count = patchEmbW.count + posEmbTable.count + lnPreW.count + lnPreB.count
-            + lnPostW.count + lnPostB.count + adapterFc1W.count + adapterFc2W.count + projectionW.count
+        var count: Int = patchEmbW.count + posEmbTable.count
+        count += lnPreW.count + lnPreB.count
+        count += lnPostW.count + lnPostB.count
+        count += adapterFc1W.count + adapterFc2W.count
+        count += projectionW.count
         for l in layers {
-            count += l.norm1W.count + l.norm1B.count + l.norm2W.count + l.norm2B.count
-                + l.qW.count + l.qB.count + l.kW.count + l.kB.count
-                + l.vW.count + l.vB.count + l.projW.count + l.projB.count
-                + l.fc1W.count + l.fc1B.count + l.fc2W.count + l.fc2B.count
+            count += l.norm1W.count + l.norm1B.count
+            count += l.norm2W.count + l.norm2B.count
+            count += l.qW.count + l.qB.count
+            count += l.kW.count + l.kB.count
+            count += l.vW.count + l.vB.count
+            count += l.projW.count + l.projB.count
+            count += l.fc1W.count + l.fc1B.count
+            count += l.fc2W.count + l.fc2B.count
         }
         return count * MemoryLayout<Float>.stride
     }

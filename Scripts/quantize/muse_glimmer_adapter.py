@@ -126,6 +126,7 @@ def quantize_muse_glimmer_model(
     head_quant: str | None = None,
     expert_quant: str | None = None,
     expert_down_quant: str | None = None,
+    rank1_adapter: Path | None = None,
 ) -> Path:
     """Pack Muse-Glimmer-1.5 BF16 or QAD INT4 checkpoint into a flat-root QWP1 package."""
     _ = expert_quant, expert_down_quant
@@ -391,6 +392,10 @@ def quantize_muse_glimmer_model(
             staging.rename(destination)
     finally:
         reader.close()
+    if rank1_adapter is not None:
+        from attach_rank1_adapter import attach_rank1_adapter
+
+        attach_rank1_adapter(destination, rank1_adapter, in_place=True)
     print(f"packed quant={quant_recorded} stats={stats} -> {destination}", flush=True)
     return destination / "model.qwp"
 
@@ -404,6 +409,7 @@ if __name__ == "__main__":
     ap.add_argument("--dense-quant", default=None)
     ap.add_argument("--mlp-quant", default=None)
     ap.add_argument("--head-quant", default=None)
+    ap.add_argument("--rank1-adapter", type=Path, default=None)
     ap.add_argument("--flat-root", dest="flat_root", action="store_true", default=True)
     ap.add_argument("--legacy-assets", dest="flat_root", action="store_false")
     args = ap.parse_args()
@@ -416,4 +422,5 @@ if __name__ == "__main__":
         dense_quant=args.dense_quant,
         mlp_quant=args.mlp_quant,
         head_quant=args.head_quant,
+        rank1_adapter=args.rank1_adapter,
     )

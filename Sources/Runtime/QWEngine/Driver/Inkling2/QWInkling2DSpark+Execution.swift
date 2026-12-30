@@ -2,6 +2,7 @@
 import Foundation
 import Metal
 import QWAlloc
+import QWAttn
 import QWCore
 import QWGEMM
 import QWHAL
@@ -77,6 +78,14 @@ extension QWInkling2DSpark {
             let x16TV = rotF16TV.slice(byteOffset: 0, count: m * view.k, dtype: .f16)
             let yBF16TV = QWTensorValue(region: QWMRegion(buffer: yBF16, base: 0, length: yBF16.length),
                                         offset: yOff, shape: QWTensorShape([m * view.n], .bf16))
+            if view.isSWAR {
+                try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: view, x: x16TV, y: yBF16TV, rows: m)
+                return
+            }
+            if view.isInt8NAX {
+                try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: view, x: x16TV, y: yBF16TV, rows: m)
+                return
+            }
             let useNAX = hal.caps.isMetal4TensorCapable
             let canNaxQuant = m >= 5 && hal.caps.supportsSimdgroupMMA && (view.k % 64) == 0
                 && (view.isIncumbentContainer
@@ -272,7 +281,8 @@ extension QWInkling2DSpark {
         enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
 
-        let gqaDepth = ((max(1, nH / nKV)) + 1) / 2
+        let batchGqaDepth = ((max(1, nH / nKV)) + 1) / 2
+        let splitGqaDepth = ((max(1, nH / nKV)) + 3) / 4
         let qkvStride = qDim + 2 * kvDim
         for (lIdx, l) in layers.enumerated() {
             let isFinalLayer = (lIdx == layers.count - 1)
@@ -336,8 +346,18 @@ extension QWInkling2DSpark {
                 kvStrideVal = 0
             }
 
-            if ctxKeys > 256 || isFinalLayer {
-                let splits = (ctxKeys > 256) ? min(Self.maxSplitKV, (ctxKeys + 255) / 256) : 1
+            if (ctxKeys > 256 || isFinalLayer) && pAttnGQASplit.effectiveMaxThreadsPerThreadgroup >= 512 {
+                let qRowGroups = (activeRows + 7) / 8
+                let splits = (ctxKeys > 256)
+                    ? QWAttnSplitPolicy.dflashAttnSplits(
+                        kvHeads: nKV,
+                        qTiles: qRowGroups * splitGqaDepth,
+                        activeKeys: ctxKeys,
+                        maxSplits: Self.maxSplitKV,
+                        gpuCores: hal.caps.gpuCores,
+                        tokensPerSplit: 256
+                    )
+                    : 1
                 var sp = AttnSplitP(
                     B: UInt32(B), nH: UInt32(nH), nKV: UInt32(nKV), headDim: UInt32(hd),
                     ctxStart: UInt32(ctxStart), ctxEnd: UInt32(ctxLen),
@@ -356,9 +376,11 @@ extension QWInkling2DSpark {
                 enc.setBuffer(propAttnPartMLBuf, offset: 0, index: 6)
                 enc.setBuffer(propAttnBuf, offset: 0, index: 7)
                 enc.setBytes(&sp, length: MemoryLayout<AttnSplitP>.stride, index: 8)
-                enc.dispatchThreadgroups(
-                    MTLSize(width: nKV, height: ((activeRows + 3) / 4) * splits, depth: gqaDepth),
-                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+                let splitThreads = min(512, pAttnGQASplit.effectiveMaxThreadsPerThreadgroup)
+                enc.dispatchCheckedThreadgroups(
+                    MTLSize(width: nKV, height: qRowGroups * splits, depth: splitGqaDepth),
+                    threadsPerThreadgroup: MTLSize(width: splitThreads, height: 1, depth: 1),
+                    pipeline: pAttnGQASplit
                 )
                 if splits > 1 {
                     var cp = AttnCombineP(
@@ -389,7 +411,7 @@ extension QWInkling2DSpark {
                 enc.setBuffer(l.vCache, offset: 0, index: 4)
                 enc.setBuffer(propAttnBuf, offset: 0, index: 5)
                 enc.setBytes(&ap, length: MemoryLayout<AttnBatchP>.stride, index: 6)
-                enc.dispatchThreadgroups(MTLSize(width: nKV, height: (B + 3) / 4, depth: gqaDepth),
+                enc.dispatchThreadgroups(MTLSize(width: nKV, height: (B + 3) / 4, depth: batchGqaDepth),
                                          threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
             }
 
@@ -450,7 +472,15 @@ extension QWInkling2DSpark {
                 && ((hw.n % 64) == 0 || !hw.isIncumbentContainer)
                 && (hw.isIncumbentContainer
                     || QWGemmAQ.naxF32KernelName(bits: hw.bits, group: hw.groupSize, isSHVQ: hw.isSHVQ, useNAX: useNAX) != nil)
-            if canUseNax {
+            if hw.isSWAR {
+                let yBF16 = QWTensorValue(region: QWMRegion(buffer: baseLogitsBF16Buf, base: 0, length: baseLogitsBF16Buf.length),
+                                          offset: 0, shape: QWTensorShape([draftCount * V], .bf16))
+                try QWGemmSWAR.encodeProjection(enc, hal: hal, weight: hw, x: x16, y: yBF16, rows: draftCount, nOverride: V)
+            } else if hw.isInt8NAX {
+                let yBF16 = QWTensorValue(region: QWMRegion(buffer: baseLogitsBF16Buf, base: 0, length: baseLogitsBF16Buf.length),
+                                          offset: 0, shape: QWTensorShape([draftCount * V], .bf16))
+                try QWGemmW4A8.encodeProjection(enc, hal: hal, weight: hw, x: x16, y: yBF16, rows: draftCount, nOverride: V)
+            } else if canUseNax {
                 let yBF16 = QWTensorValue(region: QWMRegion(buffer: baseLogitsBF16Buf, base: 0, length: baseLogitsBF16Buf.length),
                                           offset: 0, shape: QWTensorShape([draftCount * V], .bf16))
                 try QWGemm.encodeNaxF32(enc, hal: hal, weight: hw, x16: x16, y16: x16, y32: yBF16, rows: draftCount)
@@ -490,7 +520,7 @@ extension QWInkling2DSpark {
         }
 
         let mEnc = try beginStage(.dsparkMarkov, on: cb, encoder: &encOpt, profiler: profiler)
-        let aLast = alphas[3]
+        let aLast = alphas[config.numLayers]
         var mpLast = MixP(T: 1, H: UInt32(H), tapPlaneStride: UInt32(H),
                           eps: config.rmsEps, a0: aLast.0, a1: aLast.1, a2: aLast.2, a3: aLast.3)
         mEnc.setComputePipelineState(pMixNorm)
@@ -621,49 +651,6 @@ extension QWInkling2DSpark {
         profiler?.finishCommandBuffer(cb, tokens: 0)
         let ptr = draftTokBuf.contents().assumingMemoryBound(to: Int32.self)
         return (1...count).map { Int(ptr[$0]) }
-    }
-
-    func finishSpeculativeRound(
-        session: QWInkling2Session,
-        kept: Int,
-        oldPos: Int,
-        rowStride: Int,
-        ingestTaps: Bool,
-        nextAnchor: Int,
-        nextDraftCount: Int,
-        profiler: QWInkling2Profiler? = nil
-    ) throws -> [Int] {
-        let hostStartNs = profiler?.beginHostTimer() ?? 0
-        guard let cb = makeDSparkCB(profiler: profiler) else {
-            throw QWInkling2Error.badState("failed to create speculative round CB")
-        }
-        var encOpt: (any MTLComputeCommandEncoder)? = nil
-        let commitEnc = try beginStage(.sconv, on: cb, encoder: &encOpt, profiler: profiler)
-        try session.encodeCommitVerifyConv(commitEnc, hal: hal, pso: pSConvVerifyCommit, kept: kept)
-        if ingestTaps {
-            try encodeIngestContextTaps(
-                count: kept, posOffset: oldPos, rowStride: rowStride,
-                on: cb, encoder: &encOpt, profiler: profiler
-            )
-            if nextDraftCount > 0, nextDraftCount < config.blockSize {
-                try encodeDraftBlock(
-                    anchor: nextAnchor, count: nextDraftCount,
-                    on: cb, encoder: &encOpt, profiler: profiler
-                )
-            }
-        }
-        profiler?.endActiveStage(encoder: &encOpt)
-        encOpt?.endEncoding()
-        profiler?.endHostTimer(hostStartNs)
-        cb.commit()
-        cb.waitUntilCompleted()
-        if cb.error != nil || cb.status == .error {
-            throw hal.annotatedCommandBufferError(cb, context: "Inkling-2 DSpark round CB failed")
-        }
-        profiler?.finishCommandBuffer(cb, tokens: ingestTaps ? kept : 0)
-        guard ingestTaps, nextDraftCount > 0, nextDraftCount < config.blockSize else { return [] }
-        let ptr = draftTokBuf.contents().assumingMemoryBound(to: Int32.self)
-        return (1...nextDraftCount).map { Int(ptr[$0]) }
     }
 
     func capturePrefixSlices(pos: Int) -> (slices: [KVSlice], lastTap: Data) {

@@ -12,6 +12,11 @@ public enum QWGemmSWAR {
         useNAX ? directA16MaxRows : 4
     }
 
+    public static func usesDirectA16(rows: Int, n: Int, k: Int, useNAX: Bool) -> Bool {
+        rows <= directA16MaxRows(useNAX: useNAX)
+            || (useNAX && rows <= 8 && (k <= 512 || n <= 1024))
+    }
+
     struct Params {
         var m: UInt32
         var n: UInt32
@@ -59,6 +64,7 @@ public enum QWGemmSWAR {
         var specs: [QWHalPipelineSpec] = [
             QWHalPipelineSpec(name: "qwg_quant_a8_perrow"),
             QWHalPipelineSpec(name: "qwg_gemv_swar3_a16"),
+            QWHalPipelineSpec(name: "qwg_gemv_swar3_a16_m4"),
             QWHalPipelineSpec(name: "qwg_gemv_swar3_a16_swiglu", swigluRotated: sr),
             QWHalPipelineSpec(name: "qwg_head_swar3_a16_argmax"),
         ]
@@ -80,8 +86,10 @@ public enum QWGemmSWAR {
                 specs.append(QWHalPipelineSpec(name: "qwg_gemm_swar3_swiglu_nax_m16", swigluClamp: clamp, swigluRotated: sr))
             }
         } else {
-            specs.append(QWHalPipelineSpec(name: "qwg_gemv_swar3_a16_m4"))
             specs.append(QWHalPipelineSpec(name: "qwg_gemv_swar3_a16_m4_swiglu", swigluRotated: sr))
+            for clamp in swigluClamps {
+                specs.append(QWHalPipelineSpec(name: "qwg_gemv_swar3_a16_m4_swiglu", swigluClamp: clamp, swigluRotated: sr))
+            }
             specs.append(QWHalPipelineSpec(name: "qwg_head_swar3_a16_m4_argmax"))
             specs.append(QWHalPipelineSpec(name: "qwg_gemm_swar3_sg"))
             specs.append(QWHalPipelineSpec(name: "qwg_gemm_swar3_sg_m8"))
@@ -89,7 +97,6 @@ public enum QWGemmSWAR {
             specs.append(QWHalPipelineSpec(name: "qwg_gemm_swar3_sg_m8_swiglu", swigluRotated: sr))
             specs.append(QWHalPipelineSpec(name: "qwg_head_swar3_sg_m8_argmax"))
             for clamp in swigluClamps {
-                specs.append(QWHalPipelineSpec(name: "qwg_gemv_swar3_a16_m4_swiglu", swigluClamp: clamp, swigluRotated: sr))
                 specs.append(QWHalPipelineSpec(name: "qwg_gemm_swar3_sg_swiglu", swigluClamp: clamp, swigluRotated: sr))
                 specs.append(QWHalPipelineSpec(name: "qwg_gemm_swar3_sg_m8_swiglu", swigluClamp: clamp, swigluRotated: sr))
             }
@@ -98,8 +105,8 @@ public enum QWGemmSWAR {
     }
 
     public static func headArgmaxSlots(vocabN: Int, rows: Int = 1, useNAX: Bool = true) -> Int {
-        _ = useNAX
-        return max(1, rows) * ((vocabN + 63) / 64)
+        _ = (rows, useNAX)
+        return (vocabN + 63) / 64
     }
 
     public static func encodeQuantA8PerRow(
@@ -185,8 +192,8 @@ public enum QWGemmSWAR {
         let baseFlags = (effEpi & 0xFF) | (outF32 ? 0x100 : 0) | (outBF16 ? 0x400 : 0)
         let useNAX = hal.caps.isMetal4TensorCapable
 
-        if rows <= directA16MaxRows(useNAX: useNAX) && !fuseInputFwht32 {
-            let useM4 = rows >= 2 && !useNAX
+        if Self.usesDirectA16(rows: rows, n: n, k: k, useNAX: useNAX) && !fuseInputFwht32 {
+            let useM4 = rows >= 2
             let pso = try hal.pipeline(useM4 ? "qwg_gemv_swar3_a16_m4" : "qwg_gemv_swar3_a16")
             enc.setComputePipelineState(pso)
             weight.blocks.bind(enc, index: 0)
@@ -311,7 +318,7 @@ public enum QWGemmSWAR {
         let xBytes = inF32 ? 4 : 2
         let useNAX = hal.caps.isMetal4TensorCapable
         if rows <= directA16MaxRows(useNAX: useNAX) {
-            let useM4 = rows >= 2 && !useNAX
+            let useM4 = rows >= 2
             let pso = try hal.pipeline(
                 useM4 ? "qwg_gemv_swar3_a16_m4_swiglu" : "qwg_gemv_swar3_a16_swiglu",
                 swigluClamp: swigluClamp, swigluRotated: swRot
@@ -414,6 +421,10 @@ public enum QWGemmSWAR {
         let writeFlag: UInt32 = (y != nil) ? 0x800 : 0
         let useNAX = hal.caps.isMetal4TensorCapable
         let nSlots = (vocabN + 63) / 64
+        guard keysHi.shape.elementCount >= rows * nSlots,
+              keysLo.shape.elementCount >= rows * nSlots else {
+            throw QWGemmError.badWeights("\(weight.formatName) head keysHi/keysLo require >= \(rows * nSlots) elements")
+        }
 
         if rows <= directA16MaxRows(useNAX: useNAX) {
             let useM4 = rows >= 2 && !useNAX

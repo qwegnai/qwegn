@@ -145,6 +145,46 @@ extension QWHyperStreamRuntime {
         return false
     }
 
+    struct FNPrefixTierFlags: Equatable {
+        let isRecurrentOnly: Bool
+        let preferRecurrent: Bool
+        let fitsWarm: Bool
+        let fitsCold: Bool
+    }
+
+    static func resolvePrefixSaveTierFlags(
+        hasCustomOutput: Bool,
+        isSharedBase: Bool,
+        isIntermediate: Bool,
+        hasFullDescendantCapacity: Bool,
+        forceRecurrentOnly: Bool,
+        kvOnlyBytes: Int,
+        fullTotalBytes: Int,
+        recTotalBytes: Int,
+        warmCanHoldFull: Bool,
+        warmCanHoldRec: Bool,
+        ssdByteLimit: Int,
+        hasCacheDir: Bool
+    ) -> FNPrefixTierFlags {
+        let ssdEligible = ssdByteLimit > 0 && hasCacheDir && !isSharedBase
+        let preferRecurrent = !hasCustomOutput && !isSharedBase && isIntermediate
+            && hasFullDescendantCapacity
+            && (forceRecurrentOnly || kvOnlyBytes > Self.recurrentCheckpointKVThresholdBytes)
+        let fitsWarmFull = !preferRecurrent && warmCanHoldFull
+        let fitsColdFull = !preferRecurrent && ssdEligible && fullTotalBytes <= ssdByteLimit
+        let coldFitsRec = preferRecurrent && ssdEligible && recTotalBytes <= ssdByteLimit
+        let isRecurrentOnly = !hasCustomOutput && !isSharedBase
+            && preferRecurrent && (warmCanHoldRec || coldFitsRec)
+        let fitsWarm = fitsWarmFull || (isRecurrentOnly && warmCanHoldRec)
+        let fitsCold = fitsColdFull || (isRecurrentOnly && coldFitsRec)
+        return FNPrefixTierFlags(
+            isRecurrentOnly: isRecurrentOnly,
+            preferRecurrent: preferRecurrent,
+            fitsWarm: fitsWarm,
+            fitsCold: fitsCold
+        )
+    }
+
     func measurePrefixSavePlan(
         history: [Int64], useSpec: Bool, cacheDir: URL?,
         isSharedBase: Bool, isIntermediate: Bool, hasFullDescendantCapacity: Bool,
@@ -154,7 +194,7 @@ extension QWHyperStreamRuntime {
         let hasMTP = (useSpec || hasPrefixCacheTier) && mtp != nil
         let hasDFlash = isSingleStreamDFlashSlot
             && (useSpec || hasPrefixCacheTier) && dflash != nil && dflashPrefixMarker != nil
-        let effectiveMarker = hasDFlash ? dflashPrefixMarker : nil
+        let effectiveMarker = composePrefixMarker(dflashMarker: hasDFlash ? dflashPrefixMarker : nil)
         let hash = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP, dflashMarker: effectiveMarker)
         let filename = String(format: "fn_entry_%016llx_%d.qwcache", hash, N)
         let baseBytes = MemoryLayout<FNPrefixHeader>.size + N * MemoryLayout<Int64>.size
@@ -178,7 +218,7 @@ extension QWHyperStreamRuntime {
                 let L = FNAttnKVLayout(a)
                 let layerKV = L.fullBytes(tokens: N)
                 fullTotal += layerKV; kvOnlyBytes += layerKV
-                recTotal += L.recurrentBytes(isMTP: false)
+                recTotal += L.recurrentBytes(tokens: N, isMTP: false)
             }
         }
         let fullMTPOffset = fullTotal, recMTPOffset = recTotal
@@ -186,22 +226,27 @@ extension QWHyperStreamRuntime {
             let L = FNAttnKVLayout(mtp.attnState1)
             let mtpKV = L.fullBytes(tokens: N)
             fullTotal += mtpKV; kvOnlyBytes += mtpKV
-            recTotal += L.recurrentBytes(isMTP: true)
+            recTotal += L.recurrentBytes(tokens: N, isMTP: true)
         }
         if hasDFlash, let dflash = self.dflash {
             let dflashBytes = FNGPUDFlash.prefixPayloadBytes(config: dflash.config, tokenCount: N)
             fullTotal += dflashBytes; recTotal += dflashBytes
         }
-        let ssdEligible = prefixCacheSSDByteLimit > 0 && cacheDir != nil && prefixCacheWarmStore?.hasSharedBase != true
-        let preferRecurrent = customOutputFileURL == nil && !isSharedBase && isIntermediate
-            && hasFullDescendantCapacity
-            && (forceRecurrentOnly || kvOnlyBytes > Self.recurrentCheckpointKVThresholdBytes)
-        let fitsWarmFull = !preferRecurrent && prefixCacheWarmStore?.canHold(bytes: fullTotal) == true
-        let fitsColdFull = !preferRecurrent && ssdEligible && fullTotal <= prefixCacheSSDByteLimit
-        let warmFitsRec = prefixCacheWarmStore?.canHold(bytes: recTotal) == true
-        let coldFitsRec = preferRecurrent && ssdEligible && recTotal <= prefixCacheSSDByteLimit
-        let isRecurrentOnly = customOutputFileURL == nil && !isSharedBase
-            && (preferRecurrent || (!fitsWarmFull && !fitsColdFull)) && (warmFitsRec || coldFitsRec)
+        let flags = Self.resolvePrefixSaveTierFlags(
+            hasCustomOutput: customOutputFileURL != nil,
+            isSharedBase: isSharedBase,
+            isIntermediate: isIntermediate,
+            hasFullDescendantCapacity: hasFullDescendantCapacity,
+            forceRecurrentOnly: forceRecurrentOnly,
+            kvOnlyBytes: kvOnlyBytes,
+            fullTotalBytes: fullTotal,
+            recTotalBytes: recTotal,
+            warmCanHoldFull: prefixCacheWarmStore?.canHold(bytes: fullTotal) == true,
+            warmCanHoldRec: prefixCacheWarmStore?.canHold(bytes: recTotal) == true,
+            ssdByteLimit: prefixCacheSSDByteLimit,
+            hasCacheDir: cacheDir != nil
+        )
+        let isRecurrentOnly = flags.isRecurrentOnly
         let totalBytes = isRecurrentOnly ? recTotal : fullTotal
         if customOutputFileURL == nil,
            !existingEntryAllowsUpgrade(filename: filename, cacheDir: cacheDir,
@@ -209,12 +254,10 @@ extension QWHyperStreamRuntime {
                                        incomingSkipLogits: skipLogits, incomingBytes: totalBytes) {
             return nil
         }
-        let fitsWarm = fitsWarmFull || (isRecurrentOnly && warmFitsRec)
-        let fitsCold = fitsColdFull || (isRecurrentOnly && coldFitsRec)
         return FNPrefixSavePlan(
             filename: filename, hasMTP: hasMTP, hasDFlash: hasDFlash, effectiveMarker: effectiveMarker,
-            isRecurrentOnly: isRecurrentOnly, preferRecurrent: preferRecurrent,
-            fitsWarm: fitsWarm, fitsCold: fitsCold, fullTotalBytes: fullTotal,
+            isRecurrentOnly: isRecurrentOnly, preferRecurrent: flags.preferRecurrent,
+            fitsWarm: flags.fitsWarm, fitsCold: flags.fitsCold, fullTotalBytes: fullTotal,
             totalBytes: totalBytes, kvOnlyBytes: kvOnlyBytes,
             layerOffsets: isRecurrentOnly ? recLayerOffsets : fullLayerOffsets,
             mtpOffset: isRecurrentOnly ? recMTPOffset : fullMTPOffset
@@ -236,7 +279,9 @@ extension QWHyperStreamRuntime {
             }
             if let a = rec.attnState {
                 let L = FNAttnKVLayout(a)
-                if isRecurrentOnly {
+                if L.isMZFPolar {
+                    appendMZFPolarChunks(for: a, layout: L, tokenCount: N, isRecurrentOnly: isRecurrentOnly, isMTP: false, into: &chunks)
+                } else if isRecurrentOnly {
                     if L.poolBlockStride > 0 {
                         let lastBlock = max(0, N - 1) / 4
                         let blockOff = min(lastBlock * L.poolBlockStride, max(0, L.pooledBufferBytes - L.poolBlockStride))
@@ -259,10 +304,63 @@ extension QWHyperStreamRuntime {
         }
     }
 
+    private func appendMZFPolarChunks(
+        for a: FNGPUAttnDecodeState, layout L: FNAttnKVLayout, tokenCount N: Int,
+        isRecurrentOnly: Bool, isMTP: Bool, into chunks: inout [(addr: Int, bytes: Int)]
+    ) {
+        guard N > 0 else { return }
+        if isRecurrentOnly {
+            if isMTP {
+                let lastRow = N - 1
+                chunks.append((Int(bitPattern: arena.cpuPointer(of: a.k).advanced(by: lastRow * L.kvRowStride)), L.kvRowStride))
+                chunks.append((Int(bitPattern: arena.cpuPointer(of: a.v).advanced(by: lastRow * L.kvRowStride)), L.kvRowStride))
+                if L.metaRowStride > 0 {
+                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.kMeta).advanced(by: lastRow * L.metaRowStride)), L.metaRowStride))
+                    chunks.append((Int(bitPattern: arena.cpuPointer(of: a.vMeta).advanced(by: lastRow * L.metaRowStride)), L.metaRowStride))
+                }
+            }
+            let nib = L.polarNibbleBytes
+            let lastBlock = (N - 1) / 4
+            let poolBase = arena.cpuPointer(of: a.pooled)
+            chunks.append((Int(bitPattern: poolBase.advanced(by: lastBlock * nib)), nib))
+            chunks.append((Int(bitPattern: poolBase.advanced(by: L.polarRmsByteOff + lastBlock * 2)), 2))
+        } else {
+            let nib = L.polarNibbleBytes
+            let kvBytes = L.kvRowStride * N, metaBytes = L.metaRowStride * N
+            let maxBlocks = max(1, L.polarRmsByteOff / max(1, nib))
+            let poolBlocks = min(maxBlocks, (N + 3) / 4)
+            chunks.append((Int(bitPattern: arena.cpuPointer(of: a.k)), kvBytes))
+            chunks.append((Int(bitPattern: arena.cpuPointer(of: a.v)), kvBytes))
+            if metaBytes > 0 {
+                chunks.append((Int(bitPattern: arena.cpuPointer(of: a.kMeta)), metaBytes))
+                chunks.append((Int(bitPattern: arena.cpuPointer(of: a.vMeta)), metaBytes))
+            }
+            if poolBlocks > 0 {
+                let poolBase = arena.cpuPointer(of: a.pooled)
+                chunks.append((Int(bitPattern: poolBase), poolBlocks * nib))
+                chunks.append((Int(bitPattern: poolBase.advanced(by: L.polarRmsByteOff)), poolBlocks * 2))
+            }
+        }
+        let pendingCount = min(N, 4)
+        let idxBase = arena.cpuPointer(of: a.indexK)
+        let mask = Int(a.indexKRingMask)
+        let startP = N - pendingCount
+        for j in 0..<pendingCount {
+            let p = startP + j
+            let slot = (a.indexKRingMask == 0xFFFF_FFFF) ? p : (p & mask)
+            chunks.append((Int(bitPattern: idxBase.advanced(by: slot * L.polarPendingRowBytes)), L.polarPendingRowBytes))
+        }
+    }
+
     private func collectSaveMTPChunks(tokenCount N: Int, isRecurrentOnly: Bool) -> [(ptr: UnsafeRawPointer, bytes: Int)] {
         guard let mtp = self.mtp else { return [] }
         let a = mtp.attnState1
         let L = FNAttnKVLayout(a)
+        if L.isMZFPolar {
+            var rawChunks: [(addr: Int, bytes: Int)] = []
+            appendMZFPolarChunks(for: a, layout: L, tokenCount: N, isRecurrentOnly: isRecurrentOnly, isMTP: true, into: &rawChunks)
+            return rawChunks.map { (UnsafeRawPointer(bitPattern: $0.addr)!, $0.bytes) }
+        }
         var out: [(ptr: UnsafeRawPointer, bytes: Int)] = []
         if isRecurrentOnly {
             let lastRow = max(0, N - 1)
@@ -404,8 +502,17 @@ extension QWHyperStreamRuntime {
             if isSharedBase {
                 warm.store(name: plan.filename, blob: out, slot: nil, rootHash: nil, history: history, isSharedBase: true)
             } else if isIntermediate {
+                let kvModeCopy = kvMode
+                let hasMTPCopy = plan.hasMTP
+                let markerCopy = plan.effectiveMarker
                 warm.store(name: plan.filename, blob: out, slot: nil, rootHash: rootHash,
-                           history: history, isSharedBase: false, isBranchCheckpoint: true)
+                           history: history, isSharedBase: false, isBranchCheckpoint: true,
+                           protectingBranch: { cand in
+                               FNPrefixWarmStore.isPrefixAncestor(
+                                   name: cand, history: history, kvMode: kvModeCopy,
+                                   hasMTP: hasMTPCopy, dflashMarker: markerCopy
+                               )
+                           })
             } else if let resolvedSlot {
                 warm.store(name: plan.filename, blob: out, slot: resolvedSlot, rootHash: rootHash, history: history, isSharedBase: false)
             } else {
@@ -527,8 +634,20 @@ extension QWHyperStreamRuntime {
                           userInfo: [NSLocalizedDescriptionKey: "invalid HyperStream .qwcache header"])
         }
         let n = Int(hdr.tokenCount)
+        let liveKVCode = kvModeCode(kvMode)
+        if hdr.magic == FNPrefixHeader.magic, hdr.version == FNPrefixHeader.version,
+           (hdr.kvModeCode ^ liveKVCode) == 0x100 {
+            let fileHasPolar = (hdr.kvModeCode & 0x100) != 0
+            let hint = fileHasPolar
+                ? "restart with --mzf-mode auto/polar_nax or rebuild .qwcache"
+                : "restart with --mzf-mode off or rebuild .qwcache"
+            throw NSError(domain: "QWEngine", code: 3, userInfo: [
+                NSLocalizedDescriptionKey:
+                    "HyperStream .qwcache MZF layout mismatch (cache=\(fileHasPolar ? "polar" : "fp16"), live=\(mzfMode.usesPolarSidecars ? "polar" : "fp16")); \(hint)"
+            ])
+        }
         guard hdr.magic == FNPrefixHeader.magic, hdr.version == FNPrefixHeader.version,
-              hdr.kvModeCode == kvModeCode(kvMode),
+              hdr.kvModeCode == liveKVCode,
               Int(hdr.vocabCount) == vocab, Int(hdr.hiddenSize) == hidden,
               Int(hdr.widthSize) == width, Int(hdr.hcSize) == hc,
               n > 0, n <= activeCapacity else {
@@ -556,8 +675,9 @@ extension QWHyperStreamRuntime {
                               userInfo: [NSLocalizedDescriptionKey: "HyperStream .qwcache DFlash state or drafter geometry mismatch"])
             }
         }
+        let effectiveMarker = composePrefixMarker(dflashMarker: fileHasDFlash ? dflashPrefixMarker : nil)
         let hash = Self.fnPrefixHash(tokens: history[...], kvMode: kvMode, hasMTP: hasMTP,
-                                      dflashMarker: fileHasDFlash ? dflashPrefixMarker : nil)
+                                      dflashMarker: effectiveMarker)
         let filename = String(format: "fn_entry_%016llx_%d.qwcache", hash, n)
         ensureWarmPrefixStore(minimumByteLimit: data.count + (256 << 20))
         prefixCacheWarmStore?.store(name: filename, blob: data, slot: nil, rootHash: nil, history: history, isSharedBase: true)

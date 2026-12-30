@@ -430,18 +430,35 @@ extension QWEngineLifecycleActor {
         )
     }
 
+    nonisolated public func isVisionEnabled() -> Bool? {
+        statusBox.getVisionBackend()?.isVisionEnabled
+    }
+
+    nonisolated public func isVisionResident() -> Bool? {
+        statusBox.getVisionBackend()?.isLoaded
+    }
+
     nonisolated public func validateRequestCapabilities(_ request: ChatCompletionRequest) throws {
         guard !request.extractImageUrls().isEmpty || !request.extractVideoInputs().isEmpty else { return }
         let cfg = statusBox.getConfig()
-        guard cfg.loadVision else {
+        guard !cfg.visionDisabledExplicitly else {
             throw QWMultimodalError.badArgument(
                 "Vision tower is disabled (--no-load-vision). Enable --load-vision to process multimodal inputs."
             )
         }
         let state = statusBox.engineState()
         if state.isLoaded {
-            let visDepth = statusBox.getLoadedParamsInfo()?.modelDescriptor?.visDepth ?? 0
-            if !state.capabilities.contains(.vision) || visDepth <= 0
+            if let vb = statusBox.getVisionBackend() {
+                guard vb.isVisionEnabled else {
+                    throw QWMultimodalError.badArgument(
+                        "Vision tower is disabled (--no-load-vision). Enable --load-vision to process multimodal inputs."
+                    )
+                }
+                return
+            }
+            let desc = statusBox.getLoadedParamsInfo()?.modelDescriptor
+            let hasVisDesc = (desc?.visDepth ?? 0) > 0 || desc?.visionTowerConfig != nil
+            if !state.capabilities.contains(.vision) || !hasVisDesc
                 || !QWVisionOnDemandBackend.hasVisionWeights(modelPath: cfg.packPath) {
                 throw QWMultimodalError.badArgument("Loaded model does not support vision inputs.")
             }

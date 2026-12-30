@@ -86,10 +86,12 @@ kernel void qwg_mla_dsa_sparse_attn(
     const uint halfRank = p.kvLoraRank >> 1u;
     const uint kChunks = min(4u, (p.kvLoraRank + 255u) >> 8u);
 
+    const uint ropeDim = qw_mla_dsa_rope_dim(p);
+    const uint kPePolarOff = qw_mla_dsa_kpe_polar_scale_off(p);
     device const half* qRow = qAbs + ((size_t)t * p.qHeads + h) * p.kvLoraRank;
     for (uint k = d; k < p.kvLoraRank; k += 256u) shQAbs[k] = float(qRow[k]);
-    device const half* qrRow = mlaQFull + (size_t)t * p.qFullStride + p.qRopeOffset + h * p.ropeDim;
-    for (uint r = d; r < p.ropeDim; r += 256u) shQRope[r] = float(qrRow[r]);
+    device const half* qrRow = mlaQFull + (size_t)t * p.qFullStride + p.qRopeOffset + h * ropeDim;
+    for (uint r = d; r < ropeDim; r += 256u) shQRope[r] = float(qrRow[r]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float m = -1e30f;
@@ -112,11 +114,10 @@ kernel void qwg_mla_dsa_sparse_attn(
                 s0 = fma(shQAbs[col], qw_mla_read_kv_scalar((device const uchar*)kPool, pageK, pageOff, halfRank, col, p.kvMode), s0);
                 s0 = fma(shQAbs[halfRank + col], qw_mla_read_kv_scalar((device const uchar*)vPool, pageV, pageOff, halfRank, col, p.kvMode), s0);
             }
-            if (p.ropeDim > 0u) {
+            if (ropeDim > 0u) {
                 const uint kpIdx = (p.kPeRingMask != 0u) ? (j & p.kPeRingMask) : j;
-                device const half* kp = kPeCache + (size_t)kpIdx * p.ropeDim;
-                for (uint r = lane; r < p.ropeDim; r += 32u) {
-                    s0 = fma(shQRope[r], float(kp[r]), s0);
+                for (uint r = lane; r < ropeDim; r += 32u) {
+                    s0 = fma(shQRope[r], qw_mla_dsa_load_kpe_scalar(kPeCache, kpIdx, ropeDim, r, kPePolarOff), s0);
                 }
             }
             const float dotVal = simd_sum(s0) * scale;
@@ -154,14 +155,20 @@ kernel void qwg_mla_dsa_sparse_attn(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (p.hasSink != 0u) {
+    if (qw_mla_dsa_has_sink(p)) {
         const float sk = attnSink[h];
         if (sk > -1e29f) {
             const float mFinal = max(m, sk);
             const float corr = (m > -1e29f) ? exp(m - mFinal) : 0.0f;
             for (uint cChunk = 0u; cChunk < kChunks; ++cChunk) acc[cChunk] *= corr;
             lsum = lsum * corr + exp(sk - mFinal);
+            m = mFinal;
         }
+    }
+    const uint nearMLOff = qw_mla_dsa_near_ml_byte_off(p);
+    if (nearMLOff != 0u && d == 0u) {
+        ((device float2*)((device uchar*)uLatOut + nearMLOff))[(size_t)t * p.qHeads + h]
+            = float2(m * 1.4426950408889634f, lsum);
     }
     const float invL = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
     device half* dstU = uLatOut + ((size_t)t * p.qHeads + h) * p.kvLoraRank;

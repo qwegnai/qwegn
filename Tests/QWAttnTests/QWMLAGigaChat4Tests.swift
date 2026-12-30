@@ -236,7 +236,7 @@ final class QWMLAGigaChat4Tests: XCTestCase {
             let cache = try QWKVCache(hal: hal, arena: arena, layers: [1], mode: kvMode, geometry: geo)
             let seq = try cache.allocate(promptTokens: 8)
             let kv = try cache.layerViews(seq, layer: 1)
-            let op = try QWMLAAttnOperator(hal: hal, geometry: geo, numAttnLayers: 1, maxContext: 128, maxPrefillChunk: 8)
+            let op = try QWMLAAttnOperator(hal: hal, geometry: geo, numAttnLayers: 1, maxContext: 128, maxPrefillChunk: 8, mzfMode: .off)
 
             let lp = op.region.pointer.advanced(by: op.mlaLatentScratch.offset).assumingMemoryBound(to: UInt16.self)
             for i in 0..<rawStride { lp[i] = Float16(latVals[i]).bitPattern }
@@ -518,7 +518,9 @@ final class QWMLAGigaChat4Tests: XCTestCase {
         )
         XCTAssertTrue(opMTP.layers[0].hasIndexer)
         XCTAssertFalse(opMTP.layers[1].hasIndexer)
-        let expectedStash = 8 * idxD * 2 + 8 * ropeD * 2 + 5 * ropeD * 2
+        let idxRowBytes = opMTP.mzfMode.usesPolarSidecars ? (idxD / 2 + 2) : (idxD * 2)
+        let ropeRowBytes = opMTP.mzfMode.usesPolarSidecars ? (ropeD + 2) : (ropeD * 2)
+        let expectedStash = 8 * idxRowBytes + 8 * ropeRowBytes + 5 * ropeRowBytes
         XCTAssertEqual(opMTP.liveSessionStashBytes(trunkPosition: 8, mtpLayerIndex: 1, mtpPosition: 5), expectedStash)
 
         let qbDenseRows = qHeads * (nopeD + ropeD)

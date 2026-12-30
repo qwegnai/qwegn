@@ -33,9 +33,11 @@ extension QWGemmSWAR {
         bits: Int = 3,
         useNAX: Bool,
         hasMoESoftcap: Bool = false,
-        swigluClamps: [QWSwiGLUClampSpec] = []
+        swigluClamps: [QWSwiGLUClampSpec] = [],
+        swigluRotated: Bool? = nil
     ) -> [QWHalPipelineSpec] {
         guard bits == 3 else { return [] }
+        let sr = swigluRotated
         var specs: [QWHalPipelineSpec] = [
             QWHalPipelineSpec(name: "qwg_quant_a8_perrow"),
             QWHalPipelineSpec(name: "qwg_moe_compact_swar3_gateup_f32"),
@@ -51,10 +53,10 @@ extension QWGemmSWAR {
         let guS = useNAX ? "qwg_moe_swar3_gateup_swiglu_nax" : "qwg_moe_swar3_gateup_swiglu_sg"
         let dn = useNAX ? "qwg_moe_swar3_down_nax" : "qwg_moe_swar3_down_sg"
         specs.append(QWHalPipelineSpec(name: gu))
-        specs.append(QWHalPipelineSpec(name: guS))
+        specs.append(QWHalPipelineSpec(name: guS, swigluRotated: sr))
         specs.append(QWHalPipelineSpec(name: dn))
         for clamp in swigluClamps {
-            specs.append(QWHalPipelineSpec(name: guS, swigluClamp: clamp))
+            specs.append(QWHalPipelineSpec(name: guS, swigluClamp: clamp, swigluRotated: sr))
         }
         return specs
     }
@@ -164,13 +166,18 @@ extension QWGemmSWAR {
             throw QWGemmError.badWeights("encodeMoEGateUp \(bank.formatName) requires SWAR_W3 and simdgroup MMA")
         }
         let tokens = resolveQuantTokens(xe: xe, k: bank.k)
-        let scratch = try QWGemmW4A8.resolveScratch(hal: hal, explicit: explicitScratch, rows: tokens, k: bank.k)
-        guard scratch.maxRows >= tokens && scratch.maxK >= bank.k else {
-            throw QWGemmError.badWeights("QWW4A8Scratch too small for SWAR MoE gateUp \(tokens)x\(bank.k)")
+        let xqBytes = align256(tokens * bank.k)
+        let xscBytes = align256(tokens * 4)
+        let needBytes = xqBytes + xscBytes
+        let scratch = try explicitScratch ?? QWGemmW4A8.resolveMoEScratch(hal: hal, rows: tokens, k: bank.k)
+        guard scratch.byteLength >= needBytes else {
+            throw QWGemmError.badWeights("QWW4A8Scratch byteLength \(scratch.byteLength) < SWAR MoE gateUp \(needBytes)")
         }
+        let xqOffset = scratch.xqOffset
+        let xscOffset = scratch.xqOffset + xqBytes
         try encodeQuantA8PerRow(
             enc, hal: hal, x: xe, rows: tokens, k: bank.k,
-            dstBuffer: scratch.buffer, xqOffset: scratch.xqOffset, xscOffset: scratch.xscOffset,
+            dstBuffer: scratch.buffer, xqOffset: xqOffset, xscOffset: xscOffset,
             scratchForTag: scratch
         )
         let useNAX = hal.caps.isMetal4TensorCapable
@@ -186,8 +193,8 @@ extension QWGemmSWAR {
         )
         enc.setComputePipelineState(try hal.pipeline(groupedGateUpKernelName(useNAX: useNAX)))
         bank.blocks.bind(enc, index: 0)
-        enc.setBuffer(scratch.buffer, offset: scratch.xqOffset, index: 1)
-        enc.setBuffer(scratch.buffer, offset: scratch.xscOffset, index: 2)
+        enc.setBuffer(scratch.buffer, offset: xqOffset, index: 1)
+        enc.setBuffer(scratch.buffer, offset: xscOffset, index: 2)
         gu16.bind(enc, index: 3)
         enc.bindTensors(expertOff, tileE, tileR, tileCount, startIndex: 4)
         enc.setPod(grp, index: 8)
@@ -218,13 +225,18 @@ extension QWGemmSWAR {
             throw QWGemmError.badWeights("encodeMoEGateUpSwiGLU \(bank.formatName) requires SWAR_W3, I%32==0, K%64==0")
         }
         let tokens = resolveQuantTokens(xe: xe, k: bank.k)
-        let scratch = try QWGemmW4A8.resolveScratch(hal: hal, explicit: explicitScratch, rows: tokens, k: bank.k)
-        guard scratch.maxRows >= tokens && scratch.maxK >= bank.k else {
-            throw QWGemmError.badWeights("QWW4A8Scratch too small for SWAR MoE gateUpSwiGLU \(tokens)x\(bank.k)")
+        let xqBytes = align256(tokens * bank.k)
+        let xscBytes = align256(tokens * 4)
+        let needBytes = xqBytes + xscBytes
+        let scratch = try explicitScratch ?? QWGemmW4A8.resolveMoEScratch(hal: hal, rows: tokens, k: bank.k)
+        guard scratch.byteLength >= needBytes else {
+            throw QWGemmError.badWeights("QWW4A8Scratch byteLength \(scratch.byteLength) < SWAR MoE gateUpSwiGLU \(needBytes)")
         }
+        let xqOffset = scratch.xqOffset
+        let xscOffset = scratch.xqOffset + xqBytes
         try encodeQuantA8PerRow(
             enc, hal: hal, x: xe, rows: tokens, k: bank.k,
-            dstBuffer: scratch.buffer, xqOffset: scratch.xqOffset, xscOffset: scratch.xscOffset,
+            dstBuffer: scratch.buffer, xqOffset: xqOffset, xscOffset: xscOffset,
             scratchForTag: scratch
         )
         let useNAX = hal.caps.isMetal4TensorCapable
@@ -238,12 +250,13 @@ extension QWGemmSWAR {
             experts: packedExperts, n: UInt32(rowsPerExpert), k: UInt32(bank.k),
             kg: UInt32(bank.k / 64), rowTiles: 0, colTiles: UInt32(colTiles)
         )
+        let swRot: Bool? = (bank.isRotated != hal.weightBasis.rotatesActivations) ? bank.isRotated : nil
         enc.setComputePipelineState(try hal.pipeline(
-            groupedGateUpSwiGLUKernelName(useNAX: useNAX), swigluClamp: swigluClamp
+            groupedGateUpSwiGLUKernelName(useNAX: useNAX), swigluClamp: swigluClamp, swigluRotated: swRot
         ))
         bank.blocks.bind(enc, index: 0)
-        enc.setBuffer(scratch.buffer, offset: scratch.xqOffset, index: 1)
-        enc.setBuffer(scratch.buffer, offset: scratch.xscOffset, index: 2)
+        enc.setBuffer(scratch.buffer, offset: xqOffset, index: 1)
+        enc.setBuffer(scratch.buffer, offset: xscOffset, index: 2)
         out16.bind(enc, index: 3)
         enc.bindTensors(expertOff, tileE, tileR, tileCount, startIndex: 4)
         enc.setPod(grp, index: 8)
@@ -286,7 +299,7 @@ extension QWGemmSWAR {
             xscOffset = xqOffset + xqBytes
             tagScratch = nil
         } else {
-            let scratch = try QWGemmW4A8.resolveScratch(hal: hal, explicit: explicitScratch, rows: pairs, k: bank.k)
+            let scratch = try explicitScratch ?? QWGemmW4A8.resolveMoEScratch(hal: hal, rows: pairs, k: bank.k)
             guard scratch.byteLength >= needBytes else {
                 throw QWGemmError.badWeights("QWW4A8Scratch byteLength \(scratch.byteLength) < SWAR MoE down \(needBytes)")
             }

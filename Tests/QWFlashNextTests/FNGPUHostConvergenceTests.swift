@@ -96,8 +96,15 @@ final class FNGPUHostConvergenceTests: XCTestCase {
         let est = QWEngineDriver.estimateContextMemory(
             descriptor: med35B, contextTokens: 8192, kvMode: .f16, mtpDrafts: 3, mtpBackend: "mtp"
         )
+        let hostCaps = QWEngineDriver.currentHostMZFHardwareCaps
+        let effMZF = QWMZFPolicy.resolvedMode(
+            descriptor: med35B, requested: .auto,
+            isMetal4TensorCapable: hostCaps.isMetal4TensorCapable,
+            supportsSimdgroupMMA: hostCaps.supportsSimdgroupMMA
+        )
         let expectedFixed = QWHyperStreamRuntime.fixedRuntimeScratchBytes(
-            descriptor: med35B, hasMTP: true, hasDFlash: false, dflashScratchBytes: 0, capacity: 8192
+            descriptor: med35B, hasMTP: true, hasDFlash: false, dflashScratchBytes: 0,
+            capacity: 8192, mzfMode: effMZF
         )
         let expectedPrefill = QWHyperStreamRuntime.prefillActivationBytes(
             descriptor: med35B, maxRows: 512, capacity: 8192

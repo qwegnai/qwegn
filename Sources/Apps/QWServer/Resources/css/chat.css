@@ -521,32 +521,6 @@
   background: #070a0f;
 }
 
-.md-thinking {
-  border: 1px solid rgba(167, 139, 250, 0.25);
-  border-radius: var(--radius-sm);
-  background: var(--prefill-soft);
-  padding: 6px 10px;
-  margin-bottom: 8px;
-}
-
-.md-thinking summary {
-  cursor: pointer;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--prefill);
-  user-select: none;
-}
-
-.md-thinking pre {
-  margin: 8px 0 2px;
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: var(--ink-secondary);
-}
-
 .chat-tool-call-card {
   border: 1px solid rgba(56, 189, 248, 0.3);
   border-radius: var(--radius-sm);

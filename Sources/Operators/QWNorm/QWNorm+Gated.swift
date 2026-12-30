@@ -42,7 +42,7 @@ extension QWNorm {
         var eps: Float
         var gatingWeight: Float
         var rowTile: UInt32
-        var pad0: UInt32 = 0
+        var outRowStride: UInt32 = 0
     }
 
     private struct GatedSandwichParams {
@@ -85,11 +85,72 @@ extension QWNorm {
         return bits << bitShift
     }
 
-    private static func optimalRowTile(rows: Int, hidden D: Int) -> Int {
+    private static func optimalRowTile(rows: Int, hidden D: Int, rank: Int = 16) -> Int {
         guard rows >= 64 else { return 1 }
-        // Keep TG SRAM (rowTile * D * 2 + 640 B static) <= 11,468 B (5 TGs/core on 56 KiB AGX).
-        let maxTile = max(1, (11_468 - 640) / max(1, D * 2))
+        // At tptg=512 (rank>=16), max AGX residency is 2 TGs/core (<= 24 KiB/TG); at 256T keep <= 11.4 KiB.
+        let budget = (rank >= 16) ? 22_000 : 11_468
+        let maxTile = max(1, (budget - 640) / max(1, D * 2))
         return min(4, maxTile)
+    }
+
+    private static func encodeMultiTGStageHG1(
+        _ enc: any MTLComputeCommandEncoder,
+        scratch: any MTLBuffer,
+        g1ByteOffset: Int,
+        xSlice: QWTensorValue,
+        weights: QWGatedNormWeights,
+        params: inout GatedNormParams,
+        chunkRows: Int,
+        hidden D: Int,
+        useWideG1: Bool,
+        psoHG1: (any MTLComputePipelineState)?,
+        psoH: (any MTLComputePipelineState)?,
+        psoG1: (any MTLComputePipelineState)?
+    ) {
+        if let psoHG1 {
+            enc.setComputePipelineState(psoHG1)
+            xSlice.bind(enc, index: 0)
+            weights.weight.bind(enc, index: 1)
+            weights.gateUp.bind(enc, index: 2)
+            enc.setBuffer(scratch, offset: 0, index: 3)
+            enc.setBuffer(scratch, offset: g1ByteOffset, index: 4)
+            enc.setBytes(&params, length: MemoryLayout<GatedNormParams>.stride, index: 5)
+            enc.setThreadgroupMemoryLength(max(32, ((min(D, 4096) * 4 + 15) & ~15)), index: 0)
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: weights.rank, height: chunkRows, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                pipeline: psoHG1
+            )
+            enc.memoryBarrier(scope: .buffers)
+        } else if let psoH, let psoG1 {
+            let g1Tptg = useWideG1 ? 256 : ((chunkRows >= 32) ? 256 : 32)
+            let g1RowGroups = useWideG1
+                ? ((chunkRows + 3) / 4)
+                : ((chunkRows + (g1Tptg / 32) * 4 - 1) / ((g1Tptg / 32) * 4))
+            enc.setComputePipelineState(psoH)
+            xSlice.bind(enc, index: 0)
+            weights.weight.bind(enc, index: 1)
+            enc.setBuffer(scratch, offset: 0, index: 2)
+            enc.setBytes(&params, length: MemoryLayout<GatedNormParams>.stride, index: 3)
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: chunkRows, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                pipeline: psoH
+            )
+            enc.memoryBarrier(scope: .buffers)
+            enc.setComputePipelineState(psoG1)
+            enc.setBuffer(scratch, offset: 0, index: 0)
+            weights.gateUp.bind(enc, index: 1)
+            enc.setBuffer(scratch, offset: g1ByteOffset, index: 2)
+            enc.setBytes(&params, length: MemoryLayout<GatedNormParams>.stride, index: 3)
+            enc.setThreadgroupMemoryLength(useWideG1 ? ((D * 4 + 15) & ~15) : 16, index: 0)
+            enc.dispatchCheckedThreadgroups(
+                MTLSize(width: weights.rank, height: g1RowGroups, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: g1Tptg, height: 1, depth: 1),
+                pipeline: psoG1
+            )
+            enc.memoryBarrier(scope: .buffers)
+        }
     }
 
     private static func encodeMultiTGGatedPass(
@@ -103,8 +164,10 @@ extension QWNorm {
         eps: Float,
         flags: UInt32,
         xRot32: QWTensorValue?,
-        xPlain32: QWTensorValue?
+        xPlain32: QWTensorValue?,
+        outRowStride: Int? = nil
     ) throws {
+        let resolvedOutStride = outRowStride ?? D
         let scratch = hal.gatedNormScratch
         let maxHScratchBytes = 4_194_304
         let g1ByteOffset = 4_194_304
@@ -123,8 +186,9 @@ extension QWNorm {
         var r0 = 0
         while r0 < rows {
             let chunkRows = min(maxChunkRows, rows - r0)
-            let rowGroups4 = (chunkRows + 3) / 4
             let useWideG1 = !useFusedHG1 && (D <= 4096) && (chunkRows <= 32)
+            let downRowTile = (chunkRows >= 32) ? 32 : 4
+            let downTptg = (chunkRows <= 4) ? 64 : 256
             var chunkFlags = flags
             if useWideG1 { chunkFlags |= 512 }
             if xIsF32 { chunkFlags |= 4096 }
@@ -132,7 +196,10 @@ extension QWNorm {
             let xSlice = (r0 == 0 && chunkRows == rows)
                 ? x : x.slice(byteOffset: r0 * D * xElemBytes, count: chunkRows * D, dtype: x.shape.dtype)
             let outSlice = (r0 == 0 && chunkRows == rows)
-                ? outOrRes : outOrRes.slice(byteOffset: r0 * D * outElemBytes, count: chunkRows * D, dtype: outOrRes.shape.dtype)
+                ? outOrRes : outOrRes.slice(
+                    byteOffset: r0 * resolvedOutStride * outElemBytes,
+                    count: (chunkRows - 1) * resolvedOutStride + D,
+                    dtype: outOrRes.shape.dtype)
             let rotSlice = xRot32.map {
                 (r0 == 0 && chunkRows == rows) ? $0 : $0.slice(byteOffset: r0 * D * 4, count: chunkRows * D, dtype: .f32)
             }
@@ -140,55 +207,15 @@ extension QWNorm {
                 (r0 == 0 && chunkRows == rows) ? $0 : $0.slice(byteOffset: r0 * D * 4, count: chunkRows * D, dtype: .f32)
             }
             var params = GatedNormParams(
-                rows: UInt32(chunkRows),
-                hidden: UInt32(D),
-                rank: UInt32(weights.rank),
-                flags: chunkFlags,
-                eps: eps,
-                gatingWeight: weights.gatingWeight,
-                rowTile: 1
+                rows: UInt32(chunkRows), hidden: UInt32(D), rank: UInt32(weights.rank),
+                flags: chunkFlags, eps: eps, gatingWeight: weights.gatingWeight,
+                rowTile: UInt32(downRowTile), outRowStride: UInt32(resolvedOutStride)
             )
-
-            if let psoHG1 {
-                enc.setComputePipelineState(psoHG1)
-                xSlice.bind(enc, index: 0)
-                weights.weight.bind(enc, index: 1)
-                weights.gateUp.bind(enc, index: 2)
-                enc.setBuffer(scratch, offset: 0, index: 3)
-                enc.setBuffer(scratch, offset: g1ByteOffset, index: 4)
-                enc.setBytes(&params, length: MemoryLayout<GatedNormParams>.stride, index: 5)
-                enc.dispatchCheckedThreadgroups(
-                    MTLSize(width: weights.rank, height: chunkRows, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
-                    pipeline: psoHG1
-                )
-                enc.memoryBarrier(scope: .buffers)
-            } else if let psoH, let psoG1 {
-                enc.setComputePipelineState(psoH)
-                xSlice.bind(enc, index: 0)
-                weights.weight.bind(enc, index: 1)
-                enc.setBuffer(scratch, offset: 0, index: 2)
-                enc.setBytes(&params, length: MemoryLayout<GatedNormParams>.stride, index: 3)
-                enc.dispatchCheckedThreadgroups(
-                    MTLSize(width: chunkRows, height: 1, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
-                    pipeline: psoH
-                )
-                enc.memoryBarrier(scope: .buffers)
-
-                enc.setComputePipelineState(psoG1)
-                enc.setBuffer(scratch, offset: 0, index: 0)
-                weights.gateUp.bind(enc, index: 1)
-                enc.setBuffer(scratch, offset: g1ByteOffset, index: 2)
-                enc.setBytes(&params, length: MemoryLayout<GatedNormParams>.stride, index: 3)
-                enc.dispatchCheckedThreadgroups(
-                    MTLSize(width: weights.rank, height: rowGroups4, depth: 1),
-                    threadsPerThreadgroup: MTLSize(width: useWideG1 ? 256 : 32, height: 1, depth: 1),
-                    pipeline: psoG1
-                )
-                enc.memoryBarrier(scope: .buffers)
-            }
-
+            encodeMultiTGStageHG1(
+                enc, scratch: scratch, g1ByteOffset: g1ByteOffset, xSlice: xSlice,
+                weights: weights, params: &params, chunkRows: chunkRows, hidden: D,
+                useWideG1: useWideG1, psoHG1: psoHG1, psoH: psoH, psoG1: psoG1
+            )
             enc.setComputePipelineState(psoDown)
             enc.setBuffer(scratch, offset: 0, index: 0)
             enc.setBuffer(scratch, offset: g1ByteOffset, index: 1)
@@ -198,14 +225,12 @@ extension QWNorm {
             (rotSlice ?? plainSlice ?? outSlice).bind(enc, index: 5)
             (plainSlice ?? rotSlice ?? outSlice).bind(enc, index: 6)
             enc.dispatchCheckedThreadgroups(
-                MTLSize(width: (D + 255) / 256, height: rowGroups4, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1),
+                MTLSize(width: (D + downTptg - 1) / downTptg, height: (chunkRows + downRowTile - 1) / downRowTile, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: downTptg, height: 1, depth: 1),
                 pipeline: psoDown
             )
             r0 += chunkRows
-            if r0 < rows {
-                enc.memoryBarrier(scope: .buffers)
-            }
+            if r0 < rows { enc.memoryBarrier(scope: .buffers) }
         }
     }
 
@@ -221,26 +246,34 @@ extension QWNorm {
         applyFwht32: Bool = true,
         xRot32: QWTensorValue? = nil,
         xPlain32: QWTensorValue? = nil,
-        skipRot32: Bool = false
+        skipRot32: Bool = false,
+        outRowStride: Int? = nil
     ) throws {
         let D = hidden ?? hal.geometry.hidden
-        guard D > 0, D <= 8192 else {
-            throw QWNormError.geometryTooWide("GatedNorm hidden \(D) must be in 1...8192")
+        let outStride = outRowStride ?? D
+        guard D > 0, D <= 8192, outStride >= D else {
+            throw QWNormError.geometryTooWide("GatedNorm hidden \(D) must be in 1...8192 with outRowStride >= hidden")
         }
         if applyFwht32 && D % 32 != 0 {
             throw QWNormError.geometryTooWide("GatedNorm applyFwht32 requires hidden (\(D)) % 32 == 0")
         }
         let elems = x.shape.elementCount
         guard (x.shape.dtype == .f16 || x.shape.dtype == .f32), out.shape.dtype == .f16,
-              elems > 0, elems % D == 0, out.shape.elementCount >= elems else {
+              elems > 0, elems % D == 0 else {
             throw QWNormError.badShape("GatedNorm requires f16|f32 x and f16 out multiples of hidden \(D)")
         }
         let rows = elems / D
+        guard out.shape.elementCount >= (rows - 1) * outStride + D else {
+            throw QWNormError.badShape("GatedNorm out length \(out.shape.elementCount) < required \((rows - 1) * outStride + D)")
+        }
         var flags = try validateGatedWeights(weights, hidden: D, bitShift: 0)
         if applyFwht32 { flags |= 16 }
         if x.shape.dtype == .f32 { flags |= 4096 }
         let emitMoE = (xPlain32 != nil || xRot32 != nil)
         if emitMoE {
+            guard outStride == D else {
+                throw QWNormError.badShape("GatedNorm MoE bridge requires contiguous outRowStride == hidden")
+            }
             guard let plain = xPlain32, plain.shape.dtype == .f32, plain.shape.elementCount >= elems else {
                 throw QWNormError.badShape("GatedNorm MoE bridge requires xPlain32[\(elems)] f32")
             }
@@ -258,12 +291,12 @@ extension QWNorm {
             try encodeMultiTGGatedPass(
                 enc, hal: hal, x: x, weights: weights, outOrRes: out,
                 rows: rows, hidden: D, eps: resolvedEps, flags: flags,
-                xRot32: xRot32, xPlain32: xPlain32
+                xRot32: xRot32, xPlain32: xPlain32, outRowStride: outStride
             )
             return
         }
 
-        let rowTile = optimalRowTile(rows: rows, hidden: D)
+        let rowTile = optimalRowTile(rows: rows, hidden: D, rank: weights.rank)
         let tgHBytes = ((max(256, rowTile * D * 2) + 15) & ~15)
         var params = GatedNormParams(
             rows: UInt32(rows),
@@ -272,7 +305,8 @@ extension QWNorm {
             flags: flags,
             eps: resolvedEps,
             gatingWeight: weights.gatingWeight,
-            rowTile: UInt32(rowTile)
+            rowTile: UInt32(rowTile),
+            outRowStride: UInt32(outStride)
         )
         let pso = try hal.pipeline("qwg_gated_rmsnorm_f16")
         let effMax = pso.effectiveMaxThreadsPerThreadgroup
@@ -379,7 +413,7 @@ extension QWNorm {
             return
         }
 
-        let rowTile = optimalRowTile(rows: rows, hidden: D)
+        let rowTile = optimalRowTile(rows: rows, hidden: D, rank: max(postWeights.rank, preW.rank))
         let tgHBytes = ((max(256, rowTile * D * 2) + 15) & ~15)
         var params = GatedSandwichParams(
             rows: UInt32(rows),

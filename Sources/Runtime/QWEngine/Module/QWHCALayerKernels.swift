@@ -15,7 +15,7 @@ final class HCALayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
 
     override func encodeAttention(_ context: QWLayerDecodeContext) throws {
         let driver = context.driver
-        var enc = context.enc
+        var enc = driver.activeEnc ?? context.enc
         func mark(_ stage: String) {
             driver.profileStage(stage)
             if let a = driver.activeEnc { enc = a }
@@ -63,7 +63,7 @@ final class HCALayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
 
     override func encodeAttentionPrefill(_ context: QWLayerPrefillContext) throws {
         let driver = context.driver
-        var enc = context.enc
+        var enc = driver.activeEnc ?? context.enc
         func mark(_ stage: String) -> (any MTLComputeCommandEncoder)? {
             driver.profileStage(stage)
             if let a = driver.activeEnc { enc = a }
@@ -90,17 +90,26 @@ final class HCALayerKernel: DenseLayerKernel, QWLayerKernel, @unchecked Sendable
         let zOutRows = driver.prefixRows(hca.zGatedScratch, rows: T, cols: hca.zOutStride, dt: .f16)
 
         _ = mark("hca.in_proj")
-        try driver.gemmBatchedH16(enc, m: T, n: wFusedIn.n, k: H, x: activeLn1, wQ4: wFusedIn, y16: fusedInRows)
+        let ln1Lease = driver.pendingPrefillLn1Lease
+        driver.pendingPrefillLn1Lease = nil
+        try driver.gemmBatchedH16(
+            enc, m: T, n: wFusedIn.n, k: H, x: activeLn1, wQ4: wFusedIn, y16: fusedInRows,
+            quantLease: ln1Lease)
         _ = mark("hca.in_prep")
         hca.encodeInPrepAndCompress(enc, hcaW: hcaW, hcaLayer: hcaIdx, pos0: pos, rows: T, physicalLayer: p)
+        driver.hal.w4a8Scratch?.invalidateQuantTag()
+        var qrLease: QWA8QuantLease? = nil
         if hca.learnedIndexerAllocated, let idxWQB = hcaW.indexerWQB, let idxQ = hca.idxQScratch {
             _ = mark("hca.idx_select")
             let idxQRows = driver.prefixRows(idxQ, rows: T, cols: idxWQB.n, dt: .f16)
-            try driver.gemmBatchedH16(enc, m: T, n: idxWQB.n, k: hca.qLoraRank, x: qrRows, wQ4: idxWQB, y16: idxQRows)
+            qrLease = try driver.gemmBatchedH16(
+                enc, m: T, n: idxWQB.n, k: hca.qLoraRank, x: qrRows, wQ4: idxWQB, y16: idxQRows)
             hca.encodeLearnedIndexerSelection(enc, hcaW: hcaW, ln1: activeLn1, hcaLayer: hcaIdx, pos0: pos, rows: T, physicalLayer: p)
         }
         _ = mark("hca.q_up_proj")
-        try driver.gemmBatchedH16(enc, m: T, n: wQUpGate.n, k: hca.qLoraRank, x: qrRows, wQ4: wQUpGate, y16: qUpRows)
+        try driver.gemmBatchedH16(
+            enc, m: T, n: wQUpGate.n, k: hca.qLoraRank, x: qrRows, wQ4: wQUpGate, y16: qUpRows,
+            quantLease: qrLease)
         hca.encodeQPrepAttendVHAAndWoA(
             enc, hcaW: hcaW, zGatedOut: zOutRows,
             hcaLayer: hcaIdx, pos0: pos, rows: T, physicalLayer: p,

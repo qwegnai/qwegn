@@ -5,6 +5,7 @@
 // consumer, the story belongs to the engine.
 
 import Foundation
+import QWCore
 
 /// What the prefix cache did for one turn. Absent when no cache
 /// answered: a cache that was never asked is not a cache of zero.
@@ -115,6 +116,8 @@ public struct QWEngineReport: Sendable {
     /// Absent when the engine does not report one: a container that was
     /// guessed from the path is a claim about nothing.
     public var weightFormat: String?
+    /// Loaded LM-head container label when distinct from or reported alongside trunk `weightFormat`.
+    public var headFormat: String?
     /// Why the size-preserving family was declined, when it was. Absent when
     /// the model's own bytes are the container, and when the engine does not
     /// report one.
@@ -131,6 +134,12 @@ public struct QWEngineReport: Sendable {
     public var gpuWaiterCount: Int?
     /// Cumulative Metal command-buffer errors observed by this engine instance.
     public var commandBufferErrors: Int?
+    /// Effective runtime-resolved MZF-KV mode (e.g. `.zonocone`, `.polarNAX`, `.off`).
+    public var resolvedMZFMode: QWMZFMode
+    /// Active speculative draft count actually wired on the loaded runtime (`0` when no drafter loaded).
+    public var activeSpeculativeDrafts: Int?
+    /// Active speculative backend label actually wired on the loaded runtime.
+    public var activeSpeculativeBackend: String?
 
     /// The detail lines, ending with a newline when there are any.
     public var detailText: String {
@@ -143,13 +152,17 @@ public struct QWEngineReport: Sendable {
                 pipelineSeconds: Double? = nil, loadTiming: QWLoadTimingBreakdown? = nil,
                 detailLines: String = "",
                 contextCapacity: Int? = nil, weightFormat: String? = nil,
+                headFormat: String? = nil,
                 weightFormatDeclineReason: String? = nil,
                 pleResidencyNote: String? = nil,
                 freeKVPages: Int? = nil,
                 allocatedKVPages: Int? = nil,
                 activePrimarySteps: Int? = nil,
                 gpuWaiterCount: Int? = nil,
-                commandBufferErrors: Int? = nil) {
+                commandBufferErrors: Int? = nil,
+                resolvedMZFMode: QWMZFMode = .off,
+                activeSpeculativeDrafts: Int? = nil,
+                activeSpeculativeBackend: String? = nil) {
         self.capacityLog = capacityLog
         self.arenaBytes = arenaBytes
         self.weightUsedBytes = weightUsedBytes
@@ -160,6 +173,7 @@ public struct QWEngineReport: Sendable {
         self.detailLines = detailLines
         self.contextCapacity = contextCapacity
         self.weightFormat = weightFormat
+        self.headFormat = headFormat
         self.weightFormatDeclineReason = weightFormatDeclineReason
         self.pleResidencyNote = pleResidencyNote
         self.freeKVPages = freeKVPages
@@ -167,5 +181,8 @@ public struct QWEngineReport: Sendable {
         self.activePrimarySteps = activePrimarySteps
         self.gpuWaiterCount = gpuWaiterCount
         self.commandBufferErrors = commandBufferErrors
+        self.resolvedMZFMode = resolvedMZFMode
+        self.activeSpeculativeDrafts = activeSpeculativeDrafts
+        self.activeSpeculativeBackend = activeSpeculativeBackend
     }
 }

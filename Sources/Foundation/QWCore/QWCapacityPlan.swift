@@ -41,6 +41,14 @@ public struct QWCapacityPlan: Equatable, Sendable {
                               maxFittingContext: maxFitting, fits: required <= availableBytes)
     }
 
+    /// Returns a copy with an exact non-linear `maxFittingContext` reconciled against dynamic scratch.
+    public func withMaxFittingContext(_ maxFitting: Int) -> QWCapacityPlan {
+        QWCapacityPlan(
+            context: context, yarnFactor: yarnFactor, requiredBytes: requiredBytes,
+            maxFittingContext: max(0, maxFitting), fits: fits
+        )
+    }
+
     /// Stepped KV allocation quantum (8,192 tokens, matching oMLX QSAKVCache).
     public static let kvStepTokens = 8_192
 
@@ -80,9 +88,11 @@ public struct QWContextMemoryEstimate: Sendable, Equatable {
     public let availableBytes: Int
     public let maxFittingContext: Int
     public let fits: Bool
+    public let residentExpertsPerLayer: Int?
 
     public init(contextTokens: Int, weightsBytes: Int, kvBytes: Int, scratchAndStateBytes: Int,
-                requiredBytes: Int, availableBytes: Int, maxFittingContext: Int, fits: Bool) {
+                requiredBytes: Int, availableBytes: Int, maxFittingContext: Int, fits: Bool,
+                residentExpertsPerLayer: Int? = nil) {
         self.contextTokens = contextTokens
         self.weightsBytes = weightsBytes
         self.kvBytes = kvBytes
@@ -91,6 +101,7 @@ public struct QWContextMemoryEstimate: Sendable, Equatable {
         self.availableBytes = availableBytes
         self.maxFittingContext = maxFittingContext
         self.fits = fits
+        self.residentExpertsPerLayer = residentExpertsPerLayer
     }
 }
 

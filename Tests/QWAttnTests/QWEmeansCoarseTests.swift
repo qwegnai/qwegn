@@ -16,7 +16,9 @@ final class QWEmeansCoarseTests: XCTestCase {
     static let geometry = QWLSATests.geometry
 
     private static func makeLSA(maxContext: Int, budget: Int, clusterBlock: Int) throws -> QWLSAOperator {
-        let cfg = QWLSAConfig(mode: .svd, budget: budget, clusterBlock: clusterBlock)
+        let cfg = QWLSAConfig(
+            mode: .svd, budget: budget, clusterBlock: clusterBlock,
+            explicitClusterBlock: true, mzfMode: .off)
         let inDim = geometry.lsaInputDim
         let basis = QWLSASidecar.synthesizeDeterministicOrthogonalBasis(inDim: inDim, indexDim: 64, seed: 101)
         let lw = QWLSAOperator.LayerWeights(physicalLayer: 3, wqIdxF16: basis, wkIdxF16: basis)
@@ -710,5 +712,20 @@ final class QWEmeansCoarseTests: XCTestCase {
                          T, flatDec.min()!, md(flatDec), emDec.min()!, md(emDec), flatDec.min()! / emDec.min()!,
                          flatPre.min()!, md(flatPre), emPre.min()!, md(emPre), flatPre.min()! / emPre.min()!))
         }
+    }
+
+    func testTruncatePositionRewindsEmeansMacroWatermarks() throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true", "Requires Apple Silicon GPU")
+        let op = try Self.makeLSA(maxContext: 16_384, budget: 512, clusterBlock: 4096)
+        let state = try op.makeSessionState(maxContext: 16_384)
+        XCTAssertTrue(op.isEmeansCoarse)
+        for i in 0..<state.emeansWatermarks.count { state.emeansWatermarks[i] = 1 }
+        op.truncatePosition(4095, in: state)
+        XCTAssertTrue(state.emeansWatermarks.allSatisfy { $0 == 0 },
+                      "truncatePosition(4095) must rewind 4096-token macro watermark from 1 to 0")
+        for i in 0..<state.emeansWatermarks.count { state.emeansWatermarks[i] = 3 }
+        op.truncatePosition(8192, in: state)
+        XCTAssertTrue(state.emeansWatermarks.allSatisfy { $0 == 2 },
+                      "truncatePosition(8192) must rewind 4096-token macro watermark from 3 to 2")
     }
 }

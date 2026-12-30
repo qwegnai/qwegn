@@ -40,6 +40,13 @@ extension QWEngineDriver {
             self.bProjF16 = bProjF16; self.fB = fB; self.gB = gB
         }
     }
+    struct Rank1AdapterW: @unchecked Sendable {
+        let a: QWTensorValue
+        let b: QWTensorValue
+        let inDim: Int
+        let outDim: Int
+        let alphaOverRank: Float
+    }
     final class AttnW: @unchecked Sendable {
         let qkvProj: QWWeightView
         let q: QWWeightView, k: QWWeightView, v: QWWeightView, o: QWWeightView
@@ -52,6 +59,8 @@ extension QWEngineDriver {
         let qkvBias: QWTensorValue?
         let oBias: QWTensorValue?
         let gateProj: QWWeightView?
+        let oRank1: Rank1AdapterW?
+        let gateRank1: Rank1AdapterW?
         let layerKind: String
 
         init(qkvProj: QWWeightView, q: QWWeightView, k: QWWeightView, v: QWWeightView, o: QWWeightView,
@@ -61,11 +70,14 @@ extension QWEngineDriver {
              qkvBias: QWTensorValue? = nil,
              oBias: QWTensorValue? = nil,
              gateProj: QWWeightView? = nil,
+             oRank1: Rank1AdapterW? = nil,
+             gateRank1: Rank1AdapterW? = nil,
              layerKind: String = "full_attention") {
             self.qkvProj = qkvProj; self.q = q; self.k = k; self.v = v; self.o = o
             self.wq = wq; self.wkTiled = wkTiled; self.mla = mla; self.mbsa = mbsa
             self.qkvBias = qkvBias; self.oBias = oBias
-            self.gateProj = gateProj; self.layerKind = layerKind
+            self.gateProj = gateProj; self.oRank1 = oRank1; self.gateRank1 = gateRank1
+            self.layerKind = layerKind
         }
     }
     struct ShortConvW: @unchecked Sendable {

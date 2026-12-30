@@ -633,6 +633,24 @@ class HybridHQ8PackTests(unittest.TestCase):
             ):
                 self.assertEqual(header["tensors"][k]["kind"], "f32")
 
+    def test_sync_chat_template_in_tokenizer_config(self):
+        from pack_helpers import sha256_file, sync_chat_template_in_tokenizer_config
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp)
+            tpl_path = assets / "chat_template.jinja"
+            tok_path = assets / "tokenizer_config.json"
+            tpl_path.write_text("canonical {{ messages }}", encoding="utf-8")
+            tok_path.write_text(json.dumps({"chat_template": "stale {{ messages }}", "bos_token": "<s>"}), encoding="utf-8")
+            manifest = {"tokenizer_config.json": {"sha256": sha256_file(tok_path), "bytes": tok_path.stat().st_size}}
+
+            self.assertTrue(sync_chat_template_in_tokenizer_config(assets, manifest))
+            updated = json.loads(tok_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["chat_template"], "canonical {{ messages }}")
+            self.assertEqual(updated["bos_token"], "<s>")
+            self.assertEqual(manifest["tokenizer_config.json"]["sha256"], sha256_file(tok_path))
+            self.assertEqual(manifest["tokenizer_config.json"]["bytes"], tok_path.stat().st_size)
+            self.assertFalse(sync_chat_template_in_tokenizer_config(assets, manifest))
+
 
 if __name__ == "__main__":
     unittest.main()

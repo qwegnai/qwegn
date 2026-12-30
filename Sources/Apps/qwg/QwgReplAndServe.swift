@@ -39,6 +39,7 @@ struct Repl: ParsableCommand {
     }
     @Flag(name: [.customLong("no-memory-pack"), .customLong("no-memory")], help: "Disable automatic mounting of .qwg/manifest.json memory pack.") var noMemory: Bool = false
     @Flag(name: .customLong("no-profile"), help: "Bypass ~/.qwg/settings.json and per-model knob profiles.") var noProfile: Bool = false
+    @Option(name: .customLong("adapter-scale"), help: "Override embedded rank-1 adapter scale (default: auto effort-gated).") var adapterScale: Float? = nil
 
     /// A knob the user set that this command cannot honour is refused here,
     /// where the error can name the flag, instead of being ignored later.
@@ -401,7 +402,27 @@ struct Repl: ParsableCommand {
                         inner: nil
                     )
                 }()
-                if let conversation, visualSpans.isEmpty, thinkingConstraint == nil {
+                let resolvedAdapterScale: Float? = {
+                    if let adapterScale { return adapterScale }
+                    if let envStr = ProcessInfo.processInfo.environment["QW_ADAPTER_SCALE"],
+                       let envVal = Float(envStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                        return envVal
+                    }
+                    if let prov = engine.rank1AdapterProvenance {
+                        let sysPrompt = slashSession.history.first.flatMap { first -> String? in
+                            guard case .string(let role) = first.get("role"),
+                                  role.lowercased() == "system" || role.lowercased() == "developer",
+                                  case .string(let content) = first.get("content") else { return nil }
+                            return content
+                        }
+                        return prov.defaultScale(
+                            forReasoningEffort: turnShouldThink ? slashSession.currentReasoningEffort : "off",
+                            systemPrompt: sysPrompt
+                        )
+                    }
+                    return nil
+                }()
+                if let conversation, visualSpans.isEmpty, thinkingConstraint == nil, engine.rank1AdapterProvenance == nil {
                     // The multi-turn path: the conversation keeps what
                     // the previous turn left behind.
                     generatedIds = try conversation.generate(
@@ -414,7 +435,8 @@ struct Repl: ParsableCommand {
                         usePrefixCache: engine.hasPrefixCache,
                         speculative: specParams,
                         constraint: thinkingConstraint,
-                        visualSpans: visualSpans)
+                        visualSpans: visualSpans,
+                        rank1AdapterScale: resolvedAdapterScale)
                     let result = try engine.generate(request: request, onToken: onToken)
                     generatedIds = result.tokens
                 }
@@ -560,7 +582,7 @@ struct Serve: AsyncParsableCommand {
             cliGDNPrefill: knobs.gdnPrefill, cliEvictScratch: knobs.evictPrefillScratch,
             cliPrefillChunkSize: knobs.prefillChunkSize,
             cliMaxConcurrentSessions: knobs.maxConcurrentSessions,
-            cliLSAMode: knobs.lsaMode, cliLSABudget: knobs.lsaBudget,
+            cliLSAMode: knobs.lsaMode, cliMZFMode: knobs.mzfMode, cliLSABudget: knobs.lsaBudget,
             cliLSAClusterBlock: knobs.lsaClusterBlock, cliLSASidecarPath: knobs.lsaSidecarPath,
             cliLSACrossLoopReuse: knobs.lsaCrossLoopReuse,
             cliWarmRAMLimitGB: knobs.warmCacheLimit,

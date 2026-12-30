@@ -83,8 +83,53 @@ extension QWHyperStreamRuntime {
     }
 
     func wireWarmStoreCallbacks() {
+        prefixCacheWarmStore?.onEvictBlob = { [weak self] filename, blob, tokCount in
+            self?.spillEvictedWarmBlobIfNeeded(filename: filename, blob: blob, tokenCount: tokCount)
+        }
         prefixCacheWarmStore?.onEvict = { [weak self] tokCount, freedBytes in
             self?.onCacheEvicted?(tokCount, freedBytes)
+        }
+    }
+
+    private func spillEvictedWarmBlobIfNeeded(filename: String, blob: Data, tokenCount: Int) {
+        let limit = prefixCacheSSDByteLimit
+        guard limit > 0, blob.count <= limit, let cacheDir = prefixCacheDirectory else { return }
+        let isRecurrent: Bool = blob.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.baseAddress,
+                  let hdr = FNPrefixHeader.read(from: base, count: raw.count),
+                  hdr.magic == FNPrefixHeader.magic else { return false }
+            return (hdr.hasMTP & (FNPrefixHeader.recurrentOnlyBit | FNPrefixHeader.compactInPlaceBit)) != 0
+        }
+        guard !isRecurrent,
+              QWTwoTierPrefixCache.shouldSpillToCold(
+                  isSharedBase: false,
+                  warmHasSharedBase: prefixCacheWarmStore?.hasSharedBase == true,
+                  ssdByteLimit: limit,
+                  entryBytes: blob.count,
+                  maxSpillBytes: Int.max
+              ) else { return }
+        let onEvent = onCacheEvent
+        Self.beginInFlightColdWrite(filename)
+        Self.ssdWriteQueue.async {
+            defer { Self.endInFlightColdWrite(filename) }
+            let targetURL = cacheDir.appendingPathComponent(filename)
+            guard !FileManager.default.fileExists(atPath: targetURL.path) else { return }
+            try? FileManager.default.createDirectory(
+                at: cacheDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+            )
+            Self.makeRoom(in: cacheDir, for: blob.count, limit: limit)
+            do {
+                try blob.write(to: targetURL, options: .atomic)
+            } catch {
+                let message = "cold SSD (\(tokenCount) tok): \(error)"
+                if let onEvent {
+                    DispatchQueue.global(qos: .utility).async {
+                        onEvent(.ioFailure(operation: .write, message: message))
+                    }
+                } else {
+                    NSLog("Prefix cache write failed: %@", message)
+                }
+            }
         }
     }
 
@@ -151,7 +196,7 @@ extension QWHyperStreamRuntime {
         let rawHist = tokens.map(Int64.init)
         let cacheHistory = QWVisualSpan.saltedCacheHistory(history: rawHist, visualSpans: [], cacheSalt: cacheSalt)
         let mtpFlags: [Bool] = (mtp != nil) ? [true, false] : [false]
-        let markers: [String?] = dflashPrefixMarker.map { [$0, nil] } ?? [nil]
+        let markers: [String?] = allEffectivePrefixMarkers()
         let hasColdSSD = prefixCacheSSDByteLimit > 0 && prefixCacheDirectory != nil
         for marker in markers {
             for hasMTP in mtpFlags {
@@ -195,11 +240,13 @@ extension QWHyperStreamRuntime {
             loadTiming: loadTiming,
             detailLines: naxLogMessage + prefillStackNote + dflashReportLine,
             contextCapacity: capacity,
-            weightFormat: headWeightFormatLabel,
+            weightFormat: trunkWeightFormatLabel,
+            headFormat: headWeightFormatLabel,
             pleResidencyNote: pleResidencyNote,
             freeKVPages: activeCapacity,
             activePrimarySteps: gpuTurnArbitrator?.activePrimarySteps,
-            gpuWaiterCount: gpuTurnArbitrator.map { $0.waiterCounts.sidecars + $0.waiterCounts.primaries }
+            gpuWaiterCount: gpuTurnArbitrator.map { $0.waiterCounts.sidecars + $0.waiterCounts.primaries },
+            resolvedMZFMode: mzfMode
         )
     }
 

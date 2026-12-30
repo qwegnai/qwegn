@@ -256,6 +256,24 @@ extension QWEngineDriver {
                 session.stateFailed = true
                 throw hal.annotatedCommandBufferError(finalCB, context: "verify GPU failure")
             }
+            if let lsa = lsaOperator,
+               let stoch = session.stochastic, !stoch.config.isGreedy, !stoch.config.hasExplicitSeed {
+                let effSeqLen = session.position + rowCount / 2
+                let thr = mtpVerifySparseThreshold(
+                    activeRows: rowCount, kvMode: kvMode, sequenceLength: effSeqLen, useOnlineKappa: true)
+                let wasSparse = QWLSARooflineCalibrator.shouldActivateSparse(
+                    effectiveLength: effSeqLen, threshold: thr,
+                    wasPreviouslySparse: session.lsaWasSparseVerify(rows: rowCount))
+                session.setLSAWasSparseVerify(wasSparse, rows: rowCount)
+                let allCBs = (self.stepCBs ?? []) + [finalCB]
+                if coldEvents == nil && allCBs.count == 1 && decodeTel.coldStaged == 0 {
+                    let gpuSec = Self.gpuBusyMicros(allCBs) / 1e6
+                    lsa.observeRooflineStep(
+                        phase: .verify, kvBits: kvMode.bitsPerElement,
+                        effectiveLength: effSeqLen, threshold: thr,
+                        wasSparse: wasSparse, gpuSeconds: gpuSec, rows: rowCount)
+                }
+            }
             finishedCleanly = true
             if dflashPreprojGen != 0 {
                 dflashDrafter?.armPreprojectedContext(generation: dflashPreprojGen)
@@ -306,10 +324,12 @@ extension QWEngineDriver {
                 session.stateFailed = true
                 throw error
             }
-            do { _ = try verifyWindow.completedTargets(activeRows: rowCount) }
-            catch {
-                session.stateFailed = true
-                throw error
+            if !verifyWindow.headStateBox.encodedStochasticVerify {
+                do { _ = try verifyWindow.completedTargets(activeRows: rowCount) }
+                catch {
+                    session.stateFailed = true
+                    throw error
+                }
             }
             kvCache.markWritten(session.kv, upTo: end)
             session.verificationPending = true
@@ -427,12 +447,19 @@ extension QWEngineDriver {
                         branchDn16: mtpBatchedMLP.downRows, residualX16: window.hidden,
                         srcRowOffset: 0, dstRowOffset: 0, rows: activeRows, beforeLayer: true)
                 }
+                let canFuseVerifyPB = mhcSplit != nil
+                    && activeRows <= QWMHCSplitRouter.maxRows
+                    && geometry.useSandwichNorm
+                    && dsparkDrafter == nil
                 let prevBranch = hasDeferredPrevFFN
                     ? prefixRows(mtpBatchedMLP.downRows, rows: activeRows, cols: h, dt: .f16)
                     : nil
+                let preAttnPBGamma = (hasDeferredPrevFFN && canFuseVerifyPB && prevP >= 0)
+                    ? layersW[prevP].postFFNNorm : nil
                 try encodeMHCRouterNorm(enc, stream: mhcStream, w: mhc.attnW, b: mhc.attnB,
                                         gamma: weights.ln1, controls: mhcControls, out: normalized,
-                                        rows: activeRows, mergeBranchOut: prevBranch)
+                                        rows: activeRows, mergeBranchOut: prevBranch,
+                                        postBranchGamma: preAttnPBGamma, postBranchEps: geometry.postNormEps)
                 enc.memoryBarrier(scope: .buffers)
             } else if dsparkDrafter?.config.captureBeforeLayer == true {
                 encodeDSparkTargetTapIfNeeded(
@@ -447,7 +474,8 @@ extension QWEngineDriver {
             try encodeVerificationLayerInputProjection(
                 enc, weights: weights, activeNormalized: activeNormalized,
                 mtpBatchedTrunk: mtpBatchedTrunk, mtpBatchedMLP: mtpBatchedMLP,
-                activeRows: activeRows)
+                activeRows: activeRows,
+                rank1UniformScale: session.rank1AdapterScale)
             try beginStage(isGDN ? .gdn : .attention)
             try encodeVerificationLayerCore(
                 enc, session: session, layer: layer, weights: weights,
@@ -479,6 +507,16 @@ extension QWEngineDriver {
                                   cols: outCols, dt: .f16),
                 weight: weight, output: mtpBatchedMLP.downRows,
                 activeRows: activeRows)
+            if (weights.kind == .fullAttention || weights.kind == .moe), let attnW = weights.attn {
+                try encodeAttnORank1IfNeeded(
+                    enc, attn: attnW,
+                    x: prefixRows(mtpBatchedTrunk.outputInputs, rows: activeRows, cols: outCols, dt: .f16),
+                    y: prefixRows(mtpBatchedMLP.downRows, rows: activeRows, cols: h, dt: .f16),
+                    rows: activeRows,
+                    uniformScale: session.rank1AdapterScale,
+                    emitBarrier: true
+                )
+            }
             if (weights.kind == .fullAttention || weights.kind == .moe),
                let oBias = weights.attn?.oBias {
                 enc.memoryBarrier(scope: .buffers)
@@ -496,8 +534,10 @@ extension QWEngineDriver {
             if let mhc = weights.mhc, geometry.mhcConfig != nil,
                let mhcStream = window.mhcStream, let mhcControls = window.mhcControls {
                 let attnBranch = prefixRows(mtpBatchedMLP.downRows, rows: activeRows, cols: h, dt: .f16)
+                let fusePostAttn = mhcSplit != nil && activeRows <= QWMHCSplitRouter.maxRows
+                    && geometry.useSandwichNorm && dsparkDrafter == nil && weights.postSelfAttnNorm != nil
                 enc.memoryBarrier(scope: .buffers)
-                if geometry.useSandwichNorm, let postAttn = weights.postSelfAttnNorm {
+                if !fusePostAttn, geometry.useSandwichNorm, let postAttn = weights.postSelfAttnNorm {
                     if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
                     try QWNorm.encodeArbitraryRMSNorm(
                         enc, hal: hal, x: attnBranch, gamma: postAttn, out: attnBranch,
@@ -508,7 +548,9 @@ extension QWEngineDriver {
                                         gamma: weights.ln2, controls: mhcControls, out: normalized,
                                         rows: activeRows,
                                         mergeBranchOut: attnBranch,
-                                        moeBridge: moeBridge)
+                                        moeBridge: moeBridge,
+                                        postBranchGamma: fusePostAttn ? weights.postSelfAttnNorm : nil,
+                                        postBranchEps: geometry.postNormEps)
                 enc.memoryBarrier(scope: .buffers)
             } else if let gn = weights.gatedNorms, geometry.useSandwichNorm {
                 try QWNorm.encodeGatedSandwichResidual(
@@ -583,7 +625,14 @@ extension QWEngineDriver {
             try beginStage(.norm)
             if let _ = weights.mhc, let mhcCfg = geometry.mhcConfig,
                let mhcStream = window.mhcStream, let mhcControls = window.mhcControls {
-                if geometry.useSandwichNorm, let postFFN = weights.postFFNNorm {
+                let isLeave = (p == mhcCfg.end - 1)
+                let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
+                let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start)
+                    && !(nextP.map { needsFlushBeforeLayer($0) } ?? false)
+                let fuseDeferredPostFFN = deferPostFFN && mhcSplit != nil
+                    && activeRows <= QWMHCSplitRouter.maxRows
+                    && geometry.useSandwichNorm && dsparkDrafter == nil && weights.postFFNNorm != nil
+                if !fuseDeferredPostFFN, geometry.useSandwichNorm, let postFFN = weights.postFFNNorm {
                     let mlpBranch = prefixRows(mtpBatchedMLP.downRows, rows: activeRows, cols: h, dt: .f16)
                     if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
                     try QWNorm.encodeArbitraryRMSNorm(
@@ -591,10 +640,6 @@ extension QWEngineDriver {
                         rows: activeRows, hidden: h, eps: geometry.postNormEps, hasUnitOffset: true)
                     if enc.dispatchType == .concurrent { enc.memoryBarrier(scope: .buffers) }
                 }
-                let isLeave = (p == mhcCfg.end - 1)
-                let nextIsMHC = nextP.map { $0 >= mhcCfg.start && $0 < mhcCfg.end } ?? false
-                let deferPostFFN = !isLeave && nextIsMHC && (nextP != mhcCfg.start)
-                    && !(nextP.map { needsFlushBeforeLayer($0) } ?? false)
                 if !deferPostFFN {
                     enc.memoryBarrier(scope: .buffers)
                     if isLeave, mhcCfg.hasExitHead, let exitH = mhcExitHead {

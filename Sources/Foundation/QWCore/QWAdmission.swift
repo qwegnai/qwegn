@@ -48,6 +48,10 @@ public struct QWAdmissionPlan: Sendable, Equatable {
     public let contextTokens: Int
     public let kvDtype: QWAdmissionDtype
     public let scratchPerSeq: Int
+    public let mzfMode: QWMZFMode
+    public let isMetal4TensorCapable: Bool
+    public let supportsSimdgroupMMA: Bool
+    public let m1m4UMAPromoted: Bool
 
     public var headroomBytes: Int { workingSetCapBytes - components.total }
 
@@ -62,7 +66,11 @@ public struct QWAdmissionPlan: Sendable, Equatable {
         let s = Self.perSequenceStateBytes(descriptor: descriptor,
                                            kvDtype: kvDtype,
                                            contextTokens: contextTokens,
-                                           scratchPerSeq: scratchPerSeq)
+                                           scratchPerSeq: scratchPerSeq,
+                                           mzfMode: resolvedMZFMode,
+                                           isMetal4TensorCapable: isMetal4TensorCapable,
+                                           supportsSimdgroupMMA: supportsSimdgroupMMA,
+                                           m1m4UMAPromote: m1m4UMAPromoted)
         let per = s.kv + s.gdn + s.scratch
         return per <= headroomBytes ? .admitted(headroomBytes: headroomBytes - per)
                                     : .refused(shortByBytes: per - headroomBytes)
@@ -75,30 +83,68 @@ public struct QWAdmissionPlan: Sendable, Equatable {
                 scratchPerSeq: Int,
                 workingSetCapBytes: Int,
                 loadVision: Bool = false,
-                streamNgrams: Bool = true) throws {
+                streamNgrams: Bool = true,
+                mzfMode: QWMZFMode = .auto,
+                isMetal4TensorCapable: Bool = false,
+                supportsSimdgroupMMA: Bool = false) throws {
         guard contextTokens > 0, scratchPerSeq >= 0, workingSetCapBytes > 0 else {
             throw QWAdmissionError.bad("admission: contextTokens/scratch/cap must be positive (scratch ≥ 0)")
         }
         let model = try Self.modelResidentBytes(
             descriptor: descriptor, loadVision: loadVision, streamNgrams: streamNgrams)
-        let perSeq = Self.perSequenceStateBytes(descriptor: descriptor,
-                                                kvDtype: kvDtype,
-                                                contextTokens: contextTokens,
-                                                scratchPerSeq: scratchPerSeq)
+        let basePerSeq = Self.perSequenceStateBytes(descriptor: descriptor,
+                                                    kvDtype: kvDtype,
+                                                    contextTokens: contextTokens,
+                                                    scratchPerSeq: scratchPerSeq,
+                                                    mzfMode: mzfMode,
+                                                    isMetal4TensorCapable: isMetal4TensorCapable,
+                                                    supportsSimdgroupMMA: supportsSimdgroupMMA,
+                                                    m1m4UMAPromote: false)
+        let baseTotal = model + basePerSeq.kv + basePerSeq.gdn + basePerSeq.scratch
+        let canPromoteM1M4 = !isMetal4TensorCapable && supportsSimdgroupMMA && mzfMode == .auto
+            && baseTotal > workingSetCapBytes
+        let promotedPerSeq = canPromoteM1M4
+            ? Self.perSequenceStateBytes(descriptor: descriptor,
+                                         kvDtype: kvDtype,
+                                         contextTokens: contextTokens,
+                                         scratchPerSeq: scratchPerSeq,
+                                         mzfMode: .auto,
+                                         isMetal4TensorCapable: false,
+                                         supportsSimdgroupMMA: true,
+                                         m1m4UMAPromote: true)
+            : basePerSeq
+        let promoted = canPromoteM1M4 && promotedPerSeq.kv < basePerSeq.kv
+        let perSeq = promoted ? promotedPerSeq : basePerSeq
         self.descriptor = descriptor
         self.contextTokens = contextTokens
         self.kvDtype = kvDtype
         self.scratchPerSeq = scratchPerSeq
         self.workingSetCapBytes = workingSetCapBytes
+        self.mzfMode = mzfMode
+        self.isMetal4TensorCapable = isMetal4TensorCapable
+        self.supportsSimdgroupMMA = supportsSimdgroupMMA
+        self.m1m4UMAPromoted = promoted
         self.components = Components(
             modelResidentBytes: model,
             kvBytes: perSeq.kv, gdnStateBytes: perSeq.gdn, scratchBytes: perSeq.scratch)
+    }
+
+    /// Effective MZF-KV mode resolved for the descriptor's primary sparse-attention operator.
+    public var resolvedMZFMode: QWMZFMode {
+        Self.resolvedMZFMode(
+            descriptor: descriptor, requested: mzfMode,
+            isMetal4TensorCapable: isMetal4TensorCapable,
+            supportsSimdgroupMMA: supportsSimdgroupMMA,
+            m1m4UMAPromote: m1m4UMAPromoted,
+            maxContext: contextTokens
+        )
     }
 
     /// Stable report dictionary for CLI and ledger comparison.
     public func report() -> [String: Any] {
         [
             "model": descriptor.family.rawValue,
+            "resolved_mzf_mode": resolvedMZFMode.rawValue,
             "components": [
                 "model_resident_bytes": components.modelResidentBytes,
                 "kv_bytes": components.kvBytes,
@@ -110,6 +156,25 @@ public struct QWAdmissionPlan: Sendable, Equatable {
             "headroom_bytes": headroomBytes,
             "admit": admit() == .admitted(headroomBytes: headroomBytes),
         ]
+    }
+
+    /// Resolves the effective MZF-KV mode matching `perSequenceStateBytes` for a given chip tier.
+    public static func resolvedMZFMode(
+        descriptor d: QWModelDescriptor,
+        requested mzfMode: QWMZFMode,
+        isMetal4TensorCapable: Bool,
+        supportsSimdgroupMMA: Bool,
+        m1m4UMAPromote: Bool = false,
+        maxContext: Int? = nil
+    ) -> QWMZFMode {
+        QWMZFPolicy.resolvedMode(
+            descriptor: d,
+            requested: mzfMode,
+            isMetal4TensorCapable: isMetal4TensorCapable,
+            supportsSimdgroupMMA: supportsSimdgroupMMA,
+            m1m4UMAPromote: m1m4UMAPromote,
+            maxContext: maxContext
+        )
     }
 
     // MARK: - Component Formulas
@@ -447,14 +512,26 @@ public struct QWAdmissionPlan: Sendable, Equatable {
                                              kvDtype: QWAdmissionDtype,
                                              contextTokens: Int,
                                              scratchPerSeq: Int,
-                                             prefillChunk: Int = 4096)
+                                             prefillChunk: Int = 4096,
+                                             mzfMode: QWMZFMode = .auto,
+                                             isMetal4TensorCapable: Bool = false,
+                                             supportsSimdgroupMMA: Bool = false,
+                                             m1m4UMAPromote: Bool = false)
         -> (kv: Int, gdn: Int, scratch: Int) {
         if d.wideResidualConfig != nil {
             let gdpLayers = (0..<d.numLayers).filter { d.isLinearAttention($0) }.count
             let smqaLayers = (d.numLayers - gdpLayers) + (d.mtpLayers > 0 ? 1 : 0)
             let kvElems = 2 * smqaLayers * contextTokens * d.kvHeads * d.headDim
             let idxDim = d.sparseMQAConfig?.indexHeadDim ?? 128
-            let kv = kvDtype.kvBytes(elements: kvElems) + smqaLayers * contextTokens * idxDim * 2
+            let smqaCaps = QWMZFPolicy.smqaCapabilities(
+                smqa: d.sparseMQAConfig,
+                isMetal4TensorCapable: isMetal4TensorCapable,
+                supportsSimdgroupMMA: supportsSimdgroupMMA,
+                m1m4UMAPromote: m1m4UMAPromote
+            )
+            let smqaMZF = QWMZFMode.resolved(requested: mzfMode, capabilities: smqaCaps)
+            let idxPerTok = smqaMZF.usesPolarSidecars ? QWPolarSlabLayout.rowBytes(dim: idxDim) : (idxDim * 2)
+            let kv = kvDtype.kvBytes(elements: kvElems) + smqaLayers * contextTokens * idxPerTok
             let gdpBytes = d.gdpConfig.map {
                 gdpLayers * ($0.nVHeads * $0.vHeadDim * $0.qkHeadDim * 4 + max(1, $0.convKernelSize - 1) * $0.qkvChannels * 2)
             } ?? 0
@@ -469,12 +546,24 @@ public struct QWAdmissionPlan: Sendable, Equatable {
             if let hca = d.hcaConfig, hcaLayers > 0 {
                 let ringTokens = min(contextTokens, hca.slidingWindow)
                 if hca.hasSharedKV {
+                    let hcaCaps = QWMZFPolicy.hcaCapabilities(
+                        hca: hca,
+                        isMetal4TensorCapable: isMetal4TensorCapable,
+                        supportsSimdgroupMMA: supportsSimdgroupMMA,
+                        m1m4UMAPromote: m1m4UMAPromote
+                    )
+                    let hcaMZF = QWMZFMode.resolved(requested: mzfMode, capabilities: hcaCaps)
+                    let idxPerBlock = hcaMZF.usesPolarSidecars
+                        ? QWPolarSlabLayout.rowBytes(dim: hca.indexHeadDim)
+                        : (hca.indexHeadDim * 2)
+                    let minRatio = hca.compressRatios.filter { $0 > 0 }.min() ?? hca.defaultCompressRatio
+                    let compKVDtype: QWAdmissionDtype = (minRatio <= 2) ? kvDtype : .f16
                     for src in hca.kvSourceLayerIds {
                         let ratio = max(1, hca.compressRatio(forLayer: src))
                         let compTokens = (contextTokens + ratio - 1) / ratio
-                        totalKV += kvDtype.kvBytes(elements: compTokens * hca.kvHeads * hca.headDim)
+                        totalKV += compKVDtype.kvBytes(elements: compTokens * hca.kvHeads * hca.headDim)
                         if hca.hasLearnedIndexer {
-                            totalKV += compTokens * hca.indexHeadDim * 2
+                            totalKV += compTokens * idxPerBlock
                         }
                     }
                     totalKV += hcaLayers * ringTokens * hca.kvHeads * hca.headDim * 2
@@ -496,31 +585,147 @@ public struct QWAdmissionPlan: Sendable, Equatable {
                     while swaRing < minSwaRing { swaRing <<= 1 }
                     return acc + min(contextTokens, swaRing)
                 }
-                let ckvBytes = kvDtype.kvBytes(elements: (dsaLayers * contextTokens + swaEffTokSum) * mla.kvLoraRank)
-                let ropeBytes = (dsaLayers * contextTokens + swaEffTokSum) * mla.qkRopeHeadDim * 2
                 let idxComp = max(1, d.indexerCompressRatio ?? 1)
                 let idxDim = d.indexerHeadDim ?? 0
-                let idxBytes = (idxDim > 0 && dsaLayers > 0)
-                    ? dsaLayers * ((contextTokens + idxComp - 1) / idxComp) * idxDim * 2
+                let pShift = mla.keyCompressorKind == .gatedSoftmaxFP32
+                    ? max(0, idxComp.trailingZeroBitCount)
                     : 0
-                totalKV += ckvBytes + ropeBytes + idxBytes
+                let mlaCaps = QWMZFPolicy.mlaCapabilities(
+                    isDecoupledDSA: true,
+                    hasIndexer: mla.hasIndexer,
+                    poolShift: pShift,
+                    idxDim: idxDim,
+                    ropeDim: mla.qkRopeHeadDim,
+                    idxHeads: d.indexerHeads ?? 0,
+                    kvLoraRank: mla.kvLoraRank,
+                    keyCompressorKind: mla.keyCompressorKind,
+                    isMetal4TensorCapable: isMetal4TensorCapable,
+                    supportsSimdgroupMMA: supportsSimdgroupMMA,
+                    m1m4UMAPromote: m1m4UMAPromote
+                )
+                let mlaMZF = QWMZFMode.resolved(requested: mzfMode, capabilities: mlaCaps)
+                let ckvBytes = kvDtype.kvBytes(elements: (dsaLayers * contextTokens + swaEffTokSum) * mla.kvLoraRank)
+                let dsaRopePerTok = mlaMZF.usesPolarSidecars
+                    ? QWPolarSlabLayout.rowBytes(dim: mla.qkRopeHeadDim, isInt8: true)
+                    : (mla.qkRopeHeadDim * 2)
+                let ropeBytes = dsaLayers * contextTokens * dsaRopePerTok + swaEffTokSum * mla.qkRopeHeadDim * 2
+                let idxPerPool = mlaMZF.usesPolarSidecars ? QWPolarSlabLayout.rowBytes(dim: idxDim) : (idxDim * 2)
+                let idxBytes = (idxDim > 0 && dsaLayers > 0)
+                    ? dsaLayers * ((contextTokens + idxComp - 1) / idxComp) * idxPerPool
+                    : 0
+                let fmsaBytes = (mlaMZF.usesFMSA2 && dsaLayers > 0) ? (dsaLayers * contextTokens * 5) : 0
+                totalKV += ckvBytes + ropeBytes + idxBytes + fmsaBytes
             }
             kv = totalKV
         } else {
             let kvElems = d.mlaUseNoPE
-                ? attnLayers * contextTokens * ((d.kvLoraRank ?? 512) + (d.qkRopeHeadDim ?? 64))
+                ? attnLayers * contextTokens * (d.kvLoraRank ?? 512)
                 : 2 * effectiveGQAKeyTokens(descriptor: d, contextTokens: contextTokens, prefillChunk: prefillChunk)
                     * d.kvHeads * d.headDim
             var totalKV = kvDtype.kvBytes(elements: kvElems)
-            if d.mlaConfig == nil && d.hybridMLAConfig == nil && !d.mlaUseNoPE,
+            if d.mlaUseNoPE {
+                let idxDim = d.indexerHeadDim ?? 128
+                let nopeCaps = QWMZFPolicy.mlaCapabilities(
+                    isDecoupledDSA: false,
+                    hasIndexer: true,
+                    poolShift: 2,
+                    idxDim: idxDim,
+                    ropeDim: 0,
+                    idxHeads: d.indexerHeads ?? 0,
+                    kvLoraRank: d.kvLoraRank ?? 512,
+                    keyCompressorKind: .none,
+                    isMetal4TensorCapable: isMetal4TensorCapable,
+                    supportsSimdgroupMMA: supportsSimdgroupMMA,
+                    m1m4UMAPromote: m1m4UMAPromote
+                )
+                let nopeMZF = QWMZFMode.resolved(requested: mzfMode, capabilities: nopeCaps)
+                totalKV += attnLayers * ((contextTokens + 3) / 4) * (nopeMZF.usesPolarSidecars ? QWPolarSlabLayout.rowBytes(dim: idxDim) : (idxDim * 2))
+            }
+            if let bsa = d.blockSparseGQAConfig {
+                let mbsaCaps = QWMZFPolicy.mbsaCapabilities(
+                    idxDim: bsa.indexerHeadDim,
+                    isMetal4TensorCapable: isMetal4TensorCapable,
+                    supportsSimdgroupMMA: supportsSimdgroupMMA,
+                    m1m4UMAPromote: m1m4UMAPromote
+                )
+                let mbsaMZF = QWMZFMode.resolved(requested: mzfMode, capabilities: mbsaCaps)
+                totalKV += attnLayers * contextTokens * (mbsaMZF.usesPolarSidecars ? QWPolarSlabLayout.rowBytes(dim: bsa.indexerHeadDim) : (bsa.indexerHeadDim * 2))
+            }
+            if d.mlaConfig == nil && d.hybridMLAConfig == nil && !d.mlaUseNoPE && d.blockSparseGQAConfig == nil,
                let ixDim = d.indexerHeadDim, ixDim > 0 {
                 let comp = max(1, d.indexerCompressRatio ?? 4)
                 let pooledTokens = (contextTokens + comp - 1) / comp
                 let qsaAttnLayers = attnLayers + ((d.hcCount ?? 1) > 1 ? d.mtpLayers : 0)
-                totalKV += qsaAttnLayers * (contextTokens + pooledTokens) * ixDim * 2
+                let qsaCaps = QWMZFPolicy.qsaCapabilities(
+                    descriptor: d,
+                    isMetal4TensorCapable: isMetal4TensorCapable,
+                    supportsSimdgroupMMA: supportsSimdgroupMMA,
+                    m1m4UMAPromote: m1m4UMAPromote
+                )
+                let qsaMZF = QWMZFMode.resolved(requested: mzfMode, capabilities: qsaCaps)
+                if qsaMZF.usesPolarSidecars {
+                    let ringRows = min(contextTokens, 16_384)
+                    let fmsaBytes = qsaMZF.usesFMSA2 ? (((contextTokens + 255) / 256) * d.kvHeads * 1_568) : 0
+                    totalKV += qsaAttnLayers * (ringRows * ixDim * 2 + pooledTokens * QWPolarSlabLayout.rowBytes(dim: ixDim) + fmsaBytes)
+                } else {
+                    totalKV += qsaAttnLayers * (contextTokens + pooledTokens) * ixDim * 2
+                }
                 if (d.hcCount ?? 1) > 1 && d.mtpLayers > 0 {
                     let mtpElems = 2 * d.mtpLayers * contextTokens * d.kvHeads * d.headDim
                     totalKV += kvDtype.kvBytes(elements: mtpElems)
+                }
+            } else if d.mlaConfig == nil && d.hybridMLAConfig == nil && !d.mlaUseNoPE && d.blockSparseGQAConfig == nil,
+                      (d.hcCount ?? 1) <= 1,
+                      (isMetal4TensorCapable || supportsSimdgroupMMA),
+                      d.role != .speculativeDrafter && d.role != .decisionEncoder,
+                      d.kvHeads > 0, d.headDim > 0 {
+                let nonSWAVisits = execPlan.filter { d.isFullAttention($0) && d.layerSlidingWindow($0) == 0 }
+                let lsaCfg = QWLSAConfig(mode: .auto)
+                let lsaLayers = lsaCfg.crossLoopReuse ? Set(nonSWAVisits).count : nonSWAVisits.count
+                if lsaLayers > 0 && lsaCfg.isEnabled {
+                    let sliceDim = d.lsaHeadSliceDim
+                    let strat = lsaCfg.resolvingRuntimeStrategy(
+                        qHeads: d.qHeads, kvHeads: d.kvHeads, sliceDim: sliceDim,
+                        hasSinkRel: d.attentionSinkRelConfig != nil, maxContext: contextTokens
+                    )
+                    let mh = strat.prefersMultiHeadDirect
+                        && (strat.config.alignedClusterBlock != QWLSAConfig.emeansClusterBlock)
+                        && QWLSAConfig.supportsFullSliceQ4Direct(qHeads: d.qHeads, kvHeads: d.kvHeads, sliceDim: sliceDim)
+                    let pooledBlocks = max(1, (contextTokens + 3) / 4)
+                    if mh {
+                        let lsaCaps = QWMZFPolicy.lsaCapabilities(
+                            isMultiHeadDirect: true,
+                            indexDim: QWLSAConfig.defaultIndexDim,
+                            sliceDim: sliceDim,
+                            isMetal4TensorCapable: isMetal4TensorCapable,
+                            supportsSimdgroupMMA: supportsSimdgroupMMA,
+                            m1m4UMAPromote: m1m4UMAPromote
+                        )
+                        let lsaMZF = QWMZFMode.resolved(requested: mzfMode, capabilities: lsaCaps)
+                        let metaPerHead = lsaMZF.usesPolarSidecars ? 2 : 4
+                        let metaB = (d.kvHeads * metaPerHead + 15) & ~15
+                        let rowB = (metaB + ((d.kvHeads * sliceDim) >> 1) + 15) & ~15
+                        let mhCoarseCap = min(4096, max(2048, strat.config.budgetBlocks * 2))
+                        let mhOneStageCap = max(mhCoarseCap * 4, 16_384)
+                        let hasCoarse = !lsaMZF.usesPolarSidecars || (pooledBlocks > mhOneStageCap)
+                        let totalBlocks = pooledBlocks + (hasCoarse ? max(1, pooledBlocks / 4) : 0)
+                        totalKV += lsaLayers * totalBlocks * rowB
+                    } else {
+                        let idxDim = QWLSAConfig.defaultIndexDim
+                        let lsaCaps = QWMZFPolicy.lsaCapabilities(
+                            isMultiHeadDirect: false, indexDim: idxDim,
+                            isMetal4TensorCapable: isMetal4TensorCapable,
+                            supportsSimdgroupMMA: supportsSimdgroupMMA,
+                            m1m4UMAPromote: m1m4UMAPromote
+                        )
+                        let lsaMZF = QWMZFMode.resolved(requested: mzfMode, capabilities: lsaCaps)
+                        let poolRowB = lsaMZF.usesPolarSidecars ? QWPolarSlabLayout.rowBytes(dim: idxDim) : (idxDim * 2)
+                        let emeans = strat.config.alignedClusterBlock == QWLSAConfig.emeansClusterBlock
+                        let clusterB = emeans
+                            ? (((contextTokens + 4095) / 4096) * (64 * idxDim * 2 + 2048 + 256))
+                            : (((contextTokens + 511) / 512) * 64 * (idxDim * 2 + 5))
+                        totalKV += lsaLayers * (pooledBlocks * poolRowB + clusterB)
+                    }
                 }
             }
             kv = totalKV

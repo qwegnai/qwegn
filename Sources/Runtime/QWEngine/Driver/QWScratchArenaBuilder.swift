@@ -265,16 +265,17 @@ enum QWScratchArenaBuilder {
         return (prefillChunkRows * bytesPerToken + decodeActBytes, aliasBranches, bytesPerToken)
     }
 
-    static func mlaPerTokenBytes(geometry: QWModelGeometry, activeAttnLayers: Int) -> Int {
-        if geometry.usesNoPEMLA {
-            return activeAttnLayers * ((geometry.indexerHeadDim * 2) / 4)
-        }
-        if geometry.usesDecoupledRopeMLA {
-            let ropeDim = geometry.mlaConfig?.qkRopeHeadDim ?? geometry.hybridMLAConfig?.qkRopeHeadDim ?? 64
-            let idxDim = geometry.mlaHasIndexer ? max(32, geometry.indexerHeadDim) : 0
-            return activeAttnLayers * ((idxDim + ropeDim) * 2)
-        }
-        return 0
+    static func mlaPerTokenBytes(
+        geometry: QWModelGeometry, activeAttnLayers: Int,
+        mzfMode: QWMZFMode = .auto, subSampledBudget: Bool = false,
+        halCaps: QWDeviceCaps? = QWDeviceCaps.current
+    ) -> Int {
+        let caps = halCaps ?? QWDeviceCaps.current
+        return QWMLAAttnOperator.perTokenSidecarBytes(
+            geometry: geometry, activeAttnLayers: activeAttnLayers,
+            isMetal4TensorCapable: caps?.isMetal4TensorCapable == true,
+            supportsSimdgroupMMA: caps?.supportsSimdgroupMMA == true,
+            explicitMZFMode: mzfMode.isExplicitOverride ? mzfMode : nil, subSampledBudget: subSampledBudget)
     }
 
     struct FixedComponentFootprint {
@@ -286,19 +287,18 @@ enum QWScratchArenaBuilder {
         let mlaPerTokBytes: Int
         let hcaPerTokBytes: Int
         let mbsaPerTokBytes: Int
-        var perTokenBytes: Int { mlaPerTokBytes + hcaPerTokBytes + mbsaPerTokBytes }
+        let lsaPerTokBytes: Int
+        var perTokenBytes: Int { mlaPerTokBytes + hcaPerTokBytes + mbsaPerTokBytes + lsaPerTokBytes }
 
         static func compute(
-            geometry: QWModelGeometry,
-            prefillChunkSize: Int,
-            maxTokens: Int,
-            mtpDrafts: Int,
-            mtpWeightDrafts: Int,
+            geometry: QWModelGeometry, prefillChunkSize: Int, maxTokens: Int,
+            mtpDrafts: Int, mtpWeightDrafts: Int,
             dflashFootprint: (weights: Int, scratch: Int),
-            tuning: QWEngineTuning,
-            physicalMemoryBytes: Int?,
-            requestedSessions: Int? = nil,
-            kvMode: QWKVMode = .f16
+            tuning: QWEngineTuning, physicalMemoryBytes: Int?,
+            requestedSessions: Int? = nil, kvMode: QWKVMode = .f16,
+            lsaConfig: QWLSAConfig = QWLSAConfig(),
+            mzfMode: QWMZFMode = .auto, subSampledBudget: Bool = false,
+            halCaps: QWDeviceCaps? = QWDeviceCaps.current
         ) -> FixedComponentFootprint {
             let numV = geometry.numVirtualLayers
             let attnCount = (0..<numV).filter { geometry.isVirtualLayerFullAttention($0) }.count
@@ -321,11 +321,15 @@ enum QWScratchArenaBuilder {
                 + (mtpDrafts > 0 ? slotCount * trunkHidBytes : 0)
                 + (1 << 20)
             let activeAttn = attnCount + (needsMTPCache ? 1 : 0)
+            let lsaFootprint = QWEngineDriver.lsaFootprintBytes(
+                geometry: geometry, prefillChunkRows: prefillChunkSize,
+                maxTokens: maxTokens, lsaConfig: lsaConfig, mzfMode: mzfMode, halCaps: halCaps)
             let extraFixed = QWEngineDriver.mlaFixedScratchBytes(
                     geometry: geometry, prefillChunkRows: prefillChunkSize, activeAttnLayers: activeAttn)
                 + QWEngineDriver.hcaFixedScratchBytes(geometry: geometry, prefillChunkRows: prefillChunkSize)
                 + QWEngineDriver.mbsaFixedScratchBytes(
                     geometry: geometry, prefillChunkRows: prefillChunkSize, attnLayerCount: attnCount)
+                + lsaFootprint.fixed
                 + (mtpWeightDrafts > 0 && (geometry.mtpSharedLastLayer || geometry.hasDedicatedMHCMTP) ? (112 << 20) : 0)
                 + QWEngineDriver.mhcSplitBufferBytes(geometry: geometry)
                 + QWEngineDriver.externalMoEDecodeBufferBytes(
@@ -333,36 +337,18 @@ enum QWScratchArenaBuilder {
                 + QWEngineDriver.sharedBatchMLPFixedBytes(geometry: geometry, mtpDrafts: mtpDrafts)
                 + dflashFootprint.scratch
             return FixedComponentFootprint(
-                gdnBytes: gdnBytes,
-                extraFixedBytes: extraFixed,
-                dflashWeights: dflashFootprint.weights,
-                activeAttnLayers: activeAttn,
-                attnLayerCount: attnCount,
-                mlaPerTokBytes: mlaPerTokenBytes(geometry: geometry, activeAttnLayers: activeAttn),
-                hcaPerTokBytes: QWEngineDriver.hcaPerTokenBytes(geometry: geometry, kvMode: kvMode),
-                mbsaPerTokBytes: QWEngineDriver.mbsaPerTokenBytes(geometry: geometry, attnLayerCount: attnCount)
+                gdnBytes: gdnBytes, extraFixedBytes: extraFixed, dflashWeights: dflashFootprint.weights,
+                activeAttnLayers: activeAttn, attnLayerCount: attnCount,
+                mlaPerTokBytes: mlaPerTokenBytes(
+                    geometry: geometry, activeAttnLayers: activeAttn,
+                    mzfMode: mzfMode, subSampledBudget: subSampledBudget, halCaps: halCaps),
+                hcaPerTokBytes: QWEngineDriver.hcaPerTokenBytes(
+                    geometry: geometry, kvMode: kvMode, mzfMode: mzfMode, halCaps: halCaps),
+                mbsaPerTokBytes: QWEngineDriver.mbsaPerTokenBytes(
+                    geometry: geometry, attnLayerCount: attnCount, mzfMode: mzfMode, halCaps: halCaps),
+                lsaPerTokBytes: lsaFootprint.perToken
             )
         }
-    }
-
-    /// Promotes the default 512-row chunk to 1024 rows for cold-streaming MoE when scratch overhead is modest,
-    /// cutting NVMe expert passes per long prompt by up to 50% without touching resident models.
-    static func promotedColdPrefillChunk(
-        baseChunk: Int,
-        maxTokens: Int,
-        safeCapAtBase: Int,
-        safeCapAtPromoted: Int,
-        allowPromotion: Bool = QWEngineDriver.coldPrefillChunkPromote
-    ) -> Int? {
-        guard allowPromotion,
-              baseChunk == QWPrefillLimits.chunkRows,
-              maxTokens >= 1024,
-              safeCapAtPromoted > 0,
-              safeCapAtBase >= safeCapAtPromoted,
-              (safeCapAtBase - safeCapAtPromoted) <= (192 << 20) else {
-            return nil
-        }
-        return 1024
     }
 
     private static func weightSlabSlackBytes(_ plan: QWWeightAllocationPlan, maxBufferLength: Int?) -> Int {
@@ -372,22 +358,16 @@ enum QWScratchArenaBuilder {
         return max(1536 << 20, plan.seamSlackBytes(maxBufferLength: alignedMax))
     }
 
-    static func stepDownResidentExperts(
-        raw: QWModelGeometry,
-        ropeRows: Int,
-        mtpWeightDrafts: Int,
-        headQ4g: Bool,
-        maxMTP: Int,
-        format: QWWeightFormat,
-        headFormat: QWWeightFormat? = nil,
-        moeRouterIsBF16: Bool = false,
-        pack: QWQuant.Pack? = nil,
-        dflashWeights: Int,
-        safeWeightCap: Int,
+    static func stepDownResidentExpertsIfFits(
+        raw: QWModelGeometry, ropeRows: Int, mtpWeightDrafts: Int,
+        headQ4g: Bool, maxMTP: Int, format: QWWeightFormat,
+        headFormat: QWWeightFormat? = nil, moeRouterIsBF16: Bool = false,
+        pack: QWQuant.Pack? = nil, dflashWeights: Int, safeWeightCap: Int,
         maxBufferLength: Int? = nil
-    ) -> Int {
+    ) -> Int? {
         let minE = min(raw.numExperts, max(8, raw.expertsPerTok))
         var cand = ((raw.numExperts - 2) / 2) * 2
+        if cand < minE { cand = minE }
         while cand >= minE {
             let candGeo = raw.withResidentExperts(cand)
             if let p = try? QWWeightAllocationPlan(
@@ -397,9 +377,26 @@ enum QWScratchArenaBuilder {
                p.bytes + weightSlabSlackBytes(p, maxBufferLength: maxBufferLength) + dflashWeights <= safeWeightCap {
                 return cand
             }
-            cand -= 2
+            if cand == minE { break }
+            cand = max(minE, cand - 2)
         }
-        return minE
+        return nil
+    }
+
+    static func stepDownResidentExperts(
+        raw: QWModelGeometry, ropeRows: Int, mtpWeightDrafts: Int,
+        headQ4g: Bool, maxMTP: Int, format: QWWeightFormat,
+        headFormat: QWWeightFormat? = nil, moeRouterIsBF16: Bool = false,
+        pack: QWQuant.Pack? = nil, dflashWeights: Int, safeWeightCap: Int,
+        maxBufferLength: Int? = nil
+    ) -> Int {
+        stepDownResidentExpertsIfFits(
+            raw: raw, ropeRows: ropeRows, mtpWeightDrafts: mtpWeightDrafts,
+            headQ4g: headQ4g, maxMTP: maxMTP, format: format,
+            headFormat: headFormat, moeRouterIsBF16: moeRouterIsBF16,
+            pack: pack, dflashWeights: dflashWeights, safeWeightCap: safeWeightCap,
+            maxBufferLength: maxBufferLength
+        ) ?? min(raw.numExperts, max(8, raw.expertsPerTok))
     }
 
     static func planResidencyAndChunk(
@@ -408,7 +405,10 @@ enum QWScratchArenaBuilder {
         ropeRows: Int, mtpDrafts: Int, mtpWeightDrafts: Int, kvMode: QWKVMode,
         allowExpertReduction: Bool = true,
         requestedSessions: Int? = nil,
-        pack: QWQuant.Pack? = nil
+        pack: QWQuant.Pack? = nil,
+        lsaConfig: QWLSAConfig = QWLSAConfig(),
+        mzfMode: QWMZFMode = .auto,
+        subSampledBudget: Bool = false
     ) throws -> (geometry: QWModelGeometry, prefillChunkSize: Int) {
         let maxMTP0 = 15
         let arenaCap0 = max(0, hal.caps.maxWorkingSetBytes - (64 << 20))
@@ -456,11 +456,11 @@ enum QWScratchArenaBuilder {
                 dflashFootprint: dflash0, tuning: tuning,
                 physicalMemoryBytes: QWAdmission.physicalMemoryBytes(),
                 requestedSessions: requestedSessions,
-                kvMode: kvMode)
+                kvMode: kvMode, lsaConfig: lsaConfig, mzfMode: mzfMode, subSampledBudget: subSampledBudget, halCaps: hal.caps)
             let kv0 = QWEngineDriver.kvBudgetBytes(
                 maxTokens: minFitTokens0, mtpDrafts: needsMTPCache ? mtpDrafts : 0,
                 kvMode: kvMode, geometry: raw, prefillChunk: chunkRows)
-                + (fixed.hcaPerTokBytes + fixed.mbsaPerTokBytes) * minFitTokens0
+                + fixed.perTokenBytes * minFitTokens0
             let baseReserve = act + fixed.gdnBytes + fixed.extraFixedBytes + kv0 + (256 << 20)
             let safeCapWithoutEmbed = max(0, avail0 - baseReserve)
             let canFitDeviceEmbed = fullBytes0 > 0 && (fullBytes0 + embedBytes0 + (1 << 30) <= safeCapWithoutEmbed)
@@ -473,48 +473,54 @@ enum QWScratchArenaBuilder {
         let baseCap0 = safeWeightCap(forChunk: chunk0)
         if fullBytes0 <= baseCap0 {
             if isExplicitCold {
-                let cap1024 = safeWeightCap(forChunk: 1024)
-                if let promotedChunk = Self.promotedColdPrefillChunk(
-                    baseChunk: chunk0, maxTokens: maxTokens,
-                    safeCapAtBase: baseCap0, safeCapAtPromoted: cap1024
-                ), fullBytes0 <= cap1024 {
-                    return (raw, promotedChunk)
+                let minE = min(raw.numExperts, max(8, raw.expertsPerTok))
+                if let opt = QWEngineDriver.optimalColdMoEPrefillChunk(
+                    requestedChunk: chunk0, maxTokens: maxTokens,
+                    totalExperts: raw.numExperts, topK: max(1, raw.expertsPerTok), minResidentExperts: minE,
+                    residentExpertsForChunk: { fullBytes0 <= safeWeightCap(forChunk: $0) ? raw.effectiveResidentExperts : nil }
+                ) {
+                    return (raw, opt.chunk)
                 }
+            } else if isMoE0,
+                      let promotedChunk = QWEngineDriver.promotedResidentMoEPrefillChunk(
+                          baseChunk: chunk0, maxTokens: maxTokens,
+                          fullWeightsBytes: fullBytes0, safeCapForChunk: safeWeightCap
+                      ) {
+                return (raw, promotedChunk)
             }
             return (raw, chunk0)
         }
-        for candChunk in [3584, 3072, 2560, 2048, 1536, 1024, 512, 256] where candChunk < chunk0 {
-            if fullBytes0 <= safeWeightCap(forChunk: candChunk) {
-                return (raw, candChunk)
+        if !isExplicitCold {
+            for candChunk in [3584, 3072, 2560, 2048, 1536, 1024, 512, 256] where candChunk < chunk0 {
+                if fullBytes0 <= safeWeightCap(forChunk: candChunk) {
+                    return (raw, candChunk)
+                }
             }
         }
         let fallbackChunk = min(chunk0, 512)
         guard allowExpertReduction, isMoE0 else {
             return (raw, fallbackChunk)
         }
-        let fallbackCap = safeWeightCap(forChunk: fallbackChunk)
-        let chosenE = stepDownResidentExperts(
-            raw: raw, ropeRows: max(ropeRows, maxTokens), mtpWeightDrafts: mtpWeightDrafts,
-            headQ4g: cfg.headIsQ4g, maxMTP: maxMTP0, format: format, headFormat: cfg.headFormat,
-            moeRouterIsBF16: cfg.moeRouterIsBF16, pack: pack,
-            dflashWeights: dflash0.weights, safeWeightCap: fallbackCap, maxBufferLength: maxBuf0)
-        if chosenE < raw.numExperts {
-            let cap1024 = safeWeightCap(forChunk: 1024)
-            if let promotedChunk = Self.promotedColdPrefillChunk(
-                baseChunk: fallbackChunk, maxTokens: maxTokens,
-                safeCapAtBase: fallbackCap, safeCapAtPromoted: cap1024
-            ) {
-                let chosenE1024 = stepDownResidentExperts(
-                    raw: raw, ropeRows: max(ropeRows, maxTokens), mtpWeightDrafts: mtpWeightDrafts,
+        let minE = min(raw.numExperts, max(8, raw.expertsPerTok))
+        let ropeCap = max(ropeRows, maxTokens)
+        if let opt = QWEngineDriver.optimalColdMoEPrefillChunk(
+            requestedChunk: chunk0, maxTokens: maxTokens,
+            totalExperts: raw.numExperts, topK: max(1, raw.expertsPerTok), minResidentExperts: minE,
+            residentExpertsForChunk: { candChunk in
+                stepDownResidentExpertsIfFits(
+                    raw: raw, ropeRows: ropeCap, mtpWeightDrafts: mtpWeightDrafts,
                     headQ4g: cfg.headIsQ4g, maxMTP: maxMTP0, format: format, headFormat: cfg.headFormat,
                     moeRouterIsBF16: cfg.moeRouterIsBF16, pack: pack,
-                    dflashWeights: dflash0.weights, safeWeightCap: cap1024, maxBufferLength: maxBuf0)
-                let minE = min(raw.numExperts, max(8, raw.expertsPerTok))
-                if chosenE1024 >= minE && (chosenE - chosenE1024) <= 4 {
-                    return (raw.withResidentExperts(chosenE1024), promotedChunk)
-                }
+                    dflashWeights: dflash0.weights, safeWeightCap: safeWeightCap(forChunk: candChunk), maxBufferLength: maxBuf0)
             }
+        ) {
+            return (raw.withResidentExperts(opt.residentExperts), opt.chunk)
         }
+        let chosenE = stepDownResidentExperts(
+            raw: raw, ropeRows: ropeCap, mtpWeightDrafts: mtpWeightDrafts,
+            headQ4g: cfg.headIsQ4g, maxMTP: maxMTP0, format: format, headFormat: cfg.headFormat,
+            moeRouterIsBF16: cfg.moeRouterIsBF16, pack: pack,
+            dflashWeights: dflash0.weights, safeWeightCap: safeWeightCap(forChunk: fallbackChunk), maxBufferLength: maxBuf0)
         return (raw.withResidentExperts(chosenE), fallbackChunk)
     }
 
@@ -525,7 +531,10 @@ enum QWScratchArenaBuilder {
         attnLayerCount: Int, gdnLayerCount: Int, cfg: QWEngineDriver.StartupConfig,
         mtpDrafts: Int, mtpWeightDrafts: Int,
         requestedSessions: Int? = nil,
-        pack: QWQuant.Pack? = nil
+        pack: QWQuant.Pack? = nil,
+        lsaConfig: QWLSAConfig = QWLSAConfig(),
+        mzfMode: QWMZFMode = .auto,
+        subSampledBudget: Bool = false
     ) throws -> QWEngineDriver.ArenaBudgetPlan {
         let useGroupedNAX = hal.caps.supportsSimdgroupMMA
         let actBytes = activationBytes(
@@ -546,7 +555,7 @@ enum QWScratchArenaBuilder {
             dflashFootprint: dflashFootprint, tuning: tuning,
             physicalMemoryBytes: QWAdmission.physicalMemoryBytes(),
             requestedSessions: requestedSessions,
-            kvMode: kvMode)
+            kvMode: kvMode, lsaConfig: lsaConfig, mzfMode: mzfMode, subSampledBudget: subSampledBudget, halCaps: hal.caps)
         let needsMTPCache = mtpWeightDrafts > 0 && mtpDrafts > 0
         let extraFixedBytes = fixed.extraFixedBytes + dflashFootprint.weights
         let kvSplit = swaLinearAndFixedKV(
@@ -621,7 +630,7 @@ enum QWScratchArenaBuilder {
             weightsBytes: weightsBytes,
             fixedScratchBytes: actBytes + fixed.gdnBytes + extraFixedBytes + seamSlack,
             kvMode: String(describing: kvMode), perTokenBytes: perTokBytes,
-            maxTokens: effectiveMaxTokens, totalPlannedBytes: fixedBytes + kvBytes,
+            maxTokens: effectiveMaxTokens, totalPlannedBytes: fixedBytes + kvBytes + fixed.perTokenBytes * effectiveMaxTokens,
             availableBytes: availBytes, osReserveGiB: effectiveReserveGiB, logSuffix: formatSuffix)
         let arena = try QWArena(hal: hal, weights: weightsBytes, activations: actBytes,
                                 kv: kvBytes, gdnStates: fixed.gdnBytes,
@@ -636,15 +645,10 @@ enum QWScratchArenaBuilder {
     }
 
     static func estimateDriverContextMemory(
-        descriptor: QWModelDescriptor,
-        packPath: String?,
-        contextTokens: Int,
-        kvMode: QWKVMode,
-        mtpDrafts: Int,
-        mtpBackend: String,
-        prefillChunkSize: Int,
-        tuning: QWEngineTuning,
-        physicalMemoryBytes: Int?,
+        descriptor: QWModelDescriptor, packPath: String?, contextTokens: Int,
+        kvMode: QWKVMode, mtpDrafts: Int, mtpBackend: String, prefillChunkSize: Int,
+        tuning: QWEngineTuning, physicalMemoryBytes: Int?, lsaConfig: QWLSAConfig = QWLSAConfig(), mzfMode: QWMZFMode = .auto,
+        dflashPackPath: String? = nil, halCaps: QWDeviceCaps? = nil,
         resolveFormat: (String?, QWModelDescriptor, QWModelGeometry, Int) -> (QWWeightFormat, Bool, QWWeightFormat?, Bool)
     ) -> QWContextMemoryEstimate {
         let clampedContext = max(64, min(QWKVCache.hardMaxTokensPerSeq, contextTokens))
@@ -660,12 +664,12 @@ enum QWScratchArenaBuilder {
         let hasMTPDrafter = (mtpWeightDrafts > 0 || isDFlash) && effDrafts > 0
         let (format, headQ4g, headFormat, moeRouterIsBF16) = resolveFormat(packPath, descriptor, rawGeometry, mtpWeightDrafts)
         let chunkRows = max(32, min(QWPrefillLimits.maxRows, (prefillChunkSize / 32) * 32))
-        let maxBufferCap = QWDeviceCaps.current?.maxBufferLength
+        let maxBufferCap = (halCaps ?? QWDeviceCaps.current)?.maxBufferLength
         let actBytes = activationBytes(
             geometry: rawGeometry, prefillChunkRows: chunkRows, mtpDrafts: effDrafts,
             maxTokens: clampedContext, useGroupedNAX: true, maxBufferLength: maxBufferCap).actBytes
         let dflashBytes = QWEngineDriver.dflashFootprintBytes(
-            draftPackPath: nil, targetPackPath: packPath, descriptor: descriptor, mtpDrafts: effDrafts,
+            draftPackPath: dflashPackPath, targetPackPath: packPath, descriptor: descriptor, mtpDrafts: effDrafts,
             isDFlash: isDFlash, isDSpineBackend: lowerBackend == "dspine",
             isDSparkBackend: lowerBackend == "dspark",
             isDFlyBackend: lowerBackend == "dfly2" || lowerBackend == "dfly",
@@ -674,7 +678,7 @@ enum QWScratchArenaBuilder {
             geometry: rawGeometry, prefillChunkSize: chunkRows, maxTokens: clampedContext,
             mtpDrafts: effDrafts, mtpWeightDrafts: mtpWeightDrafts,
             dflashFootprint: dflashBytes, tuning: tuning, physicalMemoryBytes: physicalMemoryBytes,
-            kvMode: kvMode)
+            kvMode: kvMode, lsaConfig: lsaConfig, mzfMode: mzfMode, halCaps: halCaps)
         let ropeRows = max(rawGeometry.maxPositionEmbeddings, clampedContext)
         let isMoE = rawGeometry.numExperts > 0
         let defaultNonMoEReserveGiB = Double(QWCapacityBudget.defaultOSReserveBytes(
@@ -697,7 +701,7 @@ enum QWScratchArenaBuilder {
             let minFitKV = QWEngineDriver.kvBudgetBytes(
                 maxTokens: minFitTokens, mtpDrafts: needsMTPCache ? effDrafts : 0,
                 kvMode: kvMode, geometry: rawGeometry, prefillChunk: chunkRows)
-                + (rawFixed.hcaPerTokBytes + rawFixed.mbsaPerTokBytes) * minFitTokens
+                + rawFixed.perTokenBytes * minFitTokens
             let safeCap = max(0, availBytes - (actBytes + rawFixed.gdnBytes + rawFixed.extraFixedBytes
                 + minFitKV + (256 << 20)))
             let fullBytes: Int
@@ -733,7 +737,8 @@ enum QWScratchArenaBuilder {
             : FixedComponentFootprint.compute(
                 geometry: geometry, prefillChunkSize: chunkRows, maxTokens: clampedContext,
                 mtpDrafts: effDrafts, mtpWeightDrafts: mtpWeightDrafts,
-                dflashFootprint: dflashBytes, tuning: tuning, physicalMemoryBytes: physicalMemoryBytes, kvMode: kvMode)
+                dflashFootprint: dflashBytes, tuning: tuning, physicalMemoryBytes: physicalMemoryBytes,
+                kvMode: kvMode, lsaConfig: lsaConfig, mzfMode: mzfMode, halCaps: halCaps)
         let kvSplit = swaLinearAndFixedKV(
             geometry: geometry, activeAttnLayers: fixed.activeAttnLayers, needsMTPCache: needsMTPCache,
             maxTokens: clampedContext, prefillChunk: chunkRows, kvMode: kvMode)
@@ -765,14 +770,15 @@ enum QWScratchArenaBuilder {
             contextTokens: clampedContext, weightsBytes: weightsBytes, kvBytes: kvBytes,
             scratchAndStateBytes: scratchBytes, requiredBytes: requiredBytes,
             availableBytes: availBytes, maxFittingContext: maxFitting,
-            fits: availBytes == 0 || requiredBytes <= availBytes)
+            fits: availBytes == 0 || requiredBytes <= availBytes,
+            residentExpertsPerLayer: geometry.numExperts > 0 ? geometry.effectiveResidentExperts : nil)
     }
 
     private static func swaLinearAndFixedKV(
         geometry: QWModelGeometry, activeAttnLayers: Int, needsMTPCache: Bool,
         maxTokens: Int, prefillChunk: Int, kvMode: QWKVMode
     ) -> (linearLayers: Int, swaFixedKVBytes: Int) {
-        guard geometry.hasAnySlidingWindow, !geometry.usesLatentOrCompressedAttention else {
+        guard geometry.hasAnySlidingWindow, geometry.hcaConfig == nil else {
             return (activeAttnLayers, 0)
         }
         let pageBytes = QWKVCache.pageBytes(mode: kvMode, geometry: geometry)

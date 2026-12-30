@@ -6,6 +6,7 @@
   --bg-subtle: rgba(255, 255, 255, 0.03);
   --border: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.20);
+  --border-control: rgba(255, 255, 255, 0.36);
   --ink: #f5f7fa;
   --ink-secondary: #a0a8b6;
   --ink-muted: #828c9e;
@@ -73,9 +74,10 @@ body { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: 100d
   border-bottom: 1px solid var(--border);
 }
 .topbar-inner {
-  max-width: 1320px;
-  margin: 0 auto;
-  padding: 10px 20px;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 10px 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -163,19 +165,20 @@ body { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: 100d
   display: inline-block;
   flex-shrink: 0;
 }
-.dot-active { background: var(--active); box-shadow: 0 0 8px rgba(52, 211, 153, 0.55); }
-.dot-prefill { background: var(--prefill); box-shadow: 0 0 8px rgba(240, 180, 41, 0.65); }
-.dot-decode { background: var(--accent); box-shadow: 0 0 8px rgba(103, 200, 255, 0.65); }
-.dot-error { background: var(--error); box-shadow: 0 0 8px rgba(248, 113, 113, 0.6); }
+.dot-active { background: var(--active); }
+.dot-prefill { background: var(--prefill); }
+.dot-decode { background: var(--accent); }
+.dot-error { background: var(--error); }
 .dot-idle { background: var(--ink-muted); }
 
 /* Layout Container */
-.shell { width: 100%; max-width: 1320px; margin: 0 auto; scrollbar-gutter: stable; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 20px 24px; display: flex; flex-direction: column; gap: var(--gap-card); }
-body.is-chat-tab main.shell, main.shell:has(> #view-chat:not(.hidden)) { overflow: hidden; padding: 10px 20px; }
-main.shell:has(> #view-logs:not(.hidden)) { overflow: hidden; padding: 14px 20px; }
-#view-chat:not(.hidden), #view-logs:not(.hidden) { flex: 1 1 auto; min-height: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
+.shell { width: 100%; max-width: none; margin: 0; scrollbar-gutter: stable; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: var(--gap-card); }
+body.is-chat-tab main.shell, main.shell:has(> #view-chat:not(.hidden)) { overflow: hidden; scrollbar-gutter: auto; padding: 10px 16px; }
+main.shell:has(> #view-logs:not(.hidden)) { overflow: hidden; scrollbar-gutter: auto; padding: 14px 16px; }
+main.shell:has(> #view-settings:not(.hidden)) { padding-top: 0; padding-bottom: 0; }
+#view-chat:not(.hidden), #view-logs:not(.hidden) { flex: 1 1 auto; min-height: 0; height: 100%; width: 100%; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
 #view-logs > .card-panel { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-#agent-root:not([hidden]) { flex: 1 1 auto; min-height: 0; height: 100%; }
+#agent-root:not([hidden]) { flex: 1 1 auto; min-height: 0; height: 100%; width: 100%; min-width: 0; }
 
 .card-panel {
   background: var(--bg-elevated);
@@ -246,12 +249,13 @@ main.shell:has(> #view-logs:not(.hidden)) { overflow: hidden; padding: 14px 20px
 
 .input, .select {
   background: #0b0d11;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
   color: var(--ink);
   padding: 6px 9px;
   font: 400 12px/1.3 var(--font-sans);
 }
+input::placeholder, textarea::placeholder { color: #8c96a8; opacity: 1; }
 .select-sm { padding: 4px 8px; min-height: var(--control-h); font-size: 11.5px; }
 .select:disabled, .input:disabled, textarea:disabled { opacity: 0.45; cursor: not-allowed; }
 
@@ -723,6 +727,7 @@ h1#hero-model-title {
   .cards-grid { grid-template-columns: 1fr; }
   .topbar-inner { padding: 8px 12px; gap: 8px; }
   .shell { padding: 12px 12px 28px; }
+  body.is-chat-tab main.shell, main.shell:has(> #view-chat:not(.hidden)), main.shell:has(> #view-logs:not(.hidden)) { padding: 8px 10px; }
   .nav-tabs { gap: 2px; max-width: 100%; width: 100%; justify-content: space-between; }
   .tab-btn { padding: 0 7px; font-size: 11px; flex: 1 1 auto; justify-content: center; }
 }

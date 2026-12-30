@@ -5,6 +5,7 @@ import QWHAL
 import QWHead
 import QWKV
 import QWMTP
+import QWNorm
 
 /// Ordered diagnostic backend. Mapped embedding feedback needs one completion
 /// wait per chain; the CPU-reference gather needs one wait per draft.
@@ -102,6 +103,12 @@ enum QWMTPDraftChain {
                 if let table = deviceEmbedding {
                     try table.encode(enc, token: draft.scratch.selector.token,
                                      destination: draft.scratch.embedding)
+                    if draft.geometry.useUnitEmbedNorm {
+                        enc.memoryBarrier(scope: .buffers)
+                        try QWNorm.encodeUnitRMSNorm(
+                            enc, hal: hal, x: draft.scratch.embedding, out: draft.scratch.embedding,
+                            rows: 1, hidden: draft.geometry.hidden, eps: draft.geometry.rmsEps)
+                    }
                 }
                 let prevID = ObjectIdentifier(enc)
                 try draft.encode(&enc, embedding: draft.scratch.embedding,
@@ -320,6 +327,12 @@ enum QWMTPDraftChain {
         do {
             for row in 0..<drafts {
                 try table.encode(enc, token: selector.token, destination: draft.scratch.embedding)
+                if draft.geometry.useUnitEmbedNorm {
+                    enc.memoryBarrier(scope: .buffers)
+                    try QWNorm.encodeUnitRMSNorm(
+                        enc, hal: hal, x: draft.scratch.embedding, out: draft.scratch.embedding,
+                        rows: 1, hidden: draft.geometry.hidden, eps: draft.geometry.rmsEps)
+                }
                 try draft.encode(&enc, embedding: draft.scratch.embedding,
                                  hidden: row == 0 ? hidden : draft.nextStepHidden,
                                  kv: kv, cacheRows: cacheRows + row, absolutePosition: position + row,

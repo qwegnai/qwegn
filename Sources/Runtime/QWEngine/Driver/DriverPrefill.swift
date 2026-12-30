@@ -82,6 +82,10 @@ extension QWEngineDriver {
         let encodeStart = prefillTimingLedger.isEnabled ? Date() : nil
         var (cb, enc) = try commandFrame.begin(hal: hal)
         beginPrefillProfileChunk()
+        pendingPrefillLn1Lease = nil
+        pendingPrefillLn2Lease = nil
+        pendingPrefillMHCPostFFNGamma = nil
+        hal.w4a8Scratch?.invalidateQuantTag()
         var allCBsDrained = false
         var committedCbs: [any MTLCommandBuffer] = []
         defer {
@@ -89,6 +93,10 @@ extension QWEngineDriver {
             activeEngramPrefetch?.waitAll()
             activeEngramPrefetch = nil
             activePrefillImageMask = nil
+            pendingPrefillLn1Lease = nil
+            pendingPrefillLn2Lease = nil
+            pendingPrefillMHCPostFFNGamma = nil
+            hal.w4a8Scratch?.invalidateQuantTag()
             if allCBsDrained {
                 commandFrame.closeActiveEncoder()
                 commandFrame.clearActiveBindings()
@@ -171,6 +179,9 @@ extension QWEngineDriver {
                 let nextPair = try commandFrame.slicePrefillCB(hal: hal, committedCbs: &committedCbs)
                 cb = nextPair.cb
                 enc = nextPair.enc
+                pendingPrefillLn1Lease = nil
+                pendingPrefillLn2Lease = nil
+                hal.w4a8Scratch?.invalidateQuantTag()
             }
             // The layer's kind was resolved when the plan was read: the loop
             // looks the kernel up instead of switching on the kind.

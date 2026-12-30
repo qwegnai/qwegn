@@ -6,7 +6,16 @@ import QWCore
 final class QWWideResidualPrefixCache: @unchecked Sendable {
     struct Key: Hashable, Sendable {
         let salt: String?
+        let kvModeRaw: UInt32
+        let mzfPolar: Bool
         let tokens: [Int]
+
+        init(salt: String?, kvModeRaw: UInt32 = 0, mzfPolar: Bool = false, tokens: [Int]) {
+            self.salt = salt
+            self.kvModeRaw = kvModeRaw
+            self.mzfPolar = mzfPolar
+            self.tokens = tokens
+        }
     }
 
     struct KVPageSlice: Sendable {
@@ -89,18 +98,19 @@ final class QWWideResidualPrefixCache: @unchecked Sendable {
     func clear() { core.removeAll() }
 
     func matchLongestPrefix(
-        tokens: [Int], salt: String?, limit: Int, allowExact: Bool = false, touchOnHit: Bool = true
+        tokens: [Int], salt: String?, kvModeRaw: UInt32 = 0, mzfPolar: Bool = false,
+        limit: Int, allowExact: Bool = false, touchOnHit: Bool = true
     ) -> Entry? {
         guard limit > 0, core.isEnabled else { return nil }
         if allowExact, limit >= tokens.count {
-            let exactKey = Key(salt: salt, tokens: tokens)
+            let exactKey = Key(salt: salt, kvModeRaw: kvModeRaw, mzfPolar: mzfPolar, tokens: tokens)
             if let exactStored = core.value(for: exactKey, touchOnHit: false),
                exactStored.value.finalNormRotRowF16 != nil {
                 if touchOnHit { _ = core.value(for: exactKey, touchOnHit: true) }
                 return exactStored.value
             }
             if salt != nil {
-                let sharedKey = Key(salt: nil, tokens: tokens)
+                let sharedKey = Key(salt: nil, kvModeRaw: kvModeRaw, mzfPolar: mzfPolar, tokens: tokens)
                 if core.isSharedBaseKey(sharedKey),
                    let sharedStored = core.value(for: sharedKey, touchOnHit: false),
                    sharedStored.value.finalNormRotRowF16 != nil {
@@ -116,6 +126,7 @@ final class QWWideResidualPrefixCache: @unchecked Sendable {
         var bestEntry: Entry? = nil
         var bestLen = 0
         for (k, stored) in snapshot.entries where k.tokens.count <= prefixLimit {
+            guard k.kvModeRaw == kvModeRaw && k.mzfPolar == mzfPolar else { continue }
             let matchesSalt = k.salt == salt || (salt != nil && k.salt == nil && snapshot.sharedBaseKeys.contains(k))
             guard matchesSalt else { continue }
             let n = k.tokens.count
@@ -132,6 +143,21 @@ final class QWWideResidualPrefixCache: @unchecked Sendable {
         return nil
     }
 
+    static func estimateEntryBytes(slot: WRSlotState, tokenCount: Int, includeMTP: Bool) -> Int {
+        let pages = max(0, (tokenCount + WRKVPool.pageSize - 1) / WRKVPool.pageSize)
+        var bytes = slot.gdpStates.reduce(0) { $0 + $1.length }
+            + slot.convStates.reduce(0) { $0 + $1.length }
+            + tokenCount * MemoryLayout<Int>.stride
+        for pool in slot.smqaPools {
+            bytes += pages * (2 * pool.kvPageBytes + pool.idxPageBytes)
+        }
+        if includeMTP, let mtpPool = slot.mtpPool {
+            let mtpPages = max(0, (max(0, tokenCount - 1) + WRKVPool.pageSize - 1) / WRKVPool.pageSize)
+            bytes += mtpPages * (2 * mtpPool.kvPageBytes + mtpPool.idxPageBytes)
+        }
+        return bytes
+    }
+
     static func captureLastFinalNormRows(session: QWWideResidualSession, lastChunkRows: Int, hidden: Int) -> (bf16: Data, f16: Data) {
         let rowBytes = hidden * 2
         let rowOff = max(0, lastChunkRows - 1) * rowBytes
@@ -144,6 +170,7 @@ final class QWWideResidualPrefixCache: @unchecked Sendable {
 
     static func capture(
         slot: WRSlotState, tokens: [Int], salt: String?,
+        kvModeRaw: UInt32 = 0, mzfPolar: Bool = false,
         finalNormBF16: Data?, finalNormRotF16: Data?,
         includeMTP: Bool = true
     ) -> Entry {
@@ -172,7 +199,8 @@ final class QWWideResidualPrefixCache: @unchecked Sendable {
         if let ms = mtpSlice { totalBytes += ms.kPay.count + ms.vPay.count + ms.idxK.count }
         totalBytes += (validNormBF16?.count ?? 0) + (finalNormRotF16?.count ?? 0)
         return Entry(
-            key: Key(salt: salt, tokens: tokens), gdpData: gdpData, convData: convData,
+            key: Key(salt: salt, kvModeRaw: kvModeRaw, mzfPolar: mzfPolar, tokens: tokens),
+            gdpData: gdpData, convData: convData,
             smqaSlices: smqaSlices, mtpSlice: mtpSlice,
             finalNormRowBF16: validNormBF16, finalNormRotRowF16: finalNormRotF16,
             byteCount: totalBytes
@@ -197,8 +225,11 @@ final class QWWideResidualPrefixCache: @unchecked Sendable {
                 d.withUnsafeBytes { if let base = $0.baseAddress { dst.copyMemory(from: base, byteCount: d.count) } }
             }
         }
-        func copyPool(_ slice: KVPageSlice, into pool: WRKVPool) -> Bool {
-            guard slice.kPay.count <= pool.kPool.length,
+        func copyPool(_ slice: KVPageSlice, into pool: WRKVPool, expectedPages: Int) -> Bool {
+            guard slice.kPay.count == expectedPages * pool.kvPageBytes,
+                  slice.vPay.count == expectedPages * pool.kvPageBytes,
+                  slice.idxK.count == expectedPages * pool.idxPageBytes,
+                  slice.kPay.count <= pool.kPool.length,
                   slice.vPay.count <= pool.vPool.length,
                   slice.idxK.count <= pool.idxKPool.length else { return false }
             let kp = pool.kPool.contents(), vp = pool.vPool.contents(), ip = pool.idxKPool.contents()
@@ -207,11 +238,13 @@ final class QWWideResidualPrefixCache: @unchecked Sendable {
             withExtendedLifetime(pool.idxKPool) { slice.idxK.withUnsafeBytes { if let b = $0.baseAddress { ip.copyMemory(from: b, byteCount: $0.count) } } }
             return true
         }
+        let pagesNeeded = max(0, (pos + WRKVPool.pageSize - 1) / WRKVPool.pageSize)
         for (i, s) in entry.smqaSlices.enumerated() {
-            if !copyPool(s, into: slot.smqaPools[i]) { return false }
+            if !copyPool(s, into: slot.smqaPools[i], expectedPages: pagesNeeded) { return false }
         }
         if let ms = entry.mtpSlice, let mp = slot.mtpPool {
-            if !copyPool(ms, into: mp) { return false }
+            let mtpPages = max(0, ((max(0, pos - 1)) + WRKVPool.pageSize - 1) / WRKVPool.pageSize)
+            if !copyPool(ms, into: mp, expectedPages: mtpPages) { return false }
         }
         return true
     }
@@ -229,17 +262,27 @@ final class QWWideResidualPrefixCache: @unchecked Sendable {
         if !pinToSlot || isBranchCheckpoint || entry.finalNormRotRowF16 == nil {
             stored = core.store(
                 key: entry.key, value: entry, charge: charge, tokenCount: count,
-                isBranchCheckpoint: isBranchCheckpoint || entry.finalNormRotRowF16 == nil
+                isBranchCheckpoint: isBranchCheckpoint || entry.finalNormRotRowF16 == nil,
+                protectingBranch: { cand in
+                    cand.salt == entry.key.salt
+                        && cand.kvModeRaw == entry.key.kvModeRaw
+                        && cand.mzfPolar == entry.key.mzfPolar
+                        && cand.tokens.count < count
+                        && entry.key.tokens.starts(with: cand.tokens)
+                }
             )
         } else {
             let hist64 = entry.key.tokens.map(Int64.init)
             let rootN = min(core.rootPrefixTokenCount, hist64.count)
-            let rHash = QWPrefixHash.fnv1a64(tokens: hist64.prefix(rootN), modeTag: entry.key.salt ?? "", hasMTP: false)
+            let modeTag = "\(entry.key.salt ?? "")|kv=\(entry.key.kvModeRaw)|mzf=\(entry.key.mzfPolar ? 1 : 0)"
+            let rHash = QWPrefixHash.fnv1a64(tokens: hist64.prefix(rootN), modeTag: modeTag, hasMTP: false)
             stored = QWTwoTierPrefixCache.storeWithSlotPinning(
                 in: core, key: entry.key, value: entry, charge: charge, tokenCount: count,
                 allowsSuffix: true, rootHash: rHash, history: hist64, isSharedBase: false
             ) { candKey, candCount in
                 candKey.salt == entry.key.salt
+                    && candKey.kvModeRaw == entry.key.kvModeRaw
+                    && candKey.mzfPolar == entry.key.mzfPolar
                     && candCount <= count
                     && entry.key.tokens.prefix(candCount).elementsEqual(candKey.tokens.prefix(candCount))
             }

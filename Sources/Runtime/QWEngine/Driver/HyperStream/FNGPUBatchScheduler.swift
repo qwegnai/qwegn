@@ -72,6 +72,8 @@ public final class FNBatchJob: @unchecked Sendable {
     var prefillCursor: Int = 0
     var effectiveMaxNew: Int = 0
     var prefillWallAcc: Double = 0
+    var prefillSliceEMAmsPerTok: Double? = nil
+    var lastPrefillSliceMs: Double? = nil
     let scheduledJob: QWBatchScheduledJob?
     let promise = QWBatchJobPromise<FNBatchJobOutput>()
 
@@ -165,6 +167,13 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
     var currentTotalSlots: Int = 1
     var singleSlot0Dirty: Bool = false
     var externalPollBlocked: Bool = false
+    var lastBatchDecodeWallMs: Double? = nil
+    var decodeStepsRemainingBeforePrefill: Int = 0
+    var hasSpeculative8Rings: Bool = false
+    var specRoundRobinCursor: Int = 0
+    var lastSpecRoundSlot: Int? = nil
+    var specRoundQuantumRemaining: Int = 0
+    var batchModeSelector: QWBatchExecutionModeSelector? = nil
 
     /// Optional callback invoked on any slot's prefix cache hit/miss evaluation.
     public var onCacheEvaluated: ((FNGPUSessionData) -> Void)?
@@ -273,8 +282,19 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
 
     func ensureBatchResources() throws {
         if batchStack != nil && slotStates.count == Self.maxSlots { return }
-        let batchBytes = FNGPUScratch.MemoryBudget.batchArenaBytes(
-            descriptor: engine.descriptor, maxSlots: Self.maxSlots, capacity: engine.capacity)
+        let baseBytes = FNGPUScratch.MemoryBudget.batchArenaBytes(
+            descriptor: engine.descriptor, maxSlots: Self.maxSlots, capacity: engine.capacity, speculativeRings: false)
+        let specBytes = FNGPUScratch.MemoryBudget.batchArenaBytes(
+            descriptor: engine.descriptor, maxSlots: Self.maxSlots, capacity: engine.capacity, speculativeRings: true)
+        let wantSpecRings = engine.supportsSpeculativeDecode
+            && (engine.mtp != nil || (engine.dflash?.sessionSlots.count ?? 0) >= Self.maxSlots)
+            && shouldAllocateMultiSlotSpecRings()
+            && QWHyperStreamRuntime.hyperStreamSupportsMultiSlotSpecRings(
+                isColdStreaming: engine.coldEventsPipeline != nil,
+                neededExtraBytes: max(0, specBytes - baseBytes),
+                maxWorkingSetBytes: engine.hal.caps.maxWorkingSetBytes
+            )
+        let batchBytes = wantSpecRings ? specBytes : baseBytes
         let bArena = try QWArena(hal: engine.hal, weights: 0, activations: batchBytes, kv: 0, gdnStates: 0, keepAlive: false)
         let act = bArena.activationsRegion()
         let numLayers = engine.layerRecords.count
@@ -288,25 +308,48 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
             let pleParity = [Int](repeating: 0, count: numLayers)
             for (i, rec) in engine.layerRecords.enumerated() {
                 if let g = rec.gdn {
-                    let sBuf = try act.allocate(g.states[0].shape)
-                    memset(bArena.cpuPointer(of: sBuf), 0, sBuf.bytes)
-                    gdnStates[i] = Array(repeating: sBuf, count: 8)
-                    let c0 = try act.allocate(g.convState[0].shape)
-                    let c1 = try act.allocate(g.convState[1].shape)
-                    let c2 = try act.allocate(g.convState[2].shape)
-                    let c3 = try act.allocate(g.convState[3].shape)
-                    memset(bArena.cpuPointer(of: c0), 0, c0.bytes)
-                    memset(bArena.cpuPointer(of: c1), 0, c1.bytes)
-                    memset(bArena.cpuPointer(of: c2), 0, c2.bytes)
-                    memset(bArena.cpuPointer(of: c3), 0, c3.bytes)
-                    gdnConvState[i] = [c0, c1, c2, c3, c0, c1, c2, c3]
+                    if wantSpecRings {
+                        let s0 = g.states[0], c0 = g.convState[0]
+                        let sSlab = try act.allocate(QWTensorShape([8 * s0.shape.elementCount], s0.shape.dtype))
+                        memset(bArena.cpuPointer(of: sSlab), 0, sSlab.bytes)
+                        gdnStates[i] = (0..<8).map {
+                            sSlab.slice(byteOffset: $0 * s0.bytes, count: s0.shape.elementCount, dtype: s0.shape.dtype)
+                        }
+                        let cSlab = try act.allocate(QWTensorShape([8 * c0.shape.elementCount], c0.shape.dtype))
+                        memset(bArena.cpuPointer(of: cSlab), 0, cSlab.bytes)
+                        gdnConvState[i] = (0..<8).map {
+                            cSlab.slice(byteOffset: $0 * c0.bytes, count: c0.shape.elementCount, dtype: c0.shape.dtype)
+                        }
+                    } else {
+                        let sBuf = try act.allocate(g.states[0].shape)
+                        memset(bArena.cpuPointer(of: sBuf), 0, sBuf.bytes)
+                        gdnStates[i] = Array(repeating: sBuf, count: 8)
+                        let c0 = try act.allocate(g.convState[0].shape)
+                        let c1 = try act.allocate(g.convState[1].shape)
+                        let c2 = try act.allocate(g.convState[2].shape)
+                        let c3 = try act.allocate(g.convState[3].shape)
+                        memset(bArena.cpuPointer(of: c0), 0, c0.bytes)
+                        memset(bArena.cpuPointer(of: c1), 0, c1.bytes)
+                        memset(bArena.cpuPointer(of: c2), 0, c2.bytes)
+                        memset(bArena.cpuPointer(of: c3), 0, c3.bytes)
+                        gdnConvState[i] = [c0, c1, c2, c3, c0, c1, c2, c3]
+                    }
                 }
                 if let p = rec.weights.ple {
-                    let h0 = try act.allocate(p.history[0].shape)
-                    let h1 = try act.allocate(p.history[1].shape)
-                    memset(bArena.cpuPointer(of: h0), 0, h0.bytes)
-                    memset(bArena.cpuPointer(of: h1), 0, h1.bytes)
-                    pleHistory[i] = [h0, h1, h0, h1, h0, h1, h0, h1]
+                    if wantSpecRings {
+                        let h0 = p.history[0]
+                        let pSlab = try act.allocate(QWTensorShape([8 * h0.shape.elementCount], h0.shape.dtype))
+                        memset(bArena.cpuPointer(of: pSlab), 0, pSlab.bytes)
+                        pleHistory[i] = (0..<8).map {
+                            pSlab.slice(byteOffset: $0 * h0.bytes, count: h0.shape.elementCount, dtype: h0.shape.dtype)
+                        }
+                    } else {
+                        let h0 = try act.allocate(p.history[0].shape)
+                        let h1 = try act.allocate(p.history[1].shape)
+                        memset(bArena.cpuPointer(of: h0), 0, h0.bytes)
+                        memset(bArena.cpuPointer(of: h1), 0, h1.bytes)
+                        pleHistory[i] = [h0, h1, h0, h1, h0, h1, h0, h1]
+                    }
                 }
             }
             slotStates.append(FNBatchSlotState(
@@ -316,6 +359,7 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
                 highWaterPos: 0
             ))
         }
+        hasSpeculative8Rings = wantSpecRings
 
         var bSlots: [FNGPUDecodeStack.Slot] = []
         var sharedQSAScores4: QWTensorValue?
@@ -411,15 +455,21 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
             }
             if let a = rec.attnState, let m = rec.attn {
                 a.selectPartition(slot: slotIdx, totalSlots: totalSlots, mixer: m)
+                engine.verifyStack?.slots[i].attn?.syncPartitionViews(from: a)
             }
         }
         if let mtp = engine.mtp, case .attention(let m) = mtp.layer.mixer {
             mtp.attnState1.selectPartition(slot: slotIdx, totalSlots: totalSlots, mixer: m)
+            mtp.attnState2.syncPartitionViews(from: mtp.attnState1)
+        }
+        if currentActiveSlot != slotIdx || currentTotalSlots != totalSlots {
+            engine.dflash?.invalidatePreprojectedContext()
         }
         engine.currentPartitionSlot = slotIdx
         engine.currentPartitionTotalSlots = totalSlots
         if engine.residentPartitionTotalSlots != totalSlots {
-            for s in 1..<Self.maxSlots {
+            let startClear = (slotIdx == 0 && totalSlots == 1) ? 1 : (engine.mzfMode.usesPolarSidecars ? 0 : 1)
+            for s in startClear..<Self.maxSlots {
                 engine.residentKVHistoryBySlot[s]?.removeAll(keepingCapacity: true)
             }
             engine.residentPartitionTotalSlots = totalSlots
@@ -456,7 +506,7 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
         }
     }
 
-    func cleanupExtraSlotsBeforeSingleMode() {
+    func cleanupExtraSlotsBeforeSingleMode(zeroAttentionPartitions: Bool = true) {
         guard slotStates.count > 1 else { return }
         let gdnFlags = engine.layerRecords.map { $0.gdn != nil }
         let pleFlags = engine.layerRecords.map { $0.weights.ple != nil }
@@ -467,28 +517,161 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
         for s in 1..<slotStates.count {
             if slotStates[s].highWaterPos > 0 {
                 let used = min(sCap, slotStates[s].highWaterPos)
-                for rec in engine.layerRecords {
-                    if let a = rec.attnState, let m = rec.attn {
-                        a.selectPartition(slot: s, totalSlots: Self.maxSlots, mixer: m)
-                        guard a.hasIndexCache else { continue }
-                        let cap = max(1, a.capacity)
-                        let u = min(cap, used)
-                        let idxRowBytes = (a.indexK.bytes / cap) * u
-                        let poolBlocks = (u + 3) / 4
-                        let poolBytes = min(a.pooled.bytes, (a.pooled.bytes / max(1, cap / 4)) * poolBlocks)
-                        memset(engine.arena.cpuPointer(of: a.indexK), 0, idxRowBytes)
-                        memset(engine.arena.cpuPointer(of: a.pooled), 0, poolBytes)
+                if zeroAttentionPartitions {
+                    for rec in engine.layerRecords {
+                        if let a = rec.attnState, let m = rec.attn {
+                            a.selectPartition(slot: s, totalSlots: Self.maxSlots, mixer: m)
+                            a.zeroIndexCacheTail(arena: engine.arena, from: 0, to: used, blockStart: 0)
+                        }
                     }
+                    currentActiveSlot = -1
                 }
-                if let mtp = engine.mtp, case .attention(let m) = mtp.layer.mixer {
+                if zeroAttentionPartitions, let mtp = engine.mtp, case .attention(let m) = mtp.layer.mixer {
                     mtp.attnState1.selectPartition(slot: s, totalSlots: Self.maxSlots, mixer: m)
+                    mtp.attnState2.syncPartitionViews(from: mtp.attnState1)
                     mtp.resetState(usedPositions: used)
+                    currentActiveSlot = -1
                 }
-                currentActiveSlot = -1
             }
             engine.residentKVHistoryBySlot[s]?.removeAll(keepingCapacity: true)
             slotStates[s].highWaterPos = 0
         }
+    }
+
+    /// Relocates active Slot-0 Polar sidecars into `Self.maxSlots` partition 0 when promoting an in-flight solo request.
+    func promoteSlot0ToBatchPartitions(usedTokens: Int) {
+        flushSingleSlot0IfNeeded()
+        for (i, rec) in engine.layerRecords.enumerated() {
+            if let a = rec.attnState, let m = rec.attn {
+                a.relocateSlot0PolarToPartition(
+                    totalSlots: Self.maxSlots, usedTokens: usedTokens, mixer: m, arena: engine.arena
+                )
+                engine.verifyStack?.slots[i].attn?.syncPartitionViews(from: a)
+            }
+        }
+        if let mtp = engine.mtp, case .attention(let m) = mtp.layer.mixer {
+            mtp.attnState1.relocateSlot0PolarToPartition(
+                totalSlots: Self.maxSlots, usedTokens: max(0, usedTokens - 1), mixer: m, arena: engine.arena
+            )
+            mtp.attnState2.syncPartitionViews(from: mtp.attnState1)
+        }
+        let sCap4 = slotCapacity(totalSlots: Self.maxSlots)
+        slotStates[0].highWaterPos = min(sCap4, max(usedTokens, slotStates[0].highWaterPos))
+        for s in 1..<Self.maxSlots {
+            engine.residentKVHistoryBySlot[s]?.removeAll(keepingCapacity: true)
+            if s < slotStates.count { slotStates[s].highWaterPos = 0 }
+        }
+        if let r0 = engine.residentKVHistoryBySlot[0], r0.count > sCap4 {
+            engine.residentKVHistoryBySlot[0]?.removeAll(keepingCapacity: true)
+        }
+        engine.currentPartitionSlot = 0
+        engine.currentPartitionTotalSlots = Self.maxSlots
+        engine.residentPartitionTotalSlots = Self.maxSlots
+        engine.highWaterPos = slotStates[0].highWaterPos
+        currentActiveSlot = 0
+        currentTotalSlots = Self.maxSlots
+    }
+
+    /// Migrates a lone surviving batch job (`fromSlot` in `0..<Self.maxSlots`) into full-capacity single-stream Slot 0
+    /// and resynchronizes speculative decoding cleanly.
+    func recoverSingleJobToSlot0(fromSlot s: Int, job: FNBatchJob) {
+        let usedTokens = job.session.history.count
+        let hadMTPOnSlot = engine.residentKVWatermark.hasMTPBySlot[s] == true
+        flushActiveSpecRoundSlotIfNeeded()
+        if let dflash = engine.dflash, s < dflash.sessionSlots.count {
+            engine.flushPendingDFlashContextSync(&job.session, slot: dflash.sessionSlots[s])
+        }
+        flushSingleSlot0IfNeeded()
+        if s > 0 && s < slotStates.count, let bArena = batchArena {
+            copyExtraSlotRecurrentStateToSlot0(fromSlot: s, usedTokens: usedTokens, batchArena: bArena)
+        }
+        // Reset extra-slot recurrent/MTP state BEFORE migrating attention/MTP to Slot 0 so
+        // `rec.attnState` is never repointed to an extra slot (`migratePartitionToFullSlot0` zeroes tail indices).
+        cleanupExtraSlotsBeforeSingleMode(zeroAttentionPartitions: false)
+        for (i, rec) in engine.layerRecords.enumerated() {
+            if let g = rec.gdn {
+                g.states = slotStates[0].gdnStates[i]
+                g.stateParity = slotStates[0].gdnStateParity[i]
+                g.clearDeferredReplay()
+                g.convState = slotStates[0].gdnConvState[i]
+                g.convParity = slotStates[0].gdnConvParity[i]
+            }
+            if let p = rec.weights.ple {
+                p.history = slotStates[0].pleHistory[i]
+                p.parity = slotStates[0].pleParity[i]
+            }
+            if let a = rec.attnState, let m = rec.attn {
+                a.migratePartitionToFullSlot0(
+                    fromSlot: s, totalSlots: Self.maxSlots, usedTokens: usedTokens, mixer: m, arena: engine.arena
+                )
+                engine.verifyStack?.slots[i].attn?.syncPartitionViews(from: a)
+            }
+        }
+        if let mtp = engine.mtp, case .attention(let m) = mtp.layer.mixer {
+            if s > 0 || engine.mzfMode.usesPolarSidecars {
+                mtp.attnState1.migratePartitionToFullSlot0(
+                    fromSlot: s, totalSlots: Self.maxSlots, usedTokens: max(0, usedTokens - 1),
+                    mixer: m, arena: engine.arena
+                )
+            }
+            mtp.attnState1.selectPartition(slot: 0, totalSlots: 1, mixer: m)
+            mtp.attnState2.syncPartitionViews(from: mtp.attnState1)
+        }
+        if s > 0 {
+            engine.residentKVHistoryBySlot[0] = job.session.history
+            engine.residentKVWatermark.hasMTPBySlot[0] = hadMTPOnSlot
+            coordinator.setJob(nil, at: s)
+            coordinator.setJob(job, at: 0)
+        }
+        engine.currentPartitionSlot = 0
+        engine.currentPartitionTotalSlots = 1
+        engine.residentPartitionTotalSlots = 1
+        let water = min(engine.capacity, max(usedTokens, slotStates[0].highWaterPos))
+        slotStates[0].highWaterPos = water
+        engine.highWaterPos = water
+        currentActiveSlot = 0
+        currentTotalSlots = 1
+        job.inBatchMode = false
+        job.session.headToken = -1
+        resyncSpeculationAfterSingleSlotRecovery(fromSlot: s, job: job, usedTokens: usedTokens)
+    }
+
+    private func copyExtraSlotRecurrentStateToSlot0(fromSlot s: Int, usedTokens: Int, batchArena bArena: QWArena) {
+        for (i, rec) in engine.layerRecords.enumerated() {
+            if let g = rec.gdn {
+                g.states = slotStates[0].gdnStates[i]
+                g.convState = slotStates[0].gdnConvState[i]
+                g.clearDeferredReplay()
+                let sPar = slotStates[s].gdnStateParity[i] & QWFourSlotRollbackRing.ringMask
+                let cPar = slotStates[s].gdnConvParity[i] & QWFourSlotRollbackRing.ringMask
+                let srcS = UnsafeRawPointer(bArena.cpuPointer(of: slotStates[s].gdnStates[i][sPar]))
+                let srcC = UnsafeRawPointer(bArena.cpuPointer(of: slotStates[s].gdnConvState[i][cPar]))
+                withExtendedLifetime((engine.arena, bArena)) {
+                    engine.arena.cpuPointer(of: g.states[0]).copyMemory(from: srcS, byteCount: g.states[0].bytes)
+                    engine.arena.cpuPointer(of: g.convState[0]).copyMemory(from: srcC, byteCount: g.convState[0].bytes)
+                }
+                g.stateParity = 0
+                g.convParity = 0
+                slotStates[0].gdnStateParity[i] = 0
+                slotStates[0].gdnConvParity[i] = 0
+            }
+            if let p = rec.weights.ple {
+                p.history = slotStates[0].pleHistory[i]
+                let pPar = slotStates[s].pleParity[i] & QWFourSlotRollbackRing.ringMask
+                let srcP = UnsafeRawPointer(bArena.cpuPointer(of: slotStates[s].pleHistory[i][pPar]))
+                withExtendedLifetime((engine.arena, bArena)) {
+                    engine.arena.cpuPointer(of: p.history[0]).copyMemory(from: srcP, byteCount: p.history[0].bytes)
+                }
+                p.parity = 0
+                slotStates[0].pleParity[i] = 0
+            }
+        }
+        slotStates[0].highWaterPos = max(usedTokens, slotStates[s].highWaterPos)
+    }
+
+    /// Skips redundant post-decode full-KV snapshots on long prompts with short decode deltas (< 512 tok).
+    static func shouldPersistPostDecodeSnapshot(promptTokens: Int, generatedTokens: Int) -> Bool {
+        generatedTokens >= 4 && (promptTokens < 4096 || generatedTokens >= 512)
     }
 
     func finishJob(slot: Int, job: FNBatchJob, error: (any Error)? = nil) {
@@ -525,7 +708,10 @@ public final class FNGPUBatchScheduler: @unchecked Sendable {
             && job.stopTokenID != nil
             && job.session.pendingTokens.isEmpty
             && job.session.visualSpans.isEmpty
-            && job.generatedTokens.count >= 4
+            && Self.shouldPersistPostDecodeSnapshot(
+                promptTokens: job.prompt.count,
+                generatedTokens: job.generatedTokens.count
+            )
             && job.session.history.count == job.prompt.count + job.generatedTokens.count
         let hasDeferredPrefix = job.session.deferredPrefixSave != nil
             && slot == 0 && !job.inBatchMode && !job.everInBatchMode

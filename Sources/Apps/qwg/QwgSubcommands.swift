@@ -119,6 +119,15 @@ struct Pull: ParsableCommand {
         let dest = URL(fileURLWithPath: (folder as NSString).expandingTildeInPath, isDirectory: true)
         let saved = try QWCli.pullCheckpoint(repo: model, folder: dest, parts: parts)
         print("ready: \(saved.path)")
+        if let companion = QWCli.autoPullCompanionDrafterIfAvailable(
+            primaryRepo: model,
+            primaryLocalPath: saved.path,
+            modelsDirectory: dest,
+            skipDrafterPull: false,
+            pull: { repo, dir in try QWCli.pullCheckpoint(repo: repo, folder: dir, parts: parts) }
+        ) {
+            print("ready (companion drafter): \(companion.path)")
+        }
     }
 }
 

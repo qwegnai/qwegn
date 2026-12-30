@@ -479,6 +479,22 @@ extension QWEngineLifecycleActor {
         let pinClusterBlock = (manifest.clusterBlockTokens != QWLSAConfig.defaultClusterBlock)
             ? true
             : config.lsaConfig.hasExplicitClusterBlockOverride
+        var effectiveMZFMode = config.lsaConfig.mzfMode
+        if let artifactPolar = artifact.mzfPolar {
+            let loadedMatches: Bool = if case .loaded(let loaded) = state {
+                loaded.modelBackend.resolvedMZFMode.usesPolarSidecars == artifactPolar
+            } else {
+                false
+            }
+            if !loadedMatches {
+                if !artifactPolar {
+                    effectiveMZFMode = .off
+                } else if effectiveMZFMode == .off
+                    || (effectiveMZFMode == .auto && !QWEngine.currentHostMZFHardwareCaps.isMetal4TensorCapable) {
+                    effectiveMZFMode = .polarNAX
+                }
+            }
+        }
         let updatedLSA = QWLSAConfig(
             mode: QWLSAMode.resolve(artifact.lsaMode) ?? config.lsaConfig.mode,
             budget: config.lsaConfig.budget,
@@ -487,9 +503,11 @@ extension QWEngineLifecycleActor {
             crossLoopReuse: config.lsaConfig.hasExplicitLoopShareOverride ? config.lsaConfig.crossLoopReuse : nil,
             loopShareStride: config.lsaConfig.loopShareStride,
             explicitBudget: config.lsaConfig.hasExplicitBudgetOverride,
-            explicitClusterBlock: pinClusterBlock
+            explicitClusterBlock: pinClusterBlock,
+            mzfMode: effectiveMZFMode
         )
         let lsaChanged = config.lsaConfig != updatedLSA
+        let mzfChanged = config.lsaConfig.mzfMode != updatedLSA.mzfMode
         if config.kvMode != enforcedKVMode || config.maxContext < requiredContext || lsaChanged {
             if preMountKVMode == nil { preMountKVMode = config.kvMode }
             if preMountMaxContext == nil { preMountMaxContext = config.maxContext }
@@ -497,13 +515,14 @@ extension QWEngineLifecycleActor {
             var updatedSources = config.sourceSummary
             updatedSources["kvMode"] = "memory-pack"
             if lsaChanged { updatedSources["lsaMode"] = "memory-pack" }
+            if mzfChanged { updatedSources["mzfMode"] = "memory-pack" }
             let newConfig = config.updating(
                 maxContext: requiredContext,
                 kvMode: enforcedKVMode,
                 lsaConfig: updatedLSA,
                 sourceSummary: updatedSources
             )
-            logger.log(.info, "[MemoryPack] Enforcing kvMode=\(artifact.kvMode), lsaMode=\(updatedLSA.mode.rawValue) (cluster=\(updatedLSA.clusterBlock)), and maxContext=\(requiredContext) for '\(manifest.packName)'")
+            logger.log(.info, "[MemoryPack] Enforcing kvMode=\(artifact.kvMode), lsaMode=\(updatedLSA.mode.rawValue), mzfMode=\(updatedLSA.mzfMode.rawValue) (cluster=\(updatedLSA.clusterBlock)), and maxContext=\(requiredContext) for '\(manifest.packName)'")
             _ = try await unloadModel(waitForInFlight: false, forReconfigure: true)
             self.config = newConfig
             self.configRevision &+= 1

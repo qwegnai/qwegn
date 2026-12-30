@@ -12,6 +12,7 @@ public enum QWQuantError: Error, CustomStringConvertible {
     case notQuantPlane(String)
     case notRawPlane(String)
     case modelFileMissing(String)
+    case incompleteDownload(path: String, resumeHint: String)
 
     public var description: String {
         switch self {
@@ -25,6 +26,8 @@ public enum QWQuantError: Error, CustomStringConvertible {
         case .notQuantPlane(let n): return "QWQuant: '\(n)' is a verbatim-bf16 tensor (no hq4/q8 planes)"
         case .notRawPlane(let n): return "QWQuant: '\(n)' is a quantized plane (no raw_off)"
         case .modelFileMissing(let p): return "QWQuant: model weights not found: \(p)"
+        case .incompleteDownload(let p, let hint):
+            return "QWQuant: incomplete weight download at \(p) — finish downloading with: \(hint)"
         }
     }
 }
@@ -42,6 +45,20 @@ public struct QWModelLocation: Sendable {
                 preference: QWWeightSourcePreference = .auto) throws {
         let root = QWModelRoot(url: url, preference: preference)
         guard let kind = root.kind else {
+            if let partURL = root.firstIncompletePartFile() {
+                let partDir = partURL.deletingLastPathComponent()
+                let receiptURL = partDir.appendingPathComponent(".qwg-pull-receipt.json")
+                var repoHint = "qwegnai/\(partDir.lastPathComponent)"
+                if let data = try? Data(contentsOf: receiptURL),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let repoId = obj["repoId"] as? String, !repoId.isEmpty {
+                    repoHint = repoId
+                }
+                throw QWQuantError.incompleteDownload(
+                    path: partURL.path,
+                    resumeHint: "qwg pull \(repoHint)"
+                )
+            }
             throw QWQuantError.modelFileMissing(root.weights.path)
         }
         self.weights = root.weights

@@ -84,4 +84,79 @@ final class QWMLAIndexerSplitTests: XCTestCase {
             }
         }
     }
+
+    func testParallel8TGTopKMatchesSingleTGSelectBitExact() throws {
+        let geo = try QWMLAAttnOperatorTests.mlaGeometry()
+        let hal = try QWHal(geometry: geo)
+        let select = try hal.pipeline("qwg_mla_indexer_select")
+        let partPSO = try hal.pipeline("qwg_mla_indexer_topk_part")
+        let mergePSO = try hal.pipeline("qwg_mla_indexer_topk_merge")
+        func buf<T: BitwiseCopyable>(_ a: [T]) -> any MTLBuffer {
+            QWMLAAttnOperatorTests.makeBuffer(a, device: hal.device)
+        }
+        // Cover standard DSA (in-register m<=4096 at 49K, ties + trailing window) and KeyCompressor expandGroups.
+        let cases: [(rows: Int, pos0: Int, topK: Int, win: Int, pShift: Int, expand: Bool)] = [
+            (2, 10_240, 2048, 64, 0, false),
+            (1, 49_152, 2048, 64, 0, false),
+            (2, 40_960, 2048, 0, 2, true),
+        ]
+        for c in cases {
+            let maxPools = (c.pos0 + c.rows + 1) >> c.pShift
+            let listStride = c.topK + c.win + 8
+            var scoreArr = [Float](repeating: 0, count: c.rows * maxPools)
+            for t in 0..<c.rows {
+                for i in 0..<maxPools {
+                    // Quantized to 256 discrete levels to exercise heavy tie-breaking across all 16 partitions.
+                    let bucket = ((i * 2654435761 ^ (t * 97 + 13)) & 0xFF)
+                    scoreArr[t * maxPools + i] = Float(bucket) * 0.125
+                }
+            }
+            let scoresBuf = buf(scoreArr)
+            let refList = buf([Int32](repeating: -99, count: c.rows * listStride))
+            let refCnt = buf([Int32](repeating: -1, count: c.rows))
+            let parList = buf([Int32](repeating: -99, count: c.rows * listStride))
+            let parCnt = buf([Int32](repeating: -1, count: c.rows))
+            let partS = buf([UInt32](repeating: 0, count: c.rows * 8 * c.topK))
+            let partI = buf([UInt32](repeating: 0, count: c.rows * 8 * c.topK))
+            let packedHeads: UInt32 = 32 | 0x1000 | (c.expand ? 0x2000 : 0) | (UInt32(c.pShift) << 8) | (UInt32(c.win) << 16)
+            var params: [UInt32] = [UInt32(c.rows), UInt32(c.pos0), 0, packedHeads, 128,
+                                    UInt32(c.topK), UInt32(listStride), UInt32(maxPools)]
+            guard let (cb, enc) = hal.begin() else { XCTFail("hal.begin"); return }
+            let tg = MTLSize(width: 256, height: 1, depth: 1)
+            enc.setComputePipelineState(select)
+            enc.setBuffer(scoresBuf, offset: 0, index: 3)
+            enc.setBuffer(refList, offset: 0, index: 4)
+            enc.setBuffer(refCnt, offset: 0, index: 5)
+            enc.setBytes(&params, length: params.count * 4, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: c.rows, height: 1, depth: 1), threadsPerThreadgroup: tg)
+            enc.setComputePipelineState(partPSO)
+            enc.setBuffer(scoresBuf, offset: 0, index: 3)
+            enc.setBuffer(partS, offset: 0, index: 4)
+            enc.setBuffer(partI, offset: 0, index: 5)
+            enc.setBytes(&params, length: params.count * 4, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: 8, height: c.rows, depth: 1), threadsPerThreadgroup: tg)
+            enc.memoryBarrier(scope: .buffers)
+            enc.setComputePipelineState(mergePSO)
+            enc.setBuffer(partS, offset: 0, index: 0)
+            enc.setBuffer(partI, offset: 0, index: 1)
+            enc.setBuffer(parList, offset: 0, index: 4)
+            enc.setBuffer(parCnt, offset: 0, index: 5)
+            enc.setBytes(&params, length: params.count * 4, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: c.rows, height: 1, depth: 1), threadsPerThreadgroup: tg)
+            hal.end(cb, enc)
+            cb.waitUntilCompleted()
+            XCTAssertNil(cb.error)
+            let rC = refCnt.contents().bindMemory(to: Int32.self, capacity: c.rows)
+            let pC = parCnt.contents().bindMemory(to: Int32.self, capacity: c.rows)
+            let rL = refList.contents().bindMemory(to: Int32.self, capacity: c.rows * listStride)
+            let pL = parList.contents().bindMemory(to: Int32.self, capacity: c.rows * listStride)
+            for t in 0..<c.rows {
+                XCTAssertEqual(pC[t], rC[t], "count mismatch pos0=\(c.pos0) expand=\(c.expand) t=\(t)")
+                let cnt = Int(rC[t])
+                let a = Array(UnsafeBufferPointer(start: rL + t * listStride, count: cnt))
+                let b = Array(UnsafeBufferPointer(start: pL + t * listStride, count: cnt))
+                XCTAssertEqual(b, a, "0-ULP index list mismatch pos0=\(c.pos0) expand=\(c.expand) t=\(t)")
+            }
+        }
+    }
 }

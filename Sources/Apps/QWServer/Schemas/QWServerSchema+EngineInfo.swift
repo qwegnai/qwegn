@@ -52,6 +52,8 @@ public struct ModelObject: Codable, Sendable, Equatable {
     public let reasoning: Bool?
     public let supportedReasoningLevels: [String]?
     public let defaultReasoningLevel: String?
+    public let visionAvailable: Bool?
+    public let visionResident: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -71,6 +73,8 @@ public struct ModelObject: Codable, Sendable, Equatable {
         case reasoning
         case supportedReasoningLevels = "supported_reasoning_levels"
         case defaultReasoningLevel = "default_reasoning_level"
+        case visionAvailable = "vision_available"
+        case visionResident = "vision_resident"
     }
 
     public init(
@@ -88,7 +92,9 @@ public struct ModelObject: Codable, Sendable, Equatable {
         capabilities: [String]? = nil,
         reasoning: Bool? = nil,
         supportedReasoningLevels: [String]? = nil,
-        defaultReasoningLevel: String? = nil
+        defaultReasoningLevel: String? = nil,
+        visionAvailable: Bool? = nil,
+        visionResident: Bool? = nil
     ) {
         self.id = id
         self.object = "model"
@@ -107,6 +113,8 @@ public struct ModelObject: Codable, Sendable, Equatable {
         self.reasoning = reasoning
         self.supportedReasoningLevels = supportedReasoningLevels
         self.defaultReasoningLevel = defaultReasoningLevel
+        self.visionAvailable = visionAvailable
+        self.visionResident = visionResident
     }
 }
 

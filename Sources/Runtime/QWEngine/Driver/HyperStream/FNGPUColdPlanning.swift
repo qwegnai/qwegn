@@ -35,39 +35,63 @@ enum FNGPUColdPlanning {
         var effectiveWeightsBytes: Int { residentWeightsBytes + stagingBytes }
     }
 
-    /// Probes `.qwp` 3D `mlp.experts.{gate_up_proj,down_proj}` layout for non-Int8NAX, non-latent MoE layers.
+    /// Probes `.qwp` 3D `mlp.experts.{gate_up_proj,down_proj}` layout for non-SWAR, non-latent MoE layers.
     static func inspectFused3DExperts(
         pack: QWQuant.Pack,
         descriptor d: QWModelDescriptor,
         prefix: String,
-        rotatesActivations: Bool
+        rotatesActivations: Bool,
+        isMetal4TensorCapable: Bool = true
+    ) -> Fused3DInfo? {
+        inspectFused3DExperts(
+            tensors: pack.tensors, descriptor: d, prefix: prefix,
+            rotatesActivations: rotatesActivations, isMetal4TensorCapable: isMetal4TensorCapable
+        )
+    }
+
+    static func inspectFused3DExperts(
+        tensors: [String: QWQTensorEntry],
+        descriptor d: QWModelDescriptor,
+        prefix: String,
+        rotatesActivations: Bool,
+        isMetal4TensorCapable: Bool = true
     ) -> Fused3DInfo? {
         guard let experts = d.numExperts, experts > 1,
               let inter = d.moeIntermediate, inter > 0,
               let topK = d.expertsPerTok, topK > 0,
               d.numLayers > 0 else { return nil }
         let p0 = prefix + "layers.0."
-        guard (try? pack.entry(p0 + "mlp.experts.latent_d")) == nil,
-              let gu0 = try? pack.entry(p0 + "mlp.experts.gate_up_proj"),
-              let dn0 = try? pack.entry(p0 + "mlp.experts.down_proj"),
+        guard tensors[p0 + "mlp.experts.latent_d"] == nil,
+              let gu0 = tensors[p0 + "mlp.experts.gate_up_proj"],
+              let dn0 = tensors[p0 + "mlp.experts.down_proj"],
               PlaneLayout.resolve(gu0) == .hq4, PlaneLayout.resolve(dn0) == .hq4,
-              !gu0.isInt8NAX, !dn0.isInt8NAX, !gu0.isSWAR, !dn0.isSWAR,
+              !gu0.isSWAR, !dn0.isSWAR,
               gu0.shape.count == 3, dn0.shape.count == 3,
               let guPer = gu0.eHq4, let dnPer = dn0.eHq4,
               guPer > 0, dnPer > 0,
               (gu0.experts ?? gu0.shape[0]) == experts,
               (dn0.experts ?? dn0.shape[0]) == experts else { return nil }
+        // W4A8/W8A8 cold prefill requires Metal 4 NAX and matching activation basis (FNGPUColdMoE uses hal.weightBasis).
+        if gu0.isInt8NAX || dn0.isInt8NAX {
+            guard isMetal4TensorCapable,
+                  gu0.isRotatedHQ == rotatesActivations,
+                  dn0.isRotatedHQ == rotatesActivations else { return nil }
+        }
         let guKind = containerKind(entry: gu0, rotatesActivations: rotatesActivations)
         let downKind = containerKind(entry: dn0, rotatesActivations: rotatesActivations)
+        guard guPer == 2 * inter * guKind.rowBytes(k: d.hidden),
+              dnPer == d.hidden * downKind.rowBytes(k: inter) else { return nil }
         var totalBytes = 0
         var moeLayers = 0
         for i in 0..<d.numLayers {
             let lp = prefix + "layers.\(i)."
-            guard let gu = try? pack.entry(lp + "mlp.experts.gate_up_proj"),
-                  let dn = try? pack.entry(lp + "mlp.experts.down_proj"),
+            guard let gu = tensors[lp + "mlp.experts.gate_up_proj"],
+                  let dn = tensors[lp + "mlp.experts.down_proj"],
                   let guB = PlaneLayout.hq4.byteCount(gu),
                   let dnB = PlaneLayout.hq4.byteCount(dn),
-                  gu.eHq4 == guPer, dn.eHq4 == dnPer else { return nil }
+                  gu.eHq4 == guPer, dn.eHq4 == dnPer,
+                  containerKind(entry: gu, rotatesActivations: rotatesActivations) == guKind,
+                  containerKind(entry: dn, rotatesActivations: rotatesActivations) == downKind else { return nil }
             totalBytes += guB + dnB
             moeLayers += 1
         }
@@ -85,9 +109,28 @@ enum FNGPUColdPlanning {
         )
     }
 
-    private static func containerKind(entry: QWQTensorEntry, rotatesActivations: Bool) -> QWWeightView.ContainerKind {
+    static func validateExplicitResidency(requested: Int?, numExperts: Int?, fused3D: Fused3DInfo?) throws {
+        guard let req = requested else { return }
+        guard let totalE = numExperts, totalE > 1 else {
+            throw FNGPUError.notHQ4("explicit --resident-experts-per-layer \(req) unsupported for dense model")
+        }
+        guard req > 0 else {
+            throw FNGPUError.notHQ4("explicit --resident-experts-per-layer must be positive (got \(req))")
+        }
+        if req < totalE, fused3D == nil {
+            throw FNGPUError.notHQ4("explicit --resident-experts-per-layer \(req) unsupported for this expert format or GPU family")
+        }
+    }
+
+    static func containerKind(entry: QWQTensorEntry, rotatesActivations: Bool) -> QWWeightView.ContainerKind {
         let bits = entry.hqBits
         let group = entry.hqGroup
+        if entry.isW4A8 {
+            return .w4a8Swiz(group: group, rotated: entry.isRotatedHQ)
+        }
+        if entry.isW8A8 {
+            return .w8a8Swiz(group: group, rotated: entry.isRotatedHQ)
+        }
         if rotatesActivations && entry.isSHVQ {
             return .shvq(bits: bits, group: group)
         }

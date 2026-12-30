@@ -443,18 +443,21 @@ struct QWMTPBatchedMLP {
         weight.blocks.bind(enc, index: 0)
         var kU = UInt32(k)
         enc.setBytes(&kU, length: 4, index: 5)
+        let canTwoRows = hal.caps.registerBudgetTier == .gpr128Max
         var r0 = 0
         while r0 < activeRows {
             let rem = activeRows - r0
             let chunkRows = (rem > 8 && rem - 8 == 1) ? 5 : min(8, rem)
+            let useTwoRows = canTwoRows && chunkRows >= 3 && chunkRows <= 8
             let xChunk = input.slice(byteOffset: r0 * k * 2, count: chunkRows * k)
             let yChunk = activeOutput.slice(byteOffset: r0 * n * 2, count: chunkRows * n)
             xChunk.bind(enc, index: 1)
             yChunk.bind(enc, index: 3)
             yChunk.bind(enc, index: 8)
-            var nU = UInt32(n) | 0x4000_0000 | (UInt32(chunkRows) << 24)
+            var nU = UInt32(n) | (useTwoRows ? 0xC000_0000 : 0x4000_0000) | (UInt32(chunkRows) << 24)
             enc.setBytes(&nU, length: 4, index: 4)
-            enc.dispatchThreadgroups(MTLSize(width: (n + 15) / 16, height: 1, depth: 1),
+            let rowsPerTG = useTwoRows ? 8 : 16
+            enc.dispatchThreadgroups(MTLSize(width: (n + rowsPerTG - 1) / rowsPerTG, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             r0 += chunkRows
         }
@@ -530,6 +533,26 @@ struct QWMTPBatchedMLP {
             r0 += chunkRows
         }
         enc.memoryBarrier(scope: .buffers)
+    }
+
+    func encodeAQGDNProjection(
+        _ enc: any MTLComputeCommandEncoder, input: QWTensorValue,
+        weight: QWWeightView, output: QWTensorValue,
+        controls: GDNControls, activeRows: Int
+    ) throws {
+        guard (2...rows).contains(activeRows),
+              weight.n == geometry.gdnTotalN, weight.k == geometry.hidden,
+              input.shape.dtype == .f16, input.shape.dims == [activeRows * geometry.hidden],
+              output.shape.dtype == .f16, output.shape.dims.count == 1,
+              output.shape.dims[0] >= activeRows * geometry.gdnTotalN,
+              controls.output.shape.dtype == .f32, controls.output.shape.dims.count == 1,
+              controls.output.shape.dims[0] >= activeRows * (2 * geometry.gdnVHeads) else {
+            throw QWEngineDriverError.state("invalid batched AQ GDN projection")
+        }
+        try encodeAQGDNRows(
+            enc, input: input, weight: weight, output: output,
+            controls: controls, n: geometry.gdnTotalN, k: geometry.hidden, activeRows: activeRows
+        )
     }
 
     private func encodeAQGDNRows(_ enc: any MTLComputeCommandEncoder, input: QWTensorValue,

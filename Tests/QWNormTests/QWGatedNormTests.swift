@@ -264,6 +264,20 @@ final class QWGatedNormTests: XCTestCase {
                                 for i in 0..<(rows * hidden) {
                                     XCTAssertEqual(gotPtr[i], serPtr[i], "Multi-row tile rows=\(rows) must be 0-ULP bit-exact vs serial rows=1 at \(i)")
                                 }
+                                let stridedOutTV = allocEmpty(hal, count: rows * 2 * hidden, dtype: .f16)
+                                try runGPU(hal) { enc in
+                                    try QWNorm.encodeGatedRMSNorm(
+                                        enc, hal: hal, x: xTV, weights: gw, out: stridedOutTV,
+                                        eps: eps, hidden: hidden, applyFwht32: applyFwht, outRowStride: 2 * hidden
+                                    )
+                                }
+                                let stPtr = stridedOutTV.region.pointer.assumingMemoryBound(to: UInt16.self)
+                                for r in 0..<rows {
+                                    for c in 0..<hidden {
+                                        XCTAssertEqual(stPtr[r * 2 * hidden + c], serPtr[r * hidden + c],
+                                                       "Strided GatedNorm rows=\(rows) 0-ULP mismatch at r=\(r) c=\(c)")
+                                    }
+                                }
                             }
                             var exactCount = 0
                             let totalCount = rows * hidden
@@ -486,5 +500,53 @@ final class QWGatedNormTests: XCTestCase {
         }
         let sPtr = singleOut.region.pointer.assumingMemoryBound(to: Float16.self)
         for i in 0..<(rows * hidden) { XCTAssertTrue(Float(sPtr[i]).isFinite, "F32 encodeGatedRMSNorm must stay finite at \(i)") }
+    }
+
+    func testGatedNormUnalignedHiddenAndNonMultiple256Fwht32Bounds() throws {
+        try skipUnlessMetal()
+        let hal = try QWHal(geometry: .qwen38_27b)
+        let rank = 16, eps: Float = 1e-6
+
+        // 1. D = 10 (D % 4 != 0) verifies 16-byte setThreadgroupMemoryLength alignment under MTL_DEBUG_LAYER=1.
+        let dSmall = 10, rowsSmall = 4
+        let gwSmall = QWGatedNormWeights(
+            weight: allocU16(hal, [UInt16](repeating: Float16(1.0).bitPattern, count: dSmall), dtype: .f16),
+            gateUp: allocU16(hal, [UInt16](repeating: Float16(0.1).bitPattern, count: rank * dSmall), dtype: .f16),
+            gateDown: allocU16(hal, [UInt16](repeating: Float16(0.1).bitPattern, count: dSmall * rank), dtype: .f16),
+            rank: rank, gatingWeight: 2.0, zeroCentered: false
+        )
+        let xSmall = allocU16(hal, (0..<(rowsSmall * dSmall)).map { Float16(sin(Float($0 + 1))).bitPattern }, dtype: .f16)
+        let outSmall = allocEmpty(hal, count: rowsSmall * dSmall, dtype: .f16)
+        try runGPU(hal) { enc in
+            try QWNorm.encodeGatedRMSNorm(
+                enc, hal: hal, x: xSmall, weights: gwSmall, out: outSmall,
+                eps: eps, hidden: dSmall, applyFwht32: false
+            )
+        }
+        let smallPtr = outSmall.region.pointer.assumingMemoryBound(to: Float16.self)
+        for i in 0..<(rowsSmall * dSmall) { XCTAssertTrue(Float(smallPtr[i]).isFinite) }
+
+        // 2. D = 96 (D % 32 == 0, D % 256 != 0) with rows = 8 (downTptg = 256) and strided outRowStride = 192.
+        let d96 = 96, rows8 = 8, stride = 192, sentinel: UInt16 = 0x5A5A
+        let gw96 = QWGatedNormWeights(
+            weight: allocU16(hal, [UInt16](repeating: Float16(1.0).bitPattern, count: d96), dtype: .f16),
+            gateUp: allocU16(hal, [UInt16](repeating: Float16(0.1).bitPattern, count: rank * d96), dtype: .f16),
+            gateDown: allocU16(hal, [UInt16](repeating: Float16(0.1).bitPattern, count: d96 * rank), dtype: .f16),
+            rank: rank, gatingWeight: 2.0, zeroCentered: false
+        )
+        let x96 = allocU16(hal, (0..<(rows8 * d96)).map { Float16(cos(Float($0 + 1)) * 0.5).bitPattern }, dtype: .f16)
+        let outStrided = allocU16(hal, [UInt16](repeating: sentinel, count: rows8 * stride), dtype: .f16)
+        try runGPU(hal) { enc in
+            try QWNorm.encodeGatedRMSNorm(
+                enc, hal: hal, x: x96, weights: gw96, out: outStrided,
+                eps: eps, hidden: d96, applyFwht32: true, outRowStride: stride
+            )
+        }
+        let stPtr = outStrided.region.pointer.assumingMemoryBound(to: UInt16.self)
+        for r in 0..<rows8 {
+            for c in d96..<stride {
+                XCTAssertEqual(stPtr[r * stride + c], sentinel, "OOB write into strided tail row=\(r) col=\(c)")
+            }
+        }
     }
 }

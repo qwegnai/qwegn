@@ -54,14 +54,19 @@ public final class QWAttnPagedPrefill: Sendable {
     }
 
     /// Computes `(splits, tgWidth, tileRows)` splitting `gqaRatio` (`1...16`) across `tg.y` when
-    /// `64 * gqaRatio` exceeds `pso.effectiveMaxThreadsPerThreadgroup` (e.g. `gqaRatio = 16` at `limit = 768`).
-    public static func gqaSplitPlan(_ gqaRatio: Int, pso: any MTLComputePipelineState, useNAX: Bool = true)
-        -> (splits: Int, tgWidth: Int, tileRows: Int)?
+    /// `64 * gqaRatio` exceeds the optimal threadgroup cap (`256` on `hd <= 128` divisible by 4, else `512`).
+    public static func gqaSplitPlan(
+        _ gqaRatio: Int,
+        pso: any MTLComputePipelineState,
+        useNAX: Bool = true,
+        headDim: Int = 256
+    ) -> (splits: Int, tgWidth: Int, tileRows: Int)?
     {
         guard gqaRatio > 0, gqaRatio <= 16 else { return nil }
         let limit = pso.effectiveMaxThreadsPerThreadgroup
         if useNAX {
-            let cap = min(512, limit)
+            let preferCap = (headDim <= 128 && gqaRatio >= 8 && gqaRatio % 4 == 0) ? 256 : 512
+            let cap = min(preferCap, limit)
             guard cap >= 64 else { return nil }
             for splits in 1...gqaRatio where gqaRatio % splits == 0 {
                 let width = 64 * (gqaRatio / splits)
@@ -88,8 +93,13 @@ public final class QWAttnPagedPrefill: Sendable {
     }
 
     /// Returns whether `gqaRatio` (`1...16`) fits `pso.effectiveMaxThreadsPerThreadgroup` (with `tg.y` head splitting if needed).
-    public static func supportsGQA(_ gqaRatio: Int, pso: any MTLComputePipelineState, useNAX: Bool = true) -> Bool {
-        gqaSplitPlan(gqaRatio, pso: pso, useNAX: useNAX) != nil
+    public static func supportsGQA(
+        _ gqaRatio: Int,
+        pso: any MTLComputePipelineState,
+        useNAX: Bool = true,
+        headDim: Int = 256
+    ) -> Bool {
+        gqaSplitPlan(gqaRatio, pso: pso, useNAX: useNAX, headDim: headDim) != nil
     }
 
     /// Returns whether the configured geometry and KV mode fit this pipeline's threadgroup ceiling.
@@ -103,7 +113,12 @@ public final class QWAttnPagedPrefill: Sendable {
         case (.q4, true):   psoSparseQ4
         }
         guard let pso = maybePSO else { return false }
-        return Self.supportsGQA(geometry.gqaRatio, pso: pso, useNAX: hal.caps.isMetal4TensorCapable)
+        return Self.supportsGQA(
+            geometry.gqaRatio,
+            pso: pso,
+            useNAX: hal.caps.isMetal4TensorCapable,
+            headDim: geometry.headDim
+        )
     }
 
     /// Encode paged FlashAttention over the KV cache.
@@ -163,7 +178,8 @@ public final class QWAttnPagedPrefill: Sendable {
         let limit = pso.effectiveMaxThreadsPerThreadgroup
         let useNAX = hal.caps.isMetal4TensorCapable
         let gqaRatio = max(1, geometry.qHeads / max(1, geometry.kvHeads))
-        guard let plan = Self.gqaSplitPlan(gqaRatio, pso: pso, useNAX: useNAX), plan.tgWidth <= limit else {
+        guard let plan = Self.gqaSplitPlan(gqaRatio, pso: pso, useNAX: useNAX, headDim: geometry.headDim),
+              plan.tgWidth <= limit else {
             throw QWAttnPagedPrefillError.badShape(
                 "paged prefill gqaRatio \(gqaRatio) exceeds supported ceiling (PSO max \(limit))")
         }
@@ -234,7 +250,8 @@ public final class QWAttnPagedPrefill: Sendable {
         let limit = pso.effectiveMaxThreadsPerThreadgroup
         let useNAX = hal.caps.isMetal4TensorCapable
         let gqaRatio = max(1, geometry.qHeads / max(1, geometry.kvHeads))
-        guard let plan = Self.gqaSplitPlan(gqaRatio, pso: pso, useNAX: useNAX), plan.tgWidth <= limit else {
+        guard let plan = Self.gqaSplitPlan(gqaRatio, pso: pso, useNAX: useNAX, headDim: geometry.headDim),
+              plan.tgWidth <= limit else {
             throw QWAttnPagedPrefillError.badShape(
                 "paged prefill gqaRatio \(gqaRatio) exceeds supported ceiling (PSO max \(limit))")
         }

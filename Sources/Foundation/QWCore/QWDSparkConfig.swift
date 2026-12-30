@@ -179,6 +179,15 @@ extension QWModelDescriptor {
 
 /// Online confidence-head adaptive verification budget scheduler for DSpark.
 public struct QWDSparkConfidenceScheduler: Sendable {
+    public static var defaultColdMissCostMultiplier: Double {
+        if let raw = ProcessInfo.processInfo.environment["QW_MOE_COLD_MISS_MULTIPLIER"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           let v = Double(raw), v.isFinite, v >= 1.0 {
+            return min(v, 256.0)
+        }
+        return 24.0
+    }
+
     public private(set) var draftSecondsEMA: Double = 0
     private var verifySecondsEMA: [Double]
     private var hasDraftSample = false
@@ -187,27 +196,71 @@ public struct QWDSparkConfidenceScheduler: Sendable {
     public let emaAlpha: Double
     public let numExperts: Int
     public let expertsPerTok: Int
+    public var residentExpertsPerLayer: Int?
+    public var coldStagingSlots: Int?
+    public var coldMissCostMultiplier: Double
+    public private(set) var emaColdMissRate: Double?
+
+    public var isColdStreaming: Bool {
+        guard numExperts > 0, let res = residentExpertsPerLayer else { return false }
+        return res < numExperts
+    }
 
     public init(
         maxDrafts: Int,
         emaAlpha: Double = 0.25,
         numExperts: Int = 0,
-        expertsPerTok: Int = 0
+        expertsPerTok: Int = 0,
+        residentExpertsPerLayer: Int? = nil,
+        coldStagingSlots: Int? = nil,
+        coldMissCostMultiplier: Double = QWDSparkConfidenceScheduler.defaultColdMissCostMultiplier
     ) {
         let cap = max(1, maxDrafts)
         self.maxDrafts = cap
         self.emaAlpha = emaAlpha
         self.numExperts = max(0, numExperts)
         self.expertsPerTok = max(0, expertsPerTok)
+        self.residentExpertsPerLayer = residentExpertsPerLayer.map { max(0, $0) }
+        self.coldStagingSlots = coldStagingSlots.map { max(0, $0) }
+        self.coldMissCostMultiplier = (coldMissCostMultiplier.isFinite && coldMissCostMultiplier >= 1.0)
+            ? coldMissCostMultiplier : Self.defaultColdMissCostMultiplier
         self.verifySecondsEMA = Array(repeating: 0, count: cap + 2)
         self.hasVerifySample = Array(repeating: false, count: cap + 2)
     }
 
-    /// Relative verify cost prior at batch size `r = 1 + k` using unique active MoE experts `E*(1-(1-K/E)^r)`.
+    /// Updates cold-expert residency metadata for NVMe streaming verification cost scaling.
+    public mutating func configureColdResidency(
+        residentExpertsPerLayer: Int?,
+        coldStagingSlots: Int?,
+        coldMissCostMultiplier: Double? = nil
+    ) {
+        self.residentExpertsPerLayer = residentExpertsPerLayer.map { max(0, $0) }
+        self.coldStagingSlots = coldStagingSlots.map { max(0, $0) }
+        if let mult = coldMissCostMultiplier, mult.isFinite, mult >= 1.0 {
+            self.coldMissCostMultiplier = mult
+        }
+    }
+
+    /// Updates online EMA of cold-expert cache miss rate for streaming models.
+    public mutating func observeColdMissRate(_ rate: Double?) {
+        guard let rate, rate.isFinite else { return }
+        let clamped = min(1.0, max(0.0, rate))
+        if let cur = emaColdMissRate {
+            emaColdMissRate = 0.85 * cur + 0.15 * clamped
+        } else {
+            emaColdMissRate = clamped
+        }
+    }
+
+    /// Relative verify cost prior at batch size `r = 1 + k` using unique active MoE experts and cold NVMe residency.
     public static func verifyCostFactor(
         verifyRows r: Int,
         numExperts: Int,
-        expertsPerTok: Int
+        expertsPerTok: Int,
+        residentExpertsPerLayer: Int? = nil,
+        coldStagingSlots: Int? = nil,
+        coldMissCostMultiplier: Double = QWDSparkConfidenceScheduler.defaultColdMissCostMultiplier,
+        observedColdMissRate: Double? = nil
     ) -> Double {
         let rr = Double(max(1, r))
         guard numExperts > 0, expertsPerTok > 0 else {
@@ -216,7 +269,18 @@ public struct QWDSparkConfidenceScheduler: Sendable {
         let e = Double(numExperts)
         let k = min(e, max(1.0, Double(expertsPerTok)))
         let unique = e * (1.0 - pow(1.0 - k / e, rr))
-        return 1.0 + 0.28 * (unique / k - 1.0)
+        guard let res = residentExpertsPerLayer, res < numExperts else {
+            return 1.0 + 0.28 * (unique / k - 1.0)
+        }
+        let staticMiss = max(0.0, min(1.0, 1.0 - Double(max(0, res)) / e))
+        let missProb = observedColdMissRate.map { max(0.0, min(1.0, $0)) } ?? staticMiss
+        let coldMult = 1.0 + missProb * max(0.0, coldMissCostMultiplier - 1.0)
+        let slots = coldStagingSlots ?? 0
+        let baseCliff = (slots > 0 && expertsPerTok > slots) ? 1.5 : 1.0
+        let rowCliff = (slots > 0 && max(1, r) * expertsPerTok > slots) ? 1.5 : 1.0
+        let baseTotal = 0.72 + 0.28 * coldMult * baseCliff
+        let rowTotal = 0.72 + 0.28 * (unique / k) * coldMult * rowCliff
+        return rowTotal / max(1e-9, baseTotal)
     }
 
     /// Updates online EMA of per-step draft latency.
@@ -256,9 +320,7 @@ public struct QWDSparkConfidenceScheduler: Sendable {
             survival *= pPrev
             expectedTokens += survival
             let m = 1 + k
-            let tVer = hasVerifySample[m] ? verifySecondsEMA[m] : Self.interpolatedVerifyTime(
-                m: m, emAs: verifySecondsEMA, valid: hasVerifySample, tDraft: tDraft,
-                numExperts: numExperts, expertsPerTok: expertsPerTok)
+            let tVer = hasVerifySample[m] ? verifySecondsEMA[m] : interpolatedVerifyTime(m: m, tDraft: tDraft)
             let denom = max(1e-9, tDraft + tVer)
             let score = expectedTokens / denom
             if score > bestScore {
@@ -269,33 +331,32 @@ public struct QWDSparkConfidenceScheduler: Sendable {
         return bestK
     }
 
-    private static func interpolatedVerifyTime(
-        m: Int,
-        emAs: [Double],
-        valid: [Bool],
-        tDraft: Double,
-        numExperts: Int,
-        expertsPerTok: Int
-    ) -> Double {
+    private func interpolatedVerifyTime(m: Int, tDraft: Double) -> Double {
+        let emAs = verifySecondsEMA
+        let valid = hasVerifySample
+        func factor(_ rows: Int) -> Double {
+            Self.verifyCostFactor(
+                verifyRows: rows, numExperts: numExperts, expertsPerTok: expertsPerTok,
+                residentExpertsPerLayer: residentExpertsPerLayer, coldStagingSlots: coldStagingSlots,
+                coldMissCostMultiplier: coldMissCostMultiplier, observedColdMissRate: emaColdMissRate)
+        }
         var lo = -1
         for i in stride(from: m - 1, through: 1, by: -1) where valid[i] { lo = i; break }
         var hi = -1
         for i in (m + 1)..<valid.count where valid[i] { hi = i; break }
-        let fM = verifyCostFactor(verifyRows: m, numExperts: numExperts, expertsPerTok: expertsPerTok)
+        let fM = factor(m)
         if lo >= 1 && hi > lo {
-            let fLo = verifyCostFactor(verifyRows: lo, numExperts: numExperts, expertsPerTok: expertsPerTok)
-            let fHi = verifyCostFactor(verifyRows: hi, numExperts: numExperts, expertsPerTok: expertsPerTok)
+            let fLo = factor(lo)
+            let fHi = factor(hi)
             let span = fHi - fLo
             let frac = span > 1e-9 ? (fM - fLo) / span : Double(m - lo) / Double(hi - lo)
             return emAs[lo] + frac * (emAs[hi] - emAs[lo])
         }
         if lo >= 1 {
-            let fLo = verifyCostFactor(verifyRows: lo, numExperts: numExperts, expertsPerTok: expertsPerTok)
-            return emAs[lo] * (fM / max(1e-9, fLo))
+            return emAs[lo] * (fM / max(1e-9, factor(lo)))
         }
         if hi >= 1 {
-            let fHi = verifyCostFactor(verifyRows: hi, numExperts: numExperts, expertsPerTok: expertsPerTok)
-            return emAs[hi] * (fM / max(1e-9, fHi))
+            return emAs[hi] * (fM / max(1e-9, factor(hi)))
         }
         let baseRatio = (numExperts > 0 && expertsPerTok > 0) ? 2.5 : 2.0
         return max(tDraft * baseRatio, 1e-6) * fM

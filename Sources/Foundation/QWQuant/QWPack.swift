@@ -6,6 +6,68 @@ import Darwin
 import Foundation
 import QWCore
 
+/// Optional embedded rank-1 linear adapter metadata stored in QWP1 provenance.
+public struct QWRank1AdapterProvenance: Codable, Equatable, Sendable {
+    public let name: String
+    public let source: String?
+    public let sourceRevision: String?
+    public let alpha: Float
+    public let rank: Int
+    public let defaultEfforts: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case source
+        case sourceRevision = "source_revision"
+        case alpha
+        case rank
+        case defaultEfforts = "default_efforts"
+    }
+
+    public init(
+        name: String,
+        source: String? = nil,
+        sourceRevision: String? = nil,
+        alpha: Float = 1.0,
+        rank: Int = 1,
+        defaultEfforts: [String] = []
+    ) {
+        self.name = name
+        self.source = source
+        self.sourceRevision = sourceRevision
+        self.alpha = alpha
+        self.rank = rank
+        self.defaultEfforts = defaultEfforts
+    }
+
+    public var alphaOverRank: Float { alpha / Float(max(1, rank)) }
+
+    /// Resolves effort-gated multiplier (`1.0` when active, `0.0` when disabled).
+    public func defaultScale(forReasoningEffort effort: String?, systemPrompt: String? = nil) -> Float {
+        if defaultEfforts.isEmpty { return 1.0 }
+        let resolvedEffort: String?
+        if let sys = systemPrompt, let parsed = Self.parseSystemReasoningStrength(sys) {
+            resolvedEffort = parsed
+        } else {
+            resolvedEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        guard let eff = resolvedEffort, !eff.isEmpty else { return 0.0 }
+        return defaultEfforts.contains(where: { $0.lowercased() == eff }) ? 1.0 : 0.0
+    }
+
+    private static func parseSystemReasoningStrength(_ text: String) -> String? {
+        let lower = text.lowercased()
+        guard let range = lower.range(of: "reasoning strength:") else { return nil }
+        let rest = lower[range.upperBound...].drop(while: { $0 == " " || $0 == "\t" })
+        let digits = rest.prefix(while: { $0.isNumber })
+        guard let value = Int(digits), value > 0 else { return nil }
+        if value >= 512 { return "xhigh" }
+        if value >= 128 { return "high" }
+        if value >= 32 { return "medium" }
+        return "low"
+    }
+}
+
 public enum QWQuant {
     public static let magic = "QWP1"
     public static let group = QWHQ4Layout.group
@@ -28,6 +90,7 @@ public enum QWQuant {
             let sha256_source: String?
             let model_id: String?
             let geometry_digest: String?
+            let rank1_adapter: QWRank1AdapterProvenance?
         }
         let provenance: Prov
         let tensors: [String: QWQTensorEntry]
@@ -149,6 +212,10 @@ public enum QWQuant {
 
         public var provenance: (geometryHash: String?, source: String?, sha256Source: String?) {
             (header.provenance.geometry_hash, header.provenance.source, header.provenance.sha256_source)
+        }
+
+        public var rank1AdapterProvenance: QWRank1AdapterProvenance? {
+            header.provenance.rank1_adapter
         }
 
         /// Reads only the trailer provenance without binding a model descriptor.

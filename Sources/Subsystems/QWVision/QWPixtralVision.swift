@@ -24,13 +24,16 @@ public struct QWPixtralVisionWeights: Sendable {
     public let adapterOutW: [Float]
 
     public var residentBytes: Int {
-        let baseCount = patchConvW.count + lnPreW.count + preProjNormW.count
-            + patchMergerW.count + adapterInW.count + adapterOutW.count
-        var layerCount = 0
+        var baseCount: Int = patchConvW.count + lnPreW.count
+        baseCount += preProjNormW.count + patchMergerW.count
+        baseCount += adapterInW.count + adapterOutW.count
+        var layerCount: Int = 0
         for layer in layers {
-            layerCount += layer.attnNormW.count + layer.qW.count + layer.kW.count
-            layerCount += layer.vW.count + layer.oW.count + layer.ffnNormW.count
-            layerCount += layer.w1W.count + layer.w2W.count + layer.w3W.count
+            layerCount += layer.attnNormW.count + layer.ffnNormW.count
+            layerCount += layer.qW.count + layer.kW.count
+            layerCount += layer.vW.count + layer.oW.count
+            layerCount += layer.w1W.count + layer.w2W.count
+            layerCount += layer.w3W.count
         }
         return (baseCount + layerCount) * MemoryLayout<Float>.stride
     }

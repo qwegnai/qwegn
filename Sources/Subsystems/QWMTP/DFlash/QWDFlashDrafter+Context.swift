@@ -208,7 +208,8 @@ extension QWDFlashDrafter {
         _ cb: any MTLCommandBuffer,
         slot: QWDFlashSessionSlot,
         startPosition: Int,
-        totalCount: Int
+        totalCount: Int,
+        srcRowOffset: Int = 0
     ) throws {
         let captureRows = min(totalCount, config.maxCacheSize)
         guard captureRows > 0 else { return }
@@ -216,21 +217,29 @@ extension QWDFlashDrafter {
             throw QWDFlashError.state("QWDFlashDrafter: failed to create context encoder")
         }
         defer { enc.endEncoding() }
-        try encodeContextUpdate(enc, slot: slot, startPosition: startPosition, totalCount: totalCount)
+        try encodeContextUpdate(
+            enc, slot: slot, startPosition: startPosition,
+            totalCount: totalCount, srcRowOffset: srcRowOffset
+        )
     }
 
     public func encodeContextUpdate(
         _ enc: any MTLComputeCommandEncoder,
         slot: QWDFlashSessionSlot,
         startPosition: Int,
-        totalCount: Int
+        totalCount: Int,
+        srcRowOffset: Int = 0
     ) throws {
         if let mla = mlaState {
+            guard srcRowOffset == 0 else {
+                throw QWDFlashError.state("MLA DFlash context update does not support non-zero srcRowOffset=\(srcRowOffset)")
+            }
             invalidatePreprojectedContext()
             try encodeMLAContextUpdate(enc, slot: slot, startPosition: startPosition, totalCount: totalCount, mla: mla)
             return
         }
-        if let projectedRows = consumePreprojectedContext(startPosition: startPosition, totalCount: totalCount) {
+        if srcRowOffset == 0,
+           let projectedRows = consumePreprojectedContext(startPosition: startPosition, totalCount: totalCount) {
             encodeContextKVCommit(
                 enc, slot: slot, startPosition: startPosition, rows: totalCount, projectedRows: projectedRows
             )
@@ -241,15 +250,23 @@ extension QWDFlashDrafter {
         let needsBarriers = enc.dispatchType == .concurrent
         @inline(__always) func bar() { if needsBarriers { enc.memoryBarrier(scope: .buffers) } }
         let posOffset = startPosition + (totalCount - captureRows)
-        let rowDrop = totalCount - captureRows
+        let rowDrop = srcRowOffset + (totalCount - captureRows)
         let rowStrideBytes = config.targetLayerIds.count * config.hiddenSize * 2
-        let fcInput: QWTensorValue = (rowDrop > 0 && targetHidden.bytes >= totalCount * rowStrideBytes)
-            ? targetHidden.slice(
+        let fcInput: QWTensorValue
+        if rowDrop > 0 {
+            guard targetHidden.bytes >= (rowDrop + captureRows) * rowStrideBytes else {
+                throw QWDFlashError.state(
+                    "QWDFlashDrafter: targetHidden too small for srcRowOffset=\(srcRowOffset) captureRows=\(captureRows)"
+                )
+            }
+            fcInput = targetHidden.slice(
                 byteOffset: rowDrop * rowStrideBytes,
                 count: captureRows * config.targetLayerIds.count * config.hiddenSize,
                 dtype: .f16
             )
-            : targetHidden
+        } else {
+            fcInput = targetHidden
+        }
 
         try encodeLinearMatmul(enc, weight: fc, input: fcInput, output: hCtx, rows: captureRows)
         bar()

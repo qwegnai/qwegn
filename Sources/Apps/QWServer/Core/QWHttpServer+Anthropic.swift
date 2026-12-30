@@ -486,6 +486,10 @@ extension QWHttpServer {
         } else if let swapErr = error as? QWModelSwapRefusedError {
             logger.log(.warn, "HTTP POST \(route) model swap refused\(tag): \(swapErr.description)")
             sendAnthropicError(connection, status: 409, type: swapErr.errorCode, message: swapErr.description)
+        } else if let visErr = error as? QWVisionError,
+                  case .insufficientMemoryForOnDemandVision = visErr {
+            logger.log(.warn, "HTTP POST \(route) insufficient memory for on-demand vision\(tag): \(visErr)")
+            sendAnthropicError(connection, status: 507, type: "insufficient_memory_for_vision", message: "\(visErr)")
         } else if error is QWMultimodalError || error is QWJSONSchemaError
                     || error is QWMetadataValidationError || error is QWChatTemplateError
                     || error is DecodingError {

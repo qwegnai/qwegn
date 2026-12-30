@@ -38,6 +38,7 @@ CLI_FLAGS = {
     "dflashDraftPackPath": ("dflash-draft-pack", []),
     "dflashSelectorTopK": ("dflash-top-k", []),
     "lsaCrossLoopReuse": ("lsa-cross-loop-reuse", []),
+    "mzfMode": ("mzf-mode", []),
     "decisionModelPackPath": ("decision-model", []),
     "decisionComputeUnit": ("decision-compute-unit", []),
     "decisionLoadVision": ("decision-load-vision", []),
@@ -53,6 +54,10 @@ CLI_BOOL_FORMS = {
     "enableThinking": "option+flag",
 }
 
+CLI_VALUE_ALIASES = {
+    "mzfMode": {"zonocone": "polar_nax", "zono": "polar_nax"},
+}
+
 # The knobs each command honours. The command line speaks one vocabulary,
 # but no command applies every knob: `qwg serve` loads the model lazily
 # and `qwg run` never does. A knob the user set that the command cannot
@@ -62,7 +67,7 @@ CLI_COMMANDS = {
     "qwg run": [
         "contextTokens", "maxTokens", "kvMode", "enableThinking", "reasoningEffort",
         "systemPrompt", "gdnPrefill", "evictPrefillScratch",
-        "lsaMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse",
+        "lsaMode", "mzfMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse",
         "mtpDrafts", "mtpBackend",
         "mtpRelaxedMargin", "mtpRelaxedMinProb", "mtpDraftStrategy", "mtpQuadraticSeeding", "mtpAdaptiveDepth",
         "mtpEntropyThreshold",
@@ -74,7 +79,7 @@ CLI_COMMANDS = {
     "qwg repl": [
         "contextTokens", "maxTokens", "kvMode", "enableThinking", "reasoningEffort",
         "systemPrompt", "warmCacheLimitGiB", "ssdCacheLimitGiB", "cacheDir",
-        "lsaMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse",
+        "lsaMode", "mzfMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse",
         "mtpDrafts",
         "mtpBackend", "mtpRelaxedMargin", "mtpRelaxedMinProb", "mtpDraftStrategy", "mtpQuadraticSeeding",
         "mtpAdaptiveDepth", "mtpEntropyThreshold",
@@ -85,7 +90,7 @@ CLI_COMMANDS = {
     ],
     "qwg serve": [
         "contextTokens", "kvMode",
-        "lsaMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse",
+        "lsaMode", "mzfMode", "lsaBudget", "lsaClusterBlock", "lsaSidecarPath", "lsaCrossLoopReuse",
         "mtpDrafts", "mtpBackend",
         "mtpRelaxedMargin", "mtpRelaxedMinProb", "mtpDraftStrategy", "mtpQuadraticSeeding", "mtpAdaptiveDepth",
         "mtpEntropyThreshold",
@@ -99,7 +104,7 @@ CLI_COMMANDS = {
         "decisionModelPackPath", "decisionComputeUnit", "decisionLoadVision",
         "decisionDefaultScoreReadout", "decisionDefaultTruncation", "decisionAlwaysEmitBox",
     ],
-    "qwg plan": ["contextTokens", "kvMode"],
+    "qwg plan": ["contextTokens", "kvMode", "mzfMode"],
 }
 
 # What the flag means, in one line. The help a user reads is written here,
@@ -135,6 +140,7 @@ CLI_HELP = {
     "moeSpecBudget": "MoE-Spec routed expert budget per verify layer (0 is lossless, 1...64 caps unique verify experts).",
     "evictPrefillScratch": "Evict the prefill scratchpad from RAM: auto, always or never.",
     "lsaMode": "Latent Sparse Attention mode: off, auto, sidecar, svd or qsa-cluster (arXiv:2610.42147).",
+    "mzfMode": "Multipole-Zonotope-Field KV/attention mode: auto, polar_nax, full or off.",
     "lsaBudget": "LSA active key budget k in tokens (512...16384, default 2048).",
     "lsaClusterBlock": "LSA cluster block size L in tokens (256...4096, default 512; 4096 enables e-means).",
     "lsaSidecarPath": "Explicit path to a .qlsa (QLSA0001) projection sidecar file.",
@@ -477,8 +483,14 @@ def emit(knobs):
             # free-form string — a path, a prompt — is left exactly as typed.
             transform = ""
             allowed = knob["kind"].get("allowed") or []
+            aliases_map = CLI_VALUE_ALIASES.get(knob["id"]) or {}
             if kind == "string" and allowed:
-                if all(v == v.lower() for v in allowed):
+                if aliases_map:
+                    pairs = ", ".join("%s: %s" % (swift_literal(k), swift_literal(v))
+                                      for k, v in sorted(aliases_map.items()))
+                    transform = (", transform: { let c = $0.lowercased(); "
+                                 "return [%s][c] ?? c }" % pairs)
+                elif all(v == v.lower() for v in allowed):
                     transform = ", transform: { $0.lowercased() }"
                 else:
                     vocab = ", ".join(swift_literal(v) for v in allowed)

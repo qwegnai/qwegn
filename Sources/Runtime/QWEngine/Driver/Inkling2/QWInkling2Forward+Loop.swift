@@ -521,7 +521,8 @@ extension QWInkling2Forward {
         xRot16: QWTensorValue,
         logitsOut: QWTensorValue,
         rows: Int,
-        vocabRows: Int
+        vocabRows: Int,
+        logitScale: Float = 1.0
     ) throws {
         let H = session.descriptor.hidden
         let V = min(vocabRows, session.ink2.unpaddedVocabSize)
@@ -535,6 +536,11 @@ extension QWInkling2Forward {
                 x: QWFPBufferSlice(xNorm16), y: QWFPBufferSlice(logitsOut),
                 m: rows, inDtype: .f16, outDtype: .f32, softcap: 0.0
             )
+            if logitScale != 1.0 {
+                enc.memoryBarrier(scope: .buffers)
+                try QWHead.encodeSoftcapF32(enc, hal: hal, logits: logitsOut, count: rows * V,
+                                            softcap: 0.0, logitScale: logitScale)
+            }
         case .q4g(let hw):
             let resolvedHead: QWHeadWeight
             if V == hw.n {
@@ -546,10 +552,11 @@ extension QWInkling2Forward {
                 resolvedHead = subView
             }
             if rows == 1 {
-                try QWHead.encodeQ4g(enc, hal: hal, weight: resolvedHead, x: xRot16, y: logitsOut)
+                try QWHead.encodeQ4g(enc, hal: hal, weight: resolvedHead, x: xRot16, y: logitsOut,
+                                     softcap: 0.0, logitScale: logitScale)
             } else {
                 try QWHead.encodeBatched(enc, hal: hal, view: resolvedHead, x: xRot16, y: logitsOut,
-                                         m: rows, preferNAX: true)
+                                         m: rows, preferNAX: true, softcap: 0.0, logitScale: logitScale)
             }
         case .f16:
             throw QWInkling2Error.badState("unsupported .f16 lmHeadStorage for Inkling-2")

@@ -4,6 +4,7 @@
 #include "include/qw_geometry_constants.metalh"
 #include "include/qw_dequant.metalh"
 #include "include/qw_kv_paged.metalh"
+#include "include/qw_mzf_polar.metalh"
 using namespace metal;
 
 #if !defined(QW_DISABLE_NAX)
@@ -92,12 +93,112 @@ kernel void qwg_mbsa_index_prep_f16(const device uint4* qkvRaw [[buffer(0)]],
     }
 }
 
+// Orthonormal 32-point Walsh-Hadamard across 4 contiguous lanes x 8 contiguous channels/lane.
+METAL_FUNC void qw_mbsa_fwht32_4x8(thread float (&v)[8], uint ti) {
+    float a0 = v[0] + v[1], a1 = v[0] - v[1], a2 = v[2] + v[3], a3 = v[2] - v[3];
+    float a4 = v[4] + v[5], a5 = v[4] - v[5], a6 = v[6] + v[7], a7 = v[6] - v[7];
+    float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+    float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+    v[0] = b0 + b4; v[1] = b1 + b5; v[2] = b2 + b6; v[3] = b3 + b7;
+    v[4] = b0 - b4; v[5] = b1 - b5; v[6] = b2 - b6; v[7] = b3 - b7;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float p1 = simd_shuffle_xor(v[i], ushort(1));
+        v[i] = ((ti & 1u) == 0u) ? (v[i] + p1) : (p1 - v[i]);
+        const float p2 = simd_shuffle_xor(v[i], ushort(2));
+        v[i] = (((ti & 2u) == 0u) ? (v[i] + p2) : (p2 - v[i])) * 0.17677669529663689f;
+    }
+}
+
+// Fused MBSA indexer prep with block-32 FWHT on idxQ and Split-SoA Polar-LM4 (66 B/tok) on idxKCache.
+kernel void qwg_mbsa_index_prep_polar_lm4(const device uint4* qkvRaw          [[buffer(0)]],
+                                          device uint4*       qOut            [[buffer(1)]],
+                                          device uchar*       kCache          [[buffer(2)]],
+                                          const device uint4* wq              [[buffer(3)]],
+                                          const device uint4* wk              [[buffer(4)]],
+                                          const device float* table           [[buffer(5)]],
+                                          constant uint4&     dims            [[buffer(6)]],
+                                          constant float&     eps             [[buffer(7)]],
+                                          constant uint&      polarRmsByteOff [[buffer(8)]],
+                                          uint2 tg [[threadgroup_position_in_grid]],
+                                          uint  ti [[thread_index_in_threadgroup]]) {
+    const uint pos0 = dims.x, kvHeads = dims.y, headU4 = dims.z, r = tg.y;
+    const bool isK = (tg.x == kvHeads);
+    const uint head = isK ? kvHeads : tg.x;
+    const uint srcStrideU4 = (dims.w != 0u) ? dims.w : ((kvHeads + 1u) * headU4);
+    const bool active = ti < headU4;
+
+    const device uint4* src = qkvRaw + (size_t)r * srcStrideU4 + (size_t)head * headU4;
+    const device uint4* w = isK ? wk : wq;
+    MBSAH8 xv = mbsa_asH8(active ? src[ti] : uint4(0u));
+    MBSAH8 wv = mbsa_asH8(active ? w[ti] : uint4(0u));
+    float acc = 0.0f;
+    for (int i = 0; i < 8; i++) { float v = float(xv.v[i]); acc += v * v; }
+    const float rstd = rsqrt(simd_sum(acc) / float(headU4 * 8u) + eps);
+    float xn[8];
+    for (int i = 0; i < 8; i++) xn[i] = float(xv.v[i]) * rstd * (float(wv.v[i]) + 1.0f);
+
+    const uint effRopeDims = min(uint(QW_ROPE_DIMS), (headU4 * 8u) & ~15u);
+    const uint ropeSlots = effRopeDims / 8u, partnerHalf = effRopeDims / 16u;
+    const uint partner = (ti < partnerHalf) ? (ti + partnerHalf) : (ti - partnerHalf);
+    float pf[8];
+    if (partnerHalf > 0u && ropeSlots <= 32u) {
+        const ushort srcLane = ushort(partner & 31u);
+        #pragma unroll
+        for (int i = 0; i < 8; i++) pf[i] = simd_shuffle(xn[i], srcLane);
+    } else {
+        for (int i = 0; i < 8; i++) pf[i] = 0.0f;
+    }
+
+    float rot[8];
+    if (active && ti < ropeSlots) {
+        const device float* cs = table + (size_t)(pos0 + r) * QW_ROPE_DIMS;
+        const bool firstHalf = ti < partnerHalf;
+        const uint pBase = (firstHalf ? ti : (ti - partnerHalf)) * 8u;
+        for (int i = 0; i < 8; i++) {
+            uint p = pBase + uint(i);
+            rot[i] = xn[i] * cs[p] + (firstHalf ? -pf[i] : pf[i]) * cs[QW_ROPE_DIMS / 2u + p];
+        }
+    } else {
+        for (int i = 0; i < 8; i++) rot[i] = active ? xn[i] : 0.0f;
+    }
+    qw_mbsa_fwht32_4x8(rot, ti);
+
+    if (!isK) {
+        if (active) {
+            MBSAH8 out8;
+            for (int i = 0; i < 8; i++) out8.v[i] = half(rot[i]);
+            qOut[((size_t)r * kvHeads + head) * headU4 + ti] = qwg_h8_to_u4(out8);
+        }
+        return;
+    }
+    float sq = 0.0f;
+    if (active) { for (int i = 0; i < 8; i++) sq = fma(rot[i], rot[i], sq); }
+    sq += simd_shuffle_xor(sq, ushort(1));
+    sq += simd_shuffle_xor(sq, ushort(2));
+    sq += simd_shuffle_xor(sq, ushort(4));
+    sq += simd_shuffle_xor(sq, ushort(8));
+    const half rmsH = half(sqrt(max(sq * (1.0f / 128.0f), 1e-16f)));
+    const float invRms = (float(rmsH) > 0.0f) ? (1.0f / float(rmsH)) : 0.0f;
+    if (active) {
+        uint packed8 = 0u;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            packed8 |= (qw_mzf_quant_lm4(rot[i] * invRms) << (uint(i) * 4u));
+        }
+        ((device uint*)(kCache + (size_t)(pos0 + r) * 64ul))[ti] = packed8;
+    }
+    if (ti == 0u) {
+        ((device half*)(kCache + polarRmsByteOff))[pos0 + r] = rmsH;
+    }
+}
+
 // Per-(group, query) MBSA block-max scorer & selector. Grid = (kvHeads, rows, 1), TG = 256.
 kernel void qwg_mbsa_select_blocks(const device half* idxQ       [[buffer(0)]],
                                    const device half* idxKCache  [[buffer(1)]],
                                    device int*        blockList  [[buffer(2)]],
                                    device int*        blockCount [[buffer(3)]],
-                                   constant uint4&    p0         [[buffer(4)]], // (pos0, kvHeads | (idxHeads<<16), idxDim, blockSize)
+                                   constant uint4&    p0         [[buffer(4)]], // (pos0, kvHeads | (idxHeads<<16), idxDim | ((rmsOff>>8)<<9), blockSize)
                                    constant uint4&    p1         [[buffer(5)]], // (prefixBlks, localBlks, remoteBlks, listStride)
                                    uint2 tg [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
@@ -106,7 +207,8 @@ kernel void qwg_mbsa_select_blocks(const device half* idxQ       [[buffer(0)]],
     const uint kvHeads = p0.y & 0xFFFFu;
     const uint rawIdxH = p0.y >> 16u;
     const uint idxHeads = (rawIdxH != 0u) ? rawIdxH : kvHeads;
-    const uint headDim = p0.z, blockSize = p0.w;
+    const uint headDim = p0.z & 0x1FFu, blockSize = p0.w;
+    const size_t polarRmsByteOff = size_t(p0.z >> 9u) << 8u;
     const uint prefixBlks = p1.x, localBlks = p1.y, remoteBlks = p1.z, listStride = p1.w;
     const uint curBlk = pos / blockSize;
     const uint localStartBlk = (curBlk + 1u > localBlks) ? (curBlk + 1u - localBlks) : 0u;
@@ -149,9 +251,25 @@ kernel void qwg_mbsa_select_blocks(const device half* idxQ       [[buffer(0)]],
                     const uint kOff = off + hp;
                     float dotv = -1e30f;
                     if (kOff < blockSize) {
-                        const uint4 raw = *(const device uint4*)(idxKCache + (size_t)(tStart + kOff) * 128u + d8);
-                        const half4 kh0 = as_type<half4>(raw.xy), kh1 = as_type<half4>(raw.zw);
-                        float d = dot(qLo, float4(kh0)) + dot(qHi, float4(kh1));
+                        float d;
+                        if (polarRmsByteOff != 0ul) {
+                            const size_t tok = (size_t)(tStart + kOff);
+                            const float rms = float(((const device half*)((const device uchar*)idxKCache + polarRmsByteOff))[tok]);
+                            const uint pk = ((const device uint*)((const device uchar*)idxKCache + tok * 64ul))[lane & 15u];
+                            const float4 k0 = float4(float(kGaussianLM4[(pk >>  0u) & 0xFu]),
+                                                     float(kGaussianLM4[(pk >>  4u) & 0xFu]),
+                                                     float(kGaussianLM4[(pk >>  8u) & 0xFu]),
+                                                     float(kGaussianLM4[(pk >> 12u) & 0xFu])) * rms;
+                            const float4 k1 = float4(float(kGaussianLM4[(pk >> 16u) & 0xFu]),
+                                                     float(kGaussianLM4[(pk >> 20u) & 0xFu]),
+                                                     float(kGaussianLM4[(pk >> 24u) & 0xFu]),
+                                                     float(kGaussianLM4[(pk >> 28u) & 0xFu])) * rms;
+                            d = dot(qLo, k0) + dot(qHi, k1);
+                        } else {
+                            const uint4 raw = *(const device uint4*)(idxKCache + (size_t)(tStart + kOff) * 128u + d8);
+                            const half4 kh0 = as_type<half4>(raw.xy), kh1 = as_type<half4>(raw.zw);
+                            d = dot(qLo, float4(kh0)) + dot(qHi, float4(kh1));
+                        }
                         d += simd_shuffle_xor(d, ushort(1));
                         d += simd_shuffle_xor(d, ushort(2));
                         d += simd_shuffle_xor(d, ushort(4));
@@ -189,14 +307,27 @@ kernel void qwg_mbsa_select_blocks(const device half* idxQ       [[buffer(0)]],
             const uint tStart = b * blockSize;
             float tokMax = -1e38f;
             for (uint off = sg; off < blockSize; off += 8u) {
-                const device half* kRow = idxKCache + (size_t)(tStart + off) * headDim;
+                const size_t tok = (size_t)(tStart + off);
+                const device half* kRow = idxKCache + tok * headDim;
+                const float kRms = (polarRmsByteOff != 0ul)
+                    ? float(((const device half*)((const device uchar*)idxKCache + polarRmsByteOff))[tok])
+                    : 1.0f;
+                const device uchar* kNib = (const device uchar*)idxKCache + tok * (headDim >> 1u);
                 float subScore = 0.0f;
                 for (uint s = 0u; s < subCount; s++) {
                     const device half* qs = (s == 0u) ? nullptr : (qRow + (size_t)s * headDim);
                     float dotv = 0.0f;
                     for (uint d = lane; d < headDim; d += 32u) {
                         const float qv = (s == 0u) ? sharedQ[d] : (float(qs[d]) * idxScale);
-                        dotv += qv * float(kRow[d]);
+                        float kv;
+                        if (polarRmsByteOff != 0ul) {
+                            const uchar bNib = kNib[d >> 1u];
+                            const uint nib = ((d & 1u) == 0u) ? (bNib & 0xFu) : (bNib >> 4u);
+                            kv = float(kGaussianLM4[nib]) * kRms;
+                        } else {
+                            kv = float(kRow[d]);
+                        }
+                        dotv += qv * kv;
                     }
                     const float sd = simd_sum(dotv);
                     subScore = (subCount == 1u) ? sd : (subScore + sd / float(subCount));
@@ -350,6 +481,7 @@ kernel void qwg_mbsa_select_blocks_tiled32(const device half* idxQ           [[b
                                            uint  tid [[thread_index_in_threadgroup]]) {
     const uint kvh = tg.x, tileIdx = tg.y;
     const uint rows = p2.x, listStride = p2.y;
+    const size_t polarRmsByteOff = size_t(p2.z);
     const uint tile0 = tileIdx * 32u;
     if (tile0 >= rows) return;
     const uint R = min(32u, rows - tile0);
@@ -439,7 +571,23 @@ kernel void qwg_mbsa_select_blocks_tiled32(const device half* idxQ           [[b
             float bScore = -1e30f;
             for (uint off = 0u; off < blockSize; off += 32u) {
                 const uint subLen = min(32u, blockSize - off);
-                if (fast128 && subLen == 32u) {
+                if (polarRmsByteOff != 0ul && fast128) {
+                    const uint kr = tid >> 2u;
+                    const uint q4Idx = tid & 3u;
+                    const uint d32 = q4Idx << 5u;
+                    threadgroup half* dst = &stage.score.sK[kr][d32];
+                    if (kr < subLen) {
+                        const size_t tok = (size_t)(tStart + off + kr);
+                        const half rms = ((const device half*)((const device uchar*)idxKCache + polarRmsByteOff))[tok];
+                        const uint4 p4 = *((const device uint4*)((const device uchar*)idxKCache + tok * 64ul) + q4Idx);
+                        qw_mzf_unpack_lm4_8(p4.x, rms, dst +  0u);
+                        qw_mzf_unpack_lm4_8(p4.y, rms, dst +  8u);
+                        qw_mzf_unpack_lm4_8(p4.z, rms, dst + 16u);
+                        qw_mzf_unpack_lm4_8(p4.w, rms, dst + 24u);
+                    } else {
+                        for (uint z = 0u; z < 8u; ++z) *((threadgroup half4*)dst + z) = half4(0.0h);
+                    }
+                } else if (fast128 && subLen == 32u) {
                     const uint kr = tid >> 2u;
                     const uint d32 = (tid & 3u) << 5u;
                     const device uint4* src = (const device uint4*)(idxKCache + (size_t)(tStart + off + kr) * 128u + d32);

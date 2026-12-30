@@ -12,10 +12,13 @@ enum QWBatchSlotPhase {
         cursor: Int,
         matchedTokens: Int,
         retainPoints: [Int],
+        ephemeralRetainPoints: Set<Int>,
         stochasticOwner: QWStochasticSession?,
         startedAt: Date,
         prefillMark: Int,
-        prefillWallAcc: Double
+        prefillWallAcc: Double,
+        sliceMsPerTokEMA: Double?,
+        lastSliceMs: Double?
     )
     case decoding
 }
@@ -89,6 +92,7 @@ extension QWEngineDriver {
         commonWavePrefix: Int?,
         isWaveLeader: Bool,
         hasDecodingPeers: Bool,
+        hasLiveDecodingPeers: Bool? = nil,
         permit: QWGenerationPermit
     ) throws -> QWBatchSlotState? {
         let req = job.request
@@ -124,13 +128,17 @@ extension QWEngineDriver {
             }
         }
         let stochasticOwner = pureGreedy ? nil : try QWStochasticSession(geometry: geometry, config: stochConfig)
-        let saved = (activeCacheSalt, activeVisualSpans, activeConstraint, activeCollectLogprobs,
+        let saved = (activeCacheSalt, activeRank1AdapterScale, activeVisualSpans, activeConstraint, activeCollectLogprobs,
                      activePrefillProgress, activePrefillTotalTokens, activePrefillBasePosition)
         defer {
-            (activeCacheSalt, activeVisualSpans, activeConstraint, activeCollectLogprobs,
+            (activeCacheSalt, activeRank1AdapterScale, activeVisualSpans, activeConstraint, activeCollectLogprobs,
              activePrefillProgress, activePrefillTotalTokens, activePrefillBasePosition) = saved
         }
-        (activeCacheSalt, activeVisualSpans, activeConstraint) = (req.cacheSalt, req.visualSpans, nil)
+        let rank1Scale = resolvedRank1AdapterScale(for: req)
+        (activeCacheSalt, activeRank1AdapterScale, activeVisualSpans, activeConstraint) = (
+            effectiveCacheSalt(base: req.cacheSalt, rank1Scale: rank1Scale),
+            rank1Scale, req.visualSpans, nil
+        )
         activeCollectLogprobs = req.collectLogprobs || req.constraint != nil || stochasticOwner != nil || req.usePrefixCache
         (activePrefillProgress, activePrefillTotalTokens, activePrefillBasePosition) = (req.onPrefillProgress, nil, 0)
         if req.collectTimings { prefillTimingLedger.setEnabled(true) }
@@ -149,6 +157,7 @@ extension QWEngineDriver {
         } else {
             session = try maybePrefixPagePressure { try admitSession(promptTokens: req.prompt.count) }
         }
+        session.rank1AdapterScale = rank1Scale
 
         let constraintSampler = req.constraint != nil ? QWSampler(config: req.sampling) : nil
         let lpSampler = req.collectLogprobs ? QWSampler(config: req.sampling) : nil
@@ -200,23 +209,20 @@ extension QWEngineDriver {
             let mode = gdnPrefillMode
             let hasCacheTier = prefixStore != nil || cacheDiskManager != nil
             let retainPoints: [Int]
+            let ephemeralRetains: Set<Int>
             if req.usePrefixCache, hasCacheTier, req.visualSpans.isEmpty {
-                let policyKey = prefixPolicyKey(mode: mode)
-                let periodic = (prefixStore != nil && QWRadixKVGate.isEnabled && !canSlicePureAttentionPages && mode != .naive)
-                    ? QWTwoTierPrefixCache.boundedPeriodicInterval(uncachedTokens: max(0, req.prompt.count - cacheMatched))
-                    : 0
-                retainPoints = QWTwoTierPrefixCache.computeRetainPoints(
+                let plan = planPromptRetainPoints(
+                    session: session, prompt: req.prompt, matched: cacheMatched,
+                    firstVis: req.prompt.count, mode: mode,
                     explicitRetainLength: req.retainPrefixLength,
-                    matchedTokens: cacheMatched,
-                    firstVisualTokenOffset: req.prompt.count,
-                    promptCount: req.prompt.count,
-                    sharedBranchPrefixLength: prefixStore?.sharedBranchPrefixLength(for: req.prompt, mode: policyKey),
-                    commonWavePrefixLength: commonWavePrefix,
-                    periodicCheckpointInterval: periodic,
-                    includeTrailingAutoRetain: false
+                    commonWavePrefix: commonWavePrefix,
+                    store: prefixStore, includeTrailingAutoRetain: false
                 )
+                retainPoints = plan.points
+                ephemeralRetains = plan.periodicPoints
             } else {
                 retainPoints = []
+                ephemeralRetains = []
             }
 
             let sliceBudget = QWInterleavedPrefillGate.sliceTokens
@@ -226,6 +232,7 @@ extension QWEngineDriver {
                 let tPrefill = Date()
                 let unconditionedFirst = try prefillWithRetainPoints(
                     session: session, prompt: req.prompt, retainPoints: retainPoints,
+                    ephemeralRetainPoints: ephemeralRetains,
                     mode: mode, useCache: req.usePrefixCache && hasCacheTier, permit: permit
                 )
                 let prefillElapsed = Date().timeIntervalSince(tPrefill)
@@ -266,7 +273,8 @@ extension QWEngineDriver {
             var prefillWallAcc: Double = 0
             // When leading a sibling wave with no active decode peers, materialize the shared wave checkpoint
             // immediately so sibling jobs admitted right behind this leader hit the Radix node without recomputing it.
-            if isWaveLeader, !hasDecodingPeers,
+            let liveDecodingPeers = hasLiveDecodingPeers ?? hasDecodingPeers
+            if isWaveLeader, !liveDecodingPeers,
                let waveLen = commonWavePrefix,
                waveLen > session.position, waveLen < req.prompt.count,
                let store = prefixStore, req.usePrefixCache {
@@ -297,10 +305,13 @@ extension QWEngineDriver {
                     cursor: session.position,
                     matchedTokens: cacheMatched,
                     retainPoints: filteredRetains,
+                    ephemeralRetainPoints: ephemeralRetains,
                     stochasticOwner: stochasticOwner,
                     startedAt: started,
                     prefillMark: prefillMark,
-                    prefillWallAcc: prefillWallAcc
+                    prefillWallAcc: prefillWallAcc,
+                    sliceMsPerTokEMA: nil,
+                    lastSliceMs: nil
                 ),
                 output: QWBatchSlotOutputState(startedAt: started),
                 cacheAnswer: cacheAnswer,
@@ -322,6 +333,7 @@ extension QWEngineDriver {
         session: QWEngineSession,
         prompt: [Int],
         retainPoints: [Int],
+        ephemeralRetainPoints: Set<Int>,
         mode: GDNPrefillMode,
         useCache: Bool,
         permit: QWGenerationPermit
@@ -334,7 +346,8 @@ extension QWEngineDriver {
                 )
                 _ = try? retainCachedPrompt(
                     session, prompt: Array(prompt.prefix(retainLen)),
-                    mode: mode, first: midFirst, store: prefixStore, permit: permit, pinToSlot: false
+                    mode: mode, first: midFirst, store: prefixStore, permit: permit, pinToSlot: false,
+                    isBranchCheckpoint: !ephemeralRetainPoints.contains(retainLen)
                 )
                 resetIntermediatePrediction(session)
                 session.tokenHistory = Array(prompt.prefix(retainLen))
@@ -344,7 +357,19 @@ extension QWEngineDriver {
         return try prefill(session, tokens: Array(prompt[session.position..<prompt.count]), mode: mode, permit: permit)
     }
 
-    /// Advances a `.prefilling` slot by one slice (`512` tokens when decode peers are active; full chunk when solo).
+    static func prefillDecodeCadenceBudget(for active: [QWBatchSlotState], lastDecodeMs: Double?) -> Int {
+        guard let pf = active.first(where: { !$0.isDecoding }),
+              case .prefilling(let cursor, _, _, _, _, _, _, _, _, let lastSliceMs) = pf.phase else {
+            return 1
+        }
+        return QWInterleavedPrefillGate.decodeStepsBeforePrefillSlice(
+            lastPrefillSliceMs: lastSliceMs,
+            lastDecodeStepMs: lastDecodeMs,
+            prefillCursor: cursor
+        )
+    }
+
+    /// Advances a `.prefilling` slot by one adaptive slice when decode peers are active, or full chunk when solo.
     func stepPrefillingSlot(
         _ slot: inout QWBatchSlotState,
         hasDecodingPeers: Bool,
@@ -354,10 +379,13 @@ extension QWEngineDriver {
             let cursor,
             let matchedTokens,
             var retainPoints,
+            let ephemeralRetainPoints,
             let stochasticOwner,
             let startedAt,
             let prefillMark,
-            var prefillWallAcc
+            var prefillWallAcc,
+            var sliceMsPerTokEMA,
+            var lastSliceMs
         ) = slot.phase else { return }
 
         let req = slot.job.request
@@ -368,8 +396,11 @@ extension QWEngineDriver {
         let mode = gdnPrefillMode
         let sliceCap: Int
         if hasDecodingPeers {
-            let configured = QWInterleavedPrefillGate.sliceTokens
-            sliceCap = max(32, min(psc.maxChunk, configured > 0 ? configured : QWInterleavedPrefillGate.defaultSliceTokens))
+            sliceCap = QWInterleavedPrefillGate.adaptiveSliceTokens(
+                prefillCursor: cursor,
+                measuredMsPerToken: sliceMsPerTokEMA,
+                maxChunkRows: psc.maxChunk
+            )
         } else {
             let adaptiveCap = Self.adaptivePrefillChunkCap(
                 position: slot.session.position,
@@ -389,13 +420,17 @@ extension QWEngineDriver {
         let reachesEnd = (newCursor == totalCount)
         let runsHead = reachesRetain || reachesEnd
 
-        let saved = (activeCacheSalt, activeVisualSpans, activeConstraint, activeCollectLogprobs,
+        let saved = (activeCacheSalt, activeRank1AdapterScale, activeVisualSpans, activeConstraint, activeCollectLogprobs,
                      activePrefillProgress, activePrefillTotalTokens, activePrefillBasePosition)
         defer {
-            (activeCacheSalt, activeVisualSpans, activeConstraint, activeCollectLogprobs,
+            (activeCacheSalt, activeRank1AdapterScale, activeVisualSpans, activeConstraint, activeCollectLogprobs,
              activePrefillProgress, activePrefillTotalTokens, activePrefillBasePosition) = saved
         }
-        (activeCacheSalt, activeVisualSpans, activeConstraint) = (req.cacheSalt, req.visualSpans, nil)
+        let rank1Scale = resolvedRank1AdapterScale(for: req)
+        (activeCacheSalt, activeRank1AdapterScale, activeVisualSpans, activeConstraint) = (
+            effectiveCacheSalt(base: req.cacheSalt, rank1Scale: rank1Scale),
+            rank1Scale, req.visualSpans, nil
+        )
         activeCollectLogprobs = runsHead && (req.collectLogprobs || req.constraint != nil || stochasticOwner != nil || req.usePrefixCache)
         activePrefillProgress = req.onPrefillProgress
         activePrefillBasePosition = matchedTokens
@@ -413,7 +448,16 @@ extension QWEngineDriver {
                 runsHead: runsHead, mode: mode, permit: permit, dflashWindowEnd: totalCount
             )
         }
-        prefillWallAcc += Date().timeIntervalSince(tSlice)
+        let sliceSec = Date().timeIntervalSince(tSlice)
+        prefillWallAcc += sliceSec
+        if count > 0 {
+            let sliceMs = sliceSec * 1000.0
+            lastSliceMs = sliceMs
+            if count >= 32 {
+                let inst = sliceMs / Double(count)
+                sliceMsPerTokEMA = sliceMsPerTokEMA.map { 0.7 * $0 + 0.3 * inst } ?? inst
+            }
+        }
         let doneTokens = min(activePrefillTotalTokens ?? totalCount, max(0, newCursor - matchedTokens))
         req.onPrefillProgress?(doneTokens, activePrefillTotalTokens ?? totalCount)
 
@@ -422,7 +466,8 @@ extension QWEngineDriver {
             if req.usePrefixCache, (prefixStore != nil || cacheDiskManager != nil) {
                 _ = try? retainCachedPrompt(
                     slot.session, prompt: Array(prompt.prefix(newCursor)),
-                    mode: mode, first: rawToken, store: prefixStore, permit: permit, pinToSlot: false
+                    mode: mode, first: rawToken, store: prefixStore, permit: permit, pinToSlot: false,
+                    isBranchCheckpoint: !ephemeralRetainPoints.contains(newCursor)
                 )
                 resetIntermediatePrediction(slot.session)
                 slot.session.tokenHistory = prompt
@@ -436,10 +481,13 @@ extension QWEngineDriver {
                 cursor: newCursor,
                 matchedTokens: matchedTokens,
                 retainPoints: retainPoints,
+                ephemeralRetainPoints: ephemeralRetainPoints,
                 stochasticOwner: stochasticOwner,
                 startedAt: startedAt,
                 prefillMark: prefillMark,
-                prefillWallAcc: prefillWallAcc
+                prefillWallAcc: prefillWallAcc,
+                sliceMsPerTokEMA: sliceMsPerTokEMA,
+                lastSliceMs: lastSliceMs
             )
             return
         }

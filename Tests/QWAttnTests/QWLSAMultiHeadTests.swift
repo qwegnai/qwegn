@@ -318,7 +318,7 @@ final class QWLSAMultiHeadTests: XCTestCase {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Metal device required")
         let hal = QWLSATests.hal
         let geom = try Self.makeMHGeometry(qHeads: 24, kvHeads: 8, headDim: 128, inklingClip: 22.627417)
-        let cfg = QWLSAConfig(mode: .auto, budget: 512, clusterBlock: 512)
+        let cfg = QWLSAConfig(mode: .auto, budget: 512, clusterBlock: 512, mzfMode: .off)
         let op1 = try XCTUnwrap(QWLSAOperator.makeIfEnabled(
             hal: hal, geometry: geom, lsaConfig: cfg, packPath: "", pack: nil,
             attnLayers: [0], maxContext: 8192, maxPrefillChunk: 512))
@@ -425,7 +425,7 @@ final class QWLSAMultiHeadTests: XCTestCase {
 
         // Case A: Partial RoPE headDim=256 (sliceStart=64, sliceDim=192), FP16 gated inputs, kL2Clip=0, tiled32 prefill.
         let geom192 = try Self.makeMHGeometry(qHeads: 16, kvHeads: 4, headDim: 256, partialRotary: 0.25)
-        let cfg = QWLSAConfig(mode: .svd, budget: 512, clusterBlock: 512)
+        let cfg = QWLSAConfig(mode: .svd, budget: 512, clusterBlock: 512, mzfMode: .off)
         let op192 = try QWLSAOperator(
             hal: hal, geometry: geom192, config: cfg, indexDim: 64,
             layerWeights: [.init(physicalLayer: 0, wqIdxF16: [], wkIdxF16: [], isHeadFactorized: true)],
@@ -588,7 +588,7 @@ final class QWLSAMultiHeadTests: XCTestCase {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Metal device required")
         let hal = QWLSATests.hal
         let geom = try Self.makeMHGeometry(qHeads: 24, kvHeads: 8, headDim: 128, inklingClip: 22.627417)
-        let cfg = QWLSAConfig(mode: .auto, budget: 512, clusterBlock: 512)
+        let cfg = QWLSAConfig(mode: .auto, budget: 512, clusterBlock: 512, mzfMode: .off)
         let op = try QWLSAOperator(
             hal: hal, geometry: geom, config: cfg, indexDim: 64,
             layerWeights: [.init(physicalLayer: 5, wqIdxF16: [], wkIdxF16: [], isHeadFactorized: true)],
@@ -738,20 +738,16 @@ final class QWLSAMultiHeadTests: XCTestCase {
     func testAdaptiveLongContextBudgetAndExplicitOverride() throws {
         XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 8192), 2048)
         XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 65_536), 2048)
-        XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 98_304), 4096)
-        XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 131_072), 4096)
-        XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 196_608), 8192)
-        XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 262_144), 8192)
-        XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 393_216), 8192)
-        XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 524_288), 8192)
-        XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 786_432), 16_384)
+        XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 131_072), 3456)
+        XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 262_144), 5824)
+        XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 524_288), 9728)
         XCTAssertEqual(QWLSAConfig.adaptiveBudget(forMaxContext: 1_048_576), 16_384)
 
         let autoDefault = QWLSAConfig(mode: .auto)
         XCTAssertEqual(autoDefault.resolvingAdaptiveBudget(forMaxContext: 65_536).budget, 2048)
-        XCTAssertEqual(autoDefault.resolvingAdaptiveBudget(forMaxContext: 131_072).budget, 4096)
-        XCTAssertEqual(autoDefault.resolvingAdaptiveBudget(forMaxContext: 262_144).budget, 8192)
-        XCTAssertEqual(autoDefault.resolvingAdaptiveBudget(forMaxContext: 524_288).budget, 8192)
+        XCTAssertEqual(autoDefault.resolvingAdaptiveBudget(forMaxContext: 131_072).budget, 3456)
+        XCTAssertEqual(autoDefault.resolvingAdaptiveBudget(forMaxContext: 262_144).budget, 5824)
+        XCTAssertEqual(autoDefault.resolvingAdaptiveBudget(forMaxContext: 524_288).budget, 9728)
         XCTAssertEqual(autoDefault.resolvingAdaptiveBudget(forMaxContext: 1_048_576).budget, 16_384)
         XCTAssertEqual(QWLSAConfig(mode: .off).resolvingAdaptiveBudget(forMaxContext: 1_048_576).budget, 2048)
 
@@ -761,8 +757,8 @@ final class QWLSAMultiHeadTests: XCTestCase {
         XCTAssertEqual(explicit1k.resolvingAdaptiveBudget(forMaxContext: 1_048_576).budget, 1024)
 
         let decodedDefault = try JSONDecoder().decode(QWLSAConfig.self, from: JSONEncoder().encode(autoDefault))
-        XCTAssertEqual(decodedDefault.resolvingAdaptiveBudget(forMaxContext: 262_144).budget, 8192)
-        XCTAssertEqual(decodedDefault.resolvingAdaptiveBudget(forMaxContext: 524_288).budget, 8192)
+        XCTAssertEqual(decodedDefault.resolvingAdaptiveBudget(forMaxContext: 262_144).budget, 5824)
+        XCTAssertEqual(decodedDefault.resolvingAdaptiveBudget(forMaxContext: 524_288).budget, 9728)
         XCTAssertEqual(decodedDefault.resolvingAdaptiveBudget(forMaxContext: 1_048_576).budget, 16_384)
         let decoded1k = try JSONDecoder().decode(QWLSAConfig.self, from: JSONEncoder().encode(explicit1k))
         XCTAssertEqual(decoded1k.resolvingAdaptiveBudget(forMaxContext: 1_048_576).budget, 1024)
@@ -785,8 +781,8 @@ final class QWLSAMultiHeadTests: XCTestCase {
             hal: QWLSATests.hal, geometry: geom, config: QWLSAConfig(mode: .svd), indexDim: 64,
             layerWeights: [.init(physicalLayer: 5, wqIdxF16: [], wkIdxF16: [], isHeadFactorized: true)],
             maxContext: 262_144, maxPrefillChunk: 512)
-        XCTAssertEqual(op256k.config.budget, 8192)
-        XCTAssertEqual(op256k.mhCoarseCap, 4096)
+        XCTAssertEqual(op256k.config.budget, 5824)
+        XCTAssertEqual(op256k.mhCoarseCap, 2912)
         XCTAssertEqual(op256k.region.length, QWLSAOperator.estimateRegionBytes(
             geometry: geom, lsaConfig: QWLSAConfig(mode: .svd), attnLayers: [0],
             maxContext: 262_144, maxPrefillChunk: 512, indexDim: 64, isMultiHeadDirect: true))

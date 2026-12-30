@@ -195,4 +195,19 @@ final class QWShortConv2DTiledTests: XCTestCase {
             }
         }
     }
+
+    func testStatesOverlapAccountsForRegionBaseOffset() throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true" || MTLCreateSystemDefaultDevice() == nil,
+            "Requires Metal device"
+        )
+        let dev = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let sharedBuf = try XCTUnwrap(dev.makeBuffer(length: 4096, options: .storageModeShared))
+        let shape = QWTensorShape([2, 64], .f16)
+        let stIn = QWTensorValue(region: QWMRegion(buffer: sharedBuf, base: 0, length: 512), offset: 0, shape: shape)
+        let stOutDisjoint = QWTensorValue(region: QWMRegion(buffer: sharedBuf, base: 1024, length: 512), offset: 0, shape: shape)
+        let stOutOverlap = QWTensorValue(region: QWMRegion(buffer: sharedBuf, base: 128, length: 512), offset: 0, shape: shape)
+        XCTAssertFalse(QWShortConv.statesOverlap(stIn, stOutDisjoint))
+        XCTAssertTrue(QWShortConv.statesOverlap(stIn, stOutOverlap))
+    }
 }

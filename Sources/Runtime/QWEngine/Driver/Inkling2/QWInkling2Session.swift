@@ -169,6 +169,8 @@ final class QWInkling2Session: @unchecked Sendable {
     let dflashEmbedOutBuf: any MTLBuffer
     let tokenSelectorBuf: (any MTLBuffer)?
     let tokenSelector: QWTokenSelector?
+    let greedyProposalBuf: any MTLBuffer
+    let greedyProposals: QWSparseProposalBuffers
     let convVerifyOffsets: [Int]
     let convVerifyChannels: [Int]
     let convSlots: Int
@@ -400,6 +402,12 @@ final class QWInkling2Session: @unchecked Sendable {
             vocabLimit: ink2.unpaddedVocabSize, allocator: selSub,
             vocabulary: ink2.unpaddedVocabSize, maxRows: selRows
         )
+        let gpRows = enableSpeculative ? 16 : 1
+        let gpBytes = QWSparseProposalBuffers.allocationBytes(maxRows: gpRows)
+        let gpBuf = try alloc(gpBytes, label: "greedyProposals")
+        let gpSub = QWSubAllocator(region: QWMRegion(buffer: gpBuf, base: 0, length: gpBuf.length))
+        self.greedyProposalBuf = gpBuf
+        self.greedyProposals = try QWSparseProposalBuffers(allocator: gpSub, maxRows: gpRows)
         self.dflashEmbedTokBuf = try alloc(16, label: "dflashEmbedTok")
         self.dflashEmbedOutBuf = try alloc(enableSpeculative ? 2 * H * 2 : 16, label: "dflashEmbedOut")
         if enableSpeculative {
@@ -421,7 +429,7 @@ final class QWInkling2Session: @unchecked Sendable {
             moeOutBuf, logitsF32Buf, headKeysHiBuf, headKeysLoBuf, headTokensBuf,
             qwpF16InBuf, qwpF16OutBuf, qwpF32OutBuf,
             qwpMoERotF32Buf, qwpMoEGUF32Buf, qwpMoEActF32Buf, qwpMoEOutF32Buf,
-            dflashEmbedTokBuf, dflashEmbedOutBuf, dummyB, dummyF
+            dflashEmbedTokBuf, dflashEmbedOutBuf, greedyProposalBuf, dummyB, dummyF
         ]
         if let pre = convPreVerifyBuf { allScratch.append(pre) }
         if let vIn = convVerifyInputsBuf { allScratch.append(vIn) }
@@ -692,7 +700,7 @@ final class QWInkling2Session: @unchecked Sendable {
             moeOutBuf, logitsF32Buf, headKeysHiBuf, headKeysLoBuf, headTokensBuf,
             qwpF16InBuf, qwpF16OutBuf, qwpF32OutBuf,
             qwpMoERotF32Buf, qwpMoEGUF32Buf, qwpMoEActF32Buf, qwpMoEOutF32Buf,
-            dflashEmbedTokBuf, dflashEmbedOutBuf, dummyB, dummyF
+            dflashEmbedTokBuf, dflashEmbedOutBuf, greedyProposalBuf, dummyB, dummyF
         ])
         if let pre = convPreVerifyBuf { out.append(pre) }
         if let vIn = convVerifyInputsBuf { out.append(vIn) }

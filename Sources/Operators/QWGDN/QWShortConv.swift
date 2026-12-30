@@ -56,11 +56,11 @@ public final class QWShortConv: @unchecked Sendable {
         self.dummySlab = slab
     }
 
-    private static func statesOverlap(_ a: QWTensorValue?, _ b: QWTensorValue?) -> Bool {
+    internal static func statesOverlap(_ a: QWTensorValue?, _ b: QWTensorValue?) -> Bool {
         guard let a, let b, a.region.buffer === b.region.buffer else { return false }
-        let aLo = a.offset
+        let aLo = a.region.base + a.offset
         let aHi = aLo + a.shape.elementCount * 2
-        let bLo = b.offset
+        let bLo = b.region.base + b.offset
         let bHi = bLo + b.shape.elementCount * 2
         return aLo < bHi && bLo < aHi
     }

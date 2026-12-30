@@ -23,6 +23,7 @@ public final class QWEngineSession: @unchecked Sendable {
     public internal(set) var position: Int = 0        // next token's absolute position
     public internal(set) var promptTokenCount: Int = 0
     public internal(set) var generated: Int = 0
+    public var rank1AdapterScale: Float = 0.0
     public internal(set) var roundRecord: QWRoundRecord
     public var tokenHistory: [Int] = []
     public let tokenRecycler = QWTokenRecycler()
@@ -57,7 +58,21 @@ public final class QWEngineSession: @unchecked Sendable {
     var mlaIndexerStash: (data: Data, position: Int)?
     var mlaLiveStash: (data: Data, trunkPosition: Int, mtpPosition: Int)?
     var mlaBatchState: QWMLAAttnOperator.SessionState?
+    var lsaBatchState: QWLSAOperator.SessionState?
+    var lsaWasSparseDecode = false
+    var lsaWasSparseVerifyMask: UInt32 = 0
     var batchedDecodeTouched = false
+
+    func lsaWasSparseVerify(rows: Int) -> Bool {
+        guard (1...31).contains(rows) else { return false }
+        return (lsaWasSparseVerifyMask & (UInt32(1) << UInt32(rows))) != 0
+    }
+
+    func setLSAWasSparseVerify(_ active: Bool, rows: Int) {
+        guard (1...31).contains(rows) else { return }
+        let bit = UInt32(1) << UInt32(rows)
+        if active { lsaWasSparseVerifyMask |= bit } else { lsaWasSparseVerifyMask &= ~bit }
+    }
     var stateFailed = false
     var lastCommitError: (any Error)? = nil
     var verificationPending = false
@@ -128,7 +143,10 @@ public final class QWEngineSession: @unchecked Sendable {
          isSparseMoE: Bool = false,
          geometry: QWModelGeometry? = nil,
          drafterWeightBytes: Double? = nil,
-         flatNAXTile16: Bool = false) {
+         flatNAXTile16: Bool = false,
+         denseMaxPairRows: Int = 16,
+         headBits: Double? = nil,
+         headMaxPairRows: Int? = nil) {
         self.kv = kv; self.mtpKV = mtpKV; self.rec = rec; self.ring = ring
         self.recSlab = recSlab; self.ringSlab = ringSlab
         self.shortConvRingSlab = shortConvRingSlab
@@ -141,26 +159,68 @@ public final class QWEngineSession: @unchecked Sendable {
             QWAdaptiveDraftPolicy(
                 mode: .blockDiffusion(isSparseMoE: isSparseMoE), geometry: $0,
                 drafterWeightBytes: drafterWeightBytes,
-                flatNAXTile16: flatNAXTile16 && !isSparseMoE
+                flatNAXTile16: flatNAXTile16 && !isSparseMoE,
+                denseMaxPairRows: denseMaxPairRows,
+                headBits: headBits,
+                headMaxPairRows: headMaxPairRows
             )
         } ?? QWAdaptiveDraftPolicy(mode: .blockDiffusion(isSparseMoE: isSparseMoE),
                                    flatNAXTile16: flatNAXTile16 && !isSparseMoE)
         self.moeCostPolicy = geometry.map {
-            QWMoECostDraftPolicy(geometry: $0, draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0)
+            QWMoECostDraftPolicy(
+                geometry: $0,
+                headBits: headBits,
+                draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0,
+                denseMaxPairRows: denseMaxPairRows,
+                headMaxPairRows: headMaxPairRows
+            )
         }
         self.moeDraftProbs.reserveCapacity(16)
         self.roundRecord = QWRoundRecord()
     }
 
     @discardableResult
-    func ensureMoECostPolicy(geometry: QWModelGeometry, drafterWeightBytes: Double? = nil) -> Bool {
+    func ensureMoECostPolicy(
+        geometry: QWModelGeometry,
+        denseBits: Double = 4.5,
+        expertBits: Double = 3.5,
+        headBits: Double? = nil,
+        drafterWeightBytes: Double? = nil,
+        denseMaxPairRows: Int = 16,
+        residentExpertsPerLayer: Int? = nil,
+        coldStagingSlots: Int? = nil
+    ) -> Bool {
+        let clampedCap = max(1, denseMaxPairRows)
+        let normRes: Int? = residentExpertsPerLayer.flatMap {
+            ($0 >= 0 && geometry.numExperts > 0 && $0 < geometry.numExperts) ? $0 : nil
+        }
+        let normSlots: Int? = (normRes != nil) ? coldStagingSlots.flatMap({ $0 > 0 ? $0 : nil }) : nil
         if let existing = moeCostPolicy {
-            if let bytes = drafterWeightBytes, abs(existing.draftOverheadBytes - max(0.0, bytes)) > 1.0 {
-                moeCostPolicy = existing.withDraftOverheadBytes(bytes)
+            let newBytes = drafterWeightBytes.map { max(0.0, $0) } ?? existing.draftOverheadBytes
+            let resolvedHead = headBits ?? denseBits
+            if abs(existing.draftOverheadBytes - newBytes) > 1.0
+                || abs(existing.denseBits - max(1.0, denseBits)) > 1e-3
+                || abs(existing.expertBits - max(1.0, expertBits)) > 1e-3
+                || abs(existing.headBits - max(1.0, resolvedHead)) > 1e-3
+                || existing.denseMaxPairRows != clampedCap
+                || existing.residentExpertsPerLayer != normRes
+                || existing.coldStagingSlots != normSlots {
+                moeCostPolicy = existing.withDraftOverheadBytes(
+                    newBytes, denseBits: denseBits, expertBits: expertBits, headBits: resolvedHead,
+                    denseMaxPairRows: clampedCap,
+                    residentExpertsPerLayer: normRes, coldStagingSlots: normSlots,
+                    clearResidency: normRes == nil)
             }
         } else {
             moeCostPolicy = QWMoECostDraftPolicy(
-                geometry: geometry, draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0
+                geometry: geometry,
+                denseBits: denseBits,
+                expertBits: expertBits,
+                headBits: headBits,
+                draftOverheadBytes: drafterWeightBytes ?? 320_000_000.0,
+                denseMaxPairRows: clampedCap,
+                residentExpertsPerLayer: normRes,
+                coldStagingSlots: normSlots
             )
         }
         return moeCostPolicy?.isApplicable ?? false

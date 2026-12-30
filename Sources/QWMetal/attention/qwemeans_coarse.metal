@@ -20,14 +20,17 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
     constexpr uint K_ALL = 64u, K_BASE = 56u, B = 128u, STEPS = 16u;
     const uint macroIdx = startMacro + tg;
     const uint basePool = macroIdx * 1024u;
-    const uint dLim = min(indexDim, 128u);
+    const uint64_t polarRmsByteOff = uint64_t(indexDim >> 9u) << 6u;
+    const uint rawDim = indexDim & 0x1FFu;
+    const uint dLim = min(rawDim, 128u);
+    const bool vec4OK = ((rawDim & 3u) == 0u) && ((dLim & 15u) == 0u);
     const uint sg = tid >> 5u, lane = tid & 31u;
     const uint cId = tid >> 2u, sub = tid & 3u;
     const uint subDim = dLim >> 2u, dBase = sub * subDim;
     const uint bId = tid >> 1u, halfSide = tid & 1u;
     const uint halfDim = dLim >> 1u, hBase = halfSide * halfDim;
 
-    threadgroup half        tgCent[64 * 128];
+    alignas(16) threadgroup half tgCent[64 * 128];
     threadgroup float       tgInvNorm[1024];
     threadgroup float       tgCountEma[64];
     threadgroup float       tgLastCount[64];
@@ -41,14 +44,8 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
     threadgroup uint        sgIdx[8];
     threadgroup uint        tgChosen;
 
-    device const half* chunkKeys = pooledKeys + uint64_t(basePool) * indexDim;
     for (uint i = tid; i < 1024u; i += 256u) {
-        device const half* xi = chunkKeys + i * indexDim;
-        float n2 = 0.0f;
-        for (uint d = 0u; d < dLim; d++) {
-            const float v = float(xi[d]);
-            n2 = fma(v, v, n2);
-        }
+        const float n2 = emeans_pool_norm2(pooledKeys, polarRmsByteOff, basePool + i, dLim, rawDim, vec4OK);
         tgInvNorm[i] = (n2 > 1e-12f) ? rsqrt(n2) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -63,7 +60,8 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
         regSumEma[d] = 0.0f;
         regLastSum[d] = 0.0f;
         if (d < subDim) {
-            const float v = (cId < K_BASE) ? (float(chunkKeys[initPool * indexDim + dBase + d]) * invInit) : 0.0f;
+            const float rawV = emeans_read_pool_elem(pooledKeys, polarRmsByteOff, basePool + initPool, dBase + d, rawDim);
+            const float v = (cId < K_BASE) ? (rawV * invInit) : 0.0f;
             regSumEma[d] = v * 1e-5f;
             const half h = half(v);
             tgCent[cId * 128u + dBase + d] = h;
@@ -87,16 +85,22 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
 
         const uint poolIdx = ((bId + (step & 7u) * B) * 197u + (step >> 3u) * 37u) & 1023u;
         const float invB = tgInvNorm[poolIdx];
-        device const half* xRow = chunkKeys + poolIdx * indexDim + hBase;
         float bestDist = 1e30f;
         uint bestJ = 0u;
-        for (uint j = 0u; j < K_BASE; j++) {
-            float dot = 0.0f;
-            threadgroup const half* cj = tgCent + j * 128u + hBase;
-            for (uint d = 0u; d < halfDim; d++) dot = fma(float(xRow[d]) * invB, float(cj[d]), dot);
-            dot += simd_shuffle_xor(dot, 1u);
-            const float dist = tgNorm2[j] - 2.0f * dot;
-            if (dist < bestDist) { bestDist = dist; bestJ = j; }
+        for (uint j = 0u; j < K_BASE; j += 4u) {
+            float4 s = emeans_dot_cent4(pooledKeys, polarRmsByteOff, basePool + poolIdx, tgCent, j, hBase, halfDim, rawDim, invB, vec4OK);
+            s.x += simd_shuffle_xor(s.x, 1u);
+            s.y += simd_shuffle_xor(s.y, 1u);
+            s.z += simd_shuffle_xor(s.z, 1u);
+            s.w += simd_shuffle_xor(s.w, 1u);
+            const float d0 = tgNorm2[j + 0u] - 2.0f * s.x;
+            const float d1 = tgNorm2[j + 1u] - 2.0f * s.y;
+            const float d2 = tgNorm2[j + 2u] - 2.0f * s.z;
+            const float d3 = tgNorm2[j + 3u] - 2.0f * s.w;
+            if (d0 < bestDist) { bestDist = d0; bestJ = j + 0u; }
+            if (d1 < bestDist) { bestDist = d1; bestJ = j + 1u; }
+            if (d2 < bestDist) { bestDist = d2; bestJ = j + 2u; }
+            if (d3 < bestDist) { bestDist = d3; bestJ = j + 3u; }
         }
         if (halfSide == 0u) {
             tgAssign[bId] = ushort(bestJ);
@@ -128,10 +132,22 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
                             if (tgAssign[b] == cId) {
                                 const uint pIdx = ((b + (step & 7u) * B) * 197u + (step >> 3u) * 37u) & 1023u;
                                 const float invP = tgInvNorm[pIdx];
-                                device const half* xp = chunkKeys + pIdx * indexDim + dBase + blk;
-                                #pragma unroll
-                                for (uint k = 0u; k < 8u; k++) {
-                                    if (blk + k < subDim) bSum[k] += float(xp[k]) * invP;
+                                if (vec4OK) {
+                                    const float scP = emeans_pool_rms(pooledKeys, polarRmsByteOff, basePool + pIdx) * invP;
+                                    const uint d4a = (dBase + blk) >> 2u;
+                                    const float4 v0 = emeans_read_pool_f4(pooledKeys, polarRmsByteOff, basePool + pIdx, d4a, rawDim, scP);
+                                    bSum[0] += v0.x; bSum[1] += v0.y; bSum[2] += v0.z; bSum[3] += v0.w;
+                                    if (blk + 4u < subDim) {
+                                        const float4 v1 = emeans_read_pool_f4(pooledKeys, polarRmsByteOff, basePool + pIdx, d4a + 1u, rawDim, scP);
+                                        bSum[4] += v1.x; bSum[5] += v1.y; bSum[6] += v1.z; bSum[7] += v1.w;
+                                    }
+                                } else {
+                                    #pragma unroll
+                                    for (uint k = 0u; k < 8u; k++) {
+                                        if (blk + k < subDim) {
+                                            bSum[k] += emeans_read_pool_elem(pooledKeys, polarRmsByteOff, basePool + pIdx, dBase + blk + k, rawDim) * invP;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -160,12 +176,12 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
             if (cId < K_BASE && tgCountEma[cId] < 0.05f) {
                 const uint rPool = (cId * 397u + step * 131u + 59u) & 1023u;
                 const float invR = tgInvNorm[rPool];
-                device const half* xr = chunkKeys + rPool * indexDim + dBase;
                 float n2 = 0.0f;
                 #pragma unroll
                 for (uint d = 0u; d < 32u; d++) {
                     if (d < subDim) {
-                        const float rv = float(xr[d]) * invR;
+                        const float xr = emeans_read_pool_elem(pooledKeys, polarRmsByteOff, basePool + rPool, dBase + d, rawDim);
+                        const float rv = xr * invR;
                         regSumEma[d] = 0.5f * rv;
                         const half ch = half(rv);
                         tgCent[cId * 128u + dBase + d] = ch;
@@ -215,13 +231,10 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
         if (invI == 0.0f) {
             tgMaxSim[i] = 2.0f;
         } else {
-            device const half* xi = chunkKeys + i * indexDim;
             float maxS = -1e30f;
-            for (uint j = 0u; j < K_BASE; j++) {
-                threadgroup const half* cj = tgCent + j * 128u;
-                float dot = 0.0f;
-                for (uint d = 0u; d < dLim; d++) dot = fma(float(xi[d]), float(cj[d]), dot);
-                maxS = max(maxS, dot);
+            for (uint j = 0u; j < K_BASE; j += 4u) {
+                const float4 s = emeans_dot_cent4(pooledKeys, polarRmsByteOff, basePool + i, tgCent, j, 0u, dLim, rawDim, 1.0f, vec4OK);
+                maxS = max(maxS, max(max(s.x, s.y), max(s.z, s.w)));
             }
             tgMaxSim[i] = maxS * invI;
         }
@@ -255,7 +268,8 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
         const uint winPool = tgChosen;
         const float invW = tgInvNorm[winPool];
         if (tid < dLim) {
-            tgCent[outSlot * 128u + tid] = half(float(chunkKeys[winPool * indexDim + tid]) * invW);
+            const float xw = emeans_read_pool_elem(pooledKeys, polarRmsByteOff, basePool + winPool, tid, rawDim);
+            tgCent[outSlot * 128u + tid] = half(xw * invW);
         }
         if (tid == 0u) {
             tgMaxSim[winPool] = 2.0f;
@@ -265,10 +279,12 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
 
         for (uint i = tid; i < 1024u; i += 256u) {
             if (tgMaxSim[i] <= 1.5f) {
-                device const half* xi = chunkKeys + i * indexDim;
                 threadgroup const half* co = tgCent + outSlot * 128u;
                 float dot = 0.0f;
-                for (uint d = 0u; d < dLim; d++) dot = fma(float(xi[d]), float(co[d]), dot);
+                for (uint d = 0u; d < dLim; d++) {
+                    const float xd = emeans_read_pool_elem(pooledKeys, polarRmsByteOff, basePool + i, d, rawDim);
+                    dot = fma(xd, float(co[d]), dot);
+                }
                 tgMaxSim[i] = max(tgMaxSim[i], dot * tgInvNorm[i]);
             }
         }
@@ -281,15 +297,18 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
 
         for (uint i = tid; i < 1024u; i += 256u) {
             const float invI = tgInvNorm[i];
-            device const half* xi = chunkKeys + i * indexDim;
             float bestS = -1e30f;
             uint bestJ = 0u;
-            for (uint j = 0u; j < K_ALL; j++) {
-                threadgroup const half* cj = tgCent + j * 128u;
-                float dot = 0.0f;
-                for (uint d = 0u; d < dLim; d++) dot = fma(float(xi[d]), float(cj[d]), dot);
-                const float sc = dot * invI + tgBias[j];
-                if (sc > bestS) { bestS = sc; bestJ = j; }
+            for (uint j = 0u; j < K_ALL; j += 4u) {
+                const float4 s = emeans_dot_cent4(pooledKeys, polarRmsByteOff, basePool + i, tgCent, j, 0u, dLim, rawDim, 1.0f, vec4OK);
+                const float sc0 = s.x * invI + tgBias[j + 0u];
+                const float sc1 = s.y * invI + tgBias[j + 1u];
+                const float sc2 = s.z * invI + tgBias[j + 2u];
+                const float sc3 = s.w * invI + tgBias[j + 3u];
+                if (sc0 > bestS) { bestS = sc0; bestJ = j + 0u; }
+                if (sc1 > bestS) { bestS = sc1; bestJ = j + 1u; }
+                if (sc2 > bestS) { bestS = sc2; bestJ = j + 2u; }
+                if (sc3 > bestS) { bestS = sc3; bestJ = j + 3u; }
             }
             tgAssign[i] = ushort(bestJ);
             atomic_fetch_add_explicit(&tgCnt[bestJ], 1u, memory_order_relaxed);
@@ -442,10 +461,23 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
     for (ushort k = 0u; k < countM; k++) {
         const uint pLocal = uint(tgMem[startM + k]);
         const float invP = tgInvNorm[pLocal];
-        device const half* xp = chunkKeys + pLocal * indexDim + dBase;
-        #pragma unroll
-        for (uint d = 0u; d < 32u; d++) {
-            if (d < subDim) meanSub[d] += float(xp[d]) * invP;
+        if (vec4OK) {
+            const float scP = emeans_pool_rms(pooledKeys, polarRmsByteOff, basePool + pLocal) * invP;
+            const uint subDim4 = subDim >> 2u, dBase4 = dBase >> 2u;
+            for (uint d4 = 0u; d4 < subDim4; d4++) {
+                const float4 v = emeans_read_pool_f4(pooledKeys, polarRmsByteOff, basePool + pLocal, dBase4 + d4, rawDim, scP);
+                meanSub[d4 * 4u + 0u] += v.x;
+                meanSub[d4 * 4u + 1u] += v.y;
+                meanSub[d4 * 4u + 2u] += v.z;
+                meanSub[d4 * 4u + 3u] += v.w;
+            }
+        } else {
+            #pragma unroll
+            for (uint d = 0u; d < 32u; d++) {
+                if (d < subDim) {
+                    meanSub[d] += emeans_read_pool_elem(pooledKeys, polarRmsByteOff, basePool + pLocal, dBase + d, rawDim) * invP;
+                }
+            }
         }
     }
     float mNorm2 = 0.0f;
@@ -459,7 +491,7 @@ kernel void qwg_emeans_cluster_1024(device const half* pooledKeys   [[buffer(0)]
     mNorm2 += simd_shuffle_xor(mNorm2, 1u);
     mNorm2 += simd_shuffle_xor(mNorm2, 2u);
     const float invM = rsqrt(max(mNorm2, 1e-12f));
-    device half* dstC = centroids + uint64_t(macroIdx * K_ALL + cId) * indexDim + dBase;
+    device half* dstC = centroids + uint64_t(macroIdx * K_ALL + cId) * rawDim + dBase;
     #pragma unroll
     for (uint d = 0u; d < 32u; d++) {
         if (d < subDim) dstC[d] = half(meanSub[d] * invM);
@@ -628,8 +660,10 @@ kernel void qwg_emeans_finalize(device int*               blockList  [[buffer(0)
     const EmeansSelGeom g = emeans_sel_geom(p, unit);
     device int* outRow = blockList + uint64_t(g.qRow) * p.listStride;
     if (g.dense) {
-        for (uint b = tid; b < g.totalBlocks; b += 256u) outRow[b] = int(b);
-        if (p.writeCount != 0u && tid == 0u) blockCount[g.qRow] = g.totalBlocks;
+        const bool expandGroups = (p.flags & 0x20u) != 0u;
+        const uint emitCnt = expandGroups ? (p.pos0 + g.qRow + 1u) : g.totalBlocks;
+        for (uint b = tid; b < emitCnt; b += 256u) outRow[b] = int(b);
+        if (p.writeCount != 0u && tid == 0u) blockCount[g.qRow] = emitCnt;
         return;
     }
 
