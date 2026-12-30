@@ -328,7 +328,11 @@ final class FNMetalQSAMZFTier1Tests: XCTestCase {
             }
         }
         arena.write(q, from: qH); arena.write(gate, from: gH); arena.write(partO, from: poH); arena.write(partML, from: mlH)
-        arena.write(list, from: (0..<rows).flatMap { r in (0..<512).map { Int32((r * 19 + $0 * 17) % (pages * 64)) } })
+        var listH = [Int32](repeating: 0, count: rows * 512)
+        for r in 0..<rows {
+            for j in 0..<512 { listH[r * 512 + j] = Int32((r * 19 + j * 17) % (pages * 64)) }
+        }
+        arena.write(list, from: listH)
         let (cb, enc) = try XCTUnwrap(hal.begin())
         try QWQSAEncoders.encodeFMSA2Blend(
             enc, hal: hal, q: q, list: list, mp: mp, partO: partO, partML: partML,
@@ -389,7 +393,9 @@ final class FNMetalQSAMZFTier1Tests: XCTestCase {
             arena.write(sNAX, from: [Int32](repeating: 0, count: rows * maxBlocks))
             arena.write(sNAX128, from: [Int32](repeating: 0, count: rows * maxBlocks))
             arena.write(sVec, from: [Int32](repeating: 0, count: rows * maxBlocks))
-            arena.write(qBuf, from: (0..<(rows * 4 * 128)).map { Float(Float16(0.35 * sin(Float($0 * 13 + rows) * 0.17))) })
+            var qVals = [Float](repeating: 0, count: rows * 4 * 128)
+            for i in 0..<qVals.count { qVals[i] = Float(Float16(0.35 * sin(Float(i * 13 + rows) * 0.17))) }
+            arena.write(qBuf, from: qVals)
             let (cb, enc) = try XCTUnwrap(hal.begin())
             try QWQSAEncoders.encodeMZFPolarQSAScores(
                 enc, hal: hal, qSlice: qBuf, pooled: pooled, scores: sNAX,
@@ -463,11 +469,27 @@ final class FNMetalQSAMZFTier1Tests: XCTestCase {
         let partML = try act.allocate(QWTensorShape([rows * nh * splits * 2], .f32))
         let outMQ = try act.allocate(QWTensorShape([rows * nh * D], .f32))
         let outRef0 = try act.allocate(QWTensorShape([nh * D], .f32))
-        arena.write(q, from: (0..<(rows * nh * D)).map { 0.2 * sin(Float($0) * 0.07) })
-        arena.write(gate, from: (0..<(rows * nh * D)).map { -0.2 + 0.05 * Float($0 % 9) })
-        arena.write(list, from: (0..<rows).flatMap { r in (0..<512).map { Int32((r * 7 + $0 * 3) % (pages * 64)) } })
-        arena.write(partO, from: (0..<(rows * nh * splits * D)).map { 0.15 * cos(Float($0) * 0.05) })
-        arena.write(partML, from: (0..<(rows * nh * splits * 2)).map { ($0 % 2 == 0) ? (-2.5 + 0.2 * Float($0 % 5)) : 1.1 })
+        var qVals = [Float](repeating: 0, count: rows * nh * D)
+        var gateVals = [Float](repeating: 0, count: rows * nh * D)
+        for i in 0..<qVals.count {
+            qVals[i] = 0.2 * sin(Float(i) * 0.07)
+            gateVals[i] = -0.2 + 0.05 * Float(i % 9)
+        }
+        var listVals = [Int32](repeating: 0, count: rows * 512)
+        for r in 0..<rows {
+            for j in 0..<512 { listVals[r * 512 + j] = Int32((r * 7 + j * 3) % (pages * 64)) }
+        }
+        var partOVals = [Float](repeating: 0, count: rows * nh * splits * D)
+        for i in 0..<partOVals.count { partOVals[i] = 0.15 * cos(Float(i) * 0.05) }
+        var partMLVals = [Float](repeating: 0, count: rows * nh * splits * 2)
+        for i in 0..<partMLVals.count {
+            partMLVals[i] = (i % 2 == 0) ? (-2.5 + 0.2 * Float(i % 5)) : Float(1.1)
+        }
+        arena.write(q, from: qVals)
+        arena.write(gate, from: gateVals)
+        arena.write(list, from: listVals)
+        arena.write(partO, from: partOVals)
+        arena.write(partML, from: partMLVals)
         let (cb2, enc2) = try XCTUnwrap(hal.begin())
         try QWQSAEncoders.encodeFMSA2Blend(
             enc2, hal: hal, q: q, list: list, mp: mp, partO: partO, partML: partML,
@@ -499,11 +521,15 @@ final class FNMetalQSAMZFTier1Tests: XCTestCase {
         let pooledFP16 = try act.allocate(QWTensorShape([candCount * 128], .f16))
         let rmsOff = ((candCount * 64 + 255) & ~255)
         let pooledLM4 = try act.allocate(QWTensorShape([(rmsOff + candCount * 2 + 255) / 2], .f16))
-        arena.write(centroids, from: (0..<(numClusters * 128)).map { Float16(0.4 * sin(Float($0 * 7 + 3) * 0.13)) })
+        var centVals = [Float16](repeating: 0, count: numClusters * 128)
+        for i in 0..<centVals.count { centVals[i] = Float16(0.4 * sin(Float(i * 7 + 3) * 0.13)) }
+        arena.write(centroids, from: centVals)
         var spanVals = [UInt16](repeating: 0, count: numClusters * 2)
         for c in 0..<numClusters { spanVals[c * 2] = UInt16(c); spanVals[c * 2 + 1] = UInt16((c % 13 == 0) ? 0 : (4 + (c % 7))) }
         arena.write(spans, from: spanVals)
-        arena.write(pooledFP16, from: (0..<(candCount * 128)).map { Float16(0.35 * cos(Float($0 * 5 + 1) * 0.11)) })
+        var poolVals = [Float16](repeating: 0, count: candCount * 128)
+        for i in 0..<poolVals.count { poolVals[i] = Float16(0.35 * cos(Float(i * 5 + 1) * 0.11)) }
+        arena.write(pooledFP16, from: poolVals)
         let lm4Ptr = arena.cpuPointer(of: pooledLM4)
         let cPtr = lm4Ptr.assumingMemoryBound(to: UInt8.self)
         for b in 0..<candCount { for j in 0..<64 { cPtr[b * 64 + j] = UInt8(((b * 7 + j * 3) & 15) << 4 | ((b * 5 + j + 1) & 15)) } }
@@ -518,7 +544,9 @@ final class FNMetalQSAMZFTier1Tests: XCTestCase {
 
         for rows in [1, 2, 3, 4, 8] {
             let idxQ = try act.allocate(QWTensorShape([rows * 4 * 128], .f32))
-            arena.write(idxQ, from: (0..<(rows * 4 * 128)).map { Float(Float16(0.3 * sin(Float($0 * 11 + rows) * 0.17))) })
+            var idxQVals = [Float](repeating: 0, count: rows * 4 * 128)
+            for i in 0..<idxQVals.count { idxQVals[i] = Float(Float16(0.3 * sin(Float(i * 11 + rows) * 0.17))) }
+            arena.write(idxQ, from: idxQVals)
             let cScoreRef = try act.allocate(QWTensorShape([rows * numClusters], .i32))
             let cScoreNAX = try act.allocate(QWTensorShape([rows * numClusters], .i32))
             let cScoreNAX128 = try act.allocate(QWTensorShape([rows * numClusters], .i32))
@@ -569,8 +597,14 @@ final class FNMetalQSAMZFTier1Tests: XCTestCase {
                 let cPools = try act.allocate(QWTensorShape([rows * candCap], .i32))
                 let uRef = try act.allocate(QWTensorShape([rows * candCap], .i32))
                 let uNAX = try act.allocate(QWTensorShape([rows * candCap], .i32))
-                arena.write(cState, from: (0..<rows).flatMap { _ in [UInt32(candCount), UInt32(0)] })
-                arena.write(cPools, from: (0..<rows).flatMap { r in (0..<candCap).map { UInt32((r * 7 + $0) % candCount) } })
+                var cStateVals = [UInt32](repeating: 0, count: rows * 2)
+                for r in 0..<rows { cStateVals[r * 2] = UInt32(candCount) }
+                var cPoolVals = [UInt32](repeating: 0, count: rows * candCap)
+                for r in 0..<rows {
+                    for j in 0..<candCap { cPoolVals[r * candCap + j] = UInt32((r * 7 + j) % candCount) }
+                }
+                arena.write(cState, from: cStateVals)
+                arena.write(cPools, from: cPoolVals)
                 arena.write(uRef, from: [UInt32](repeating: 0, count: rows * candCap))
                 arena.write(uNAX, from: [UInt32](repeating: 0, count: rows * candCap))
                 var cPrm = QWCoarsePoolIndex.SelectParams(
@@ -639,7 +673,9 @@ final class FNMetalQSAMZFTier1Tests: XCTestCase {
             let sVec = try act.allocate(QWTensorShape([rows * maxBlocks], .i32))
             arena.write(sMMA, from: [Int32](repeating: 0, count: rows * maxBlocks))
             arena.write(sVec, from: [Int32](repeating: 0, count: rows * maxBlocks))
-            arena.write(qBuf, from: (0..<(rows * 4 * 128)).map { 0.35 * sin(Float($0 * 13 + rows) * 0.17) })
+            var qVals = [Float](repeating: 0, count: rows * 4 * 128)
+            for i in 0..<qVals.count { qVals[i] = 0.35 * sin(Float(i * 13 + rows) * 0.17) }
+            arena.write(qBuf, from: qVals)
             var prm = QWQSAEncoders.QSAMZFScoreParams(
                 T: UInt32(rows), topK: UInt32(topK), pos0: UInt32(pos0),
                 scoreStride: UInt32(maxBlocks), polarRmsByteOff: UInt32(rmsOff)

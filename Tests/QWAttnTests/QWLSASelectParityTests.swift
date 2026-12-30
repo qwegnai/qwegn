@@ -14,12 +14,16 @@ final class QWLSASelectParityTests: XCTestCase {
     private static let sharedBasis101: [UInt16] = QWLSASidecar.synthesizeDeterministicOrthogonalBasis(
         inDim: QWLSATests.geometry.lsaInputDim, indexDim: 64, seed: 101
     )
-    private static let precomputedChunks: [(q: [UInt16], k: [UInt16])] = (0..<12).map { s in
-        (
-            QWAttnPagedPrefillTests.synthQGate(n: 512, seed: UInt64(0x1000 + s)),
-            QWAttnPagedPrefillTests.synthKV(n: 512, seed: UInt64(0x2000 + s))
-        )
-    }
+    private static let precomputedChunks: [(q: [UInt16], k: [UInt16])] = {
+        var chunks: [(q: [UInt16], k: [UInt16])] = []
+        chunks.reserveCapacity(12)
+        for s in 0..<12 {
+            let q = QWAttnPagedPrefillTests.synthQGate(n: 512, seed: UInt64(0x1000 + s))
+            let k = QWAttnPagedPrefillTests.synthKV(n: 512, seed: UInt64(0x2000 + s))
+            chunks.append((q: q, k: k))
+        }
+        return chunks
+    }()
 
     private func runParity(distinctChunks: Int, T: Int, budget: Int) throws {
         let hal = QWLSATests.hal

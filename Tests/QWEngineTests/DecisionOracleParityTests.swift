@@ -339,7 +339,8 @@ final class DecisionOracleParityTests: XCTestCase {
         let built = try QWRopeTables.makePerKindTable(rows: seqLen, headDim: 128, entry: ropeEntry, zeroTailFreqs: true)
         XCTAssertEqual(built.rotaryDims, 128)
         let tableT = try b.makeF32(built.cosSin, shape: [seqLen, 128])
-        let xRope = (0..<(seqLen * 128)).map { Float(cos(Double($0) * 0.07)) }
+        var xRope = [Float](repeating: 0, count: seqLen * 128)
+        for i in 0..<xRope.count { xRope[i] = Float(cos(Double(i) * 0.07)) }
         let xRopeT = try b.makeF16FromFloats(xRope, shape: [seqLen, 1, 128])
         let outRopeT = try b.makeEmptyTensor(shape: [seqLen, 1, 128], dtype: .f16)
         guard let pair3 = hal.begin() else { throw QWDecisionError.backendFailed("CB fail") }
@@ -354,7 +355,8 @@ final class DecisionOracleParityTests: XCTestCase {
             }
         }
         // Sliding window=2 causal check under .packedSet: perturbing t=3 leaves t=1 unchanged (0.0), and t=0 hidden from t=3 (0.0).
-        let qkV = (0..<(4 * 1 * 16)).map { Float(($0 + 1)) * 0.02 }
+        var qkV = [Float](repeating: 0, count: 64)
+        for i in 0..<qkV.count { qkV[i] = Float(i + 1) * 0.02 }
         var qkVPert3 = qkV
         for i in (3 * 16)..<(4 * 16) { qkVPert3[i] += 0.9 }
         let qT = try b.makeF16FromFloats(qkV, shape: [4, 1, 16])
