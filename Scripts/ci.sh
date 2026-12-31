@@ -107,9 +107,14 @@ PY
     local helper_cmd
     helper_cmd="$(grep -oE "Process '[^']*swiftpm-testing-helper[^']*'" "$log" | head -n 1 | sed "s/^Process '//;s/'\$//" || true)"
     if [ -n "$helper_cmd" ]; then
+      local dev_dir
+      dev_dir="$(xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)"
       echo "=== lldb backtrace on swiftpm-testing-helper ==="
       # shellcheck disable=SC2086
-      lldb --batch -o "run" -o "bt 40" -o "register read pc lr fp sp x0 x1 x2 x21" -o "disassemble --pc -c 16" -o "quit" -- $helper_cmd 2>&1 | tail -n 160 || true
+      lldb --batch \
+        -o "settings set target.env-vars DYLD_FRAMEWORK_PATH=${dev_dir}/Platforms/MacOSX.platform/Developer/Library/Frameworks" \
+        -o "run" -o "bt 40" -o "register read pc lr fp sp x0 x1 x2 x21" -o "disassemble --pc -c 16" -o "quit" \
+        -- $helper_cmd 2>&1 | tail -n 160 || true
     fi
     if [ -n "$crashed_target" ]; then
       echo "=== crashed target under --no-parallel: $crashed_target ==="

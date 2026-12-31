@@ -587,20 +587,26 @@ extension QWServerSettings {
     ) -> (speculation: QWSpeculativeParameters, dflashPackPath: String?)? {
         let expanded = packPath.trimmingCharacters(in: .whitespacesAndNewlines).expandingTildePath
         let resolvedDrafters = drafters ?? scanDrafterModelsDirectory()
-        let autoNested: String = expanded.isEmpty ? "" : (drafters == nil
-            ? QWDFlashConfig.resolveAutoDrafterPath(
-                for: desc, targetPackPath: expanded, preferDSpine: false, requirePrefixMatch: true)
-            : QWDFlashConfig.resolveAutoDrafterPath(
-                for: desc, targetPackPath: expanded,
-                modelsDirectory: URL(fileURLWithPath: "/nonexistent-drafter-dir"),
-                preferDSpine: false, requirePrefixMatch: true))
-        let matchPath: String? = !autoNested.isEmpty ? autoNested : (
-            resolveDefaultDrafterPack(
-                for: desc, preferredBackend: "dflash2", drafters: resolvedDrafters, targetModelName: targetModelName
-            )?.packPath ?? resolveDefaultDrafterPack(
-                for: desc, preferredBackend: nil, drafters: resolvedDrafters, targetModelName: targetModelName
-            )?.packPath)
-        guard let matchPath, !matchPath.isEmpty else { return nil }
+        var matchPath = ""
+        if !expanded.isEmpty {
+            let modelsDir = drafters == nil
+                ? URL(fileURLWithPath: QWPaths.modelsDirectoryPath)
+                : URL(fileURLWithPath: "/nonexistent-drafter-dir")
+            matchPath = QWDFlashConfig.resolveAutoDrafterPath(
+                for: desc, targetPackPath: expanded, modelsDirectory: modelsDir,
+                preferDSpine: false, requirePrefixMatch: true)
+        }
+        if matchPath.isEmpty {
+            for pref in ["dflash2" as String?, nil] {
+                if let found = resolveDefaultDrafterPack(
+                    for: desc, preferredBackend: pref, drafters: resolvedDrafters, targetModelName: targetModelName
+                )?.packPath, !found.isEmpty {
+                    matchPath = found
+                    break
+                }
+            }
+        }
+        guard !matchPath.isEmpty else { return nil }
         let inferred = inferDrafterBackendAndMaxDrafts(packPath: matchPath)
         guard inferred.maxDrafts > 0 else { return nil }
         return (QWSpeculativeParameters(

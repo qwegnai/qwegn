@@ -155,24 +155,54 @@ extension QWHttpServer {
         return "unknown"
     }
 
+    private struct OllamaDescriptorSummary {
+        let family: String
+        let paramSize: String
+        let contextLen: Int
+        let packHasVision: Bool
+
+        @inline(never)
+        init(modelName: String, descriptor: borrowing QWModelDescriptor?, fallbackContext: Int) {
+            switch descriptor {
+            case .none:
+                family = "unknown"
+                paramSize = QWHttpServer.ollamaParameterSize(modelName: modelName, descriptor: nil)
+                contextLen = fallbackContext
+                packHasVision = false
+            case .some(let d):
+                let disp = d.architectureDisplayName
+                family = disp.isEmpty ? d.modelType : disp
+                paramSize = QWHttpServer.ollamaParameterSize(modelName: modelName, descriptor: d)
+                contextLen = d.maxPositionEmbeddings
+                packHasVision = d.visDepth > 0 || d.visionTowerConfig != nil
+            }
+        }
+    }
+
     func handleOllamaShow(connection: NWConnection, body: Data) {
         let parsedBody = (!body.isEmpty ? (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] : nil) ?? [:]
         let requested = ((parsedBody["model"] as? String) ?? (parsedBody["name"] as? String) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let cfg = actor.getConfig()
         let activeName = actor.getModelName()
-        let params = actor.getLoadedParamsInfo()
+        let loadedInfo = actor.getLoadedParamsInfo()
+        let loadedHeadStorage = loadedInfo?.headStorage
+        let loadedContextBudget = loadedInfo?.contextBudget
         let settings = QWSettingsManager.shared.loadSettings(from: settingsFileURL)
 
         let resolvedModelName: String
         let resolvedPackPath: String
-        let descriptor: QWModelDescriptor?
+        let summary: OllamaDescriptorSummary
+        let fallbackCtx = loadedContextBudget ?? cfg.maxContext
         if requested.isEmpty
             || requested.caseInsensitiveCompare(activeName) == .orderedSame
             || requested.caseInsensitiveCompare(settings.alias(for: activeName)) == .orderedSame {
             resolvedModelName = activeName
             resolvedPackPath = cfg.packPath
-            descriptor = params?.modelDescriptor ?? (!cfg.packPath.isEmpty ? QWModelCatalog.loadPrimaryDescriptor(at: cfg.packPath) : nil)
+            let desc = loadedInfo?.modelDescriptor
+                ?? (!cfg.packPath.isEmpty ? QWModelCatalog.loadPrimaryDescriptor(at: cfg.packPath) : nil)
+            summary = OllamaDescriptorSummary(
+                modelName: resolvedModelName, descriptor: desc, fallbackContext: fallbackCtx)
         } else {
             let discovered = modelCatalogScanner()
             let ref = settings.resolveModelReference(requested, discovered: discovered)
@@ -185,28 +215,27 @@ extension QWHttpServer {
             }
             resolvedModelName = ref.modelName
             resolvedPackPath = ref.packPath
-            descriptor = !resolvedPackPath.isEmpty ? QWModelCatalog.loadPrimaryDescriptor(at: resolvedPackPath) : nil
+            let desc = !resolvedPackPath.isEmpty ? QWModelCatalog.loadPrimaryDescriptor(at: resolvedPackPath) : nil
+            summary = OllamaDescriptorSummary(
+                modelName: resolvedModelName, descriptor: desc, fallbackContext: fallbackCtx)
         }
 
         let isActiveModel = resolvedModelName.caseInsensitiveCompare(activeName) == .orderedSame
             || (!cfg.packPath.isEmpty && resolvedPackPath == cfg.packPath)
-        let family = descriptor?.architectureDisplayName ?? descriptor?.modelType ?? "unknown"
-        let paramSize = Self.ollamaParameterSize(modelName: resolvedModelName, descriptor: descriptor)
         let quantLevel: String
-        if resolvedPackPath == cfg.packPath, let loadedHead = params?.headStorage {
+        if resolvedPackPath == cfg.packPath, let loadedHead = loadedHeadStorage {
             quantLevel = loadedHead
         } else if !resolvedPackPath.isEmpty {
             quantLevel = QWBackendFacts.headStorageLabel(packPath: resolvedPackPath)
         } else {
             quantLevel = String(describing: cfg.kvMode)
         }
-        let contextLen = descriptor?.maxPositionEmbeddings ?? params?.contextBudget ?? cfg.maxContext
-        let packHasVision = (descriptor?.visDepth ?? 0) > 0 || descriptor?.visionTowerConfig != nil
+        let contextLen = summary.contextLen
         let hasVision: Bool
         if isActiveModel && actor.isLoaded() {
-            hasVision = packHasVision && !cfg.visionDisabledExplicitly && (actor.isVisionEnabled() ?? true)
+            hasVision = summary.packHasVision && !cfg.visionDisabledExplicitly && (actor.isVisionEnabled() ?? true)
         } else {
-            hasVision = packHasVision
+            hasVision = summary.packHasVision
         }
         let supportsThinking: Bool
         if isActiveModel && actor.isLoaded() {
@@ -221,8 +250,8 @@ extension QWHttpServer {
         if supportsThinking { capabilities.append("thinking") }
         let details: [String: Any] = [
             "format": "qwg",
-            "family": family,
-            "parameter_size": paramSize,
+            "family": summary.family,
+            "parameter_size": summary.paramSize,
             "quantization_level": quantLevel
         ]
         let resp: [String: Any] = [

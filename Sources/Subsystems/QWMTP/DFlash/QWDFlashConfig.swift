@@ -419,10 +419,50 @@ public struct QWDFlashConfig: Sendable, Equatable {
         return (cfg.isDSpine ? "dspine" : "dflash2", max(7, min(15, cfg.blockSize - 1)))
     }
 
+    private struct TargetDefaults {
+        let hidden: Int
+        let qHeads: Int
+        let kvHeads: Int
+        let headDim: Int
+        let denseIntermediate: Int
+        let vocab: Int
+        let rmsEps: Float
+        let ropeTheta: Double
+        let maxPositionEmbeddings: Int
+        let defaultTapOffset: Bool
+
+        @inline(never)
+        init(_ target: borrowing QWModelDescriptor?) {
+            switch target {
+            case .none:
+                hidden = 0; qHeads = 0; kvHeads = 0; headDim = 0
+                denseIntermediate = 0; vocab = 0; rmsEps = 1e-6
+                ropeTheta = 10_000_000.0; maxPositionEmbeddings = 0; defaultTapOffset = false
+            case .some(let t):
+                hidden = t.hidden; qHeads = t.qHeads; kvHeads = t.kvHeads; headDim = t.headDim
+                denseIntermediate = t.denseIntermediate ?? 0; vocab = t.vocab; rmsEps = t.rmsEps
+                ropeTheta = t.ropeTheta; maxPositionEmbeddings = t.maxPositionEmbeddings
+                defaultTapOffset = t.useSandwichNorm && t.gatedNormConfig == nil
+            }
+        }
+    }
+
     public static func load(
         from packURL: URL,
         topKOverride: Int? = nil,
         target: QWModelDescriptor? = nil
+    ) -> QWDFlashConfig {
+        let hasTarget = target != nil
+        let defaults = TargetDefaults(target)
+        return loadDecoded(from: packURL, topKOverride: topKOverride, hasTarget: hasTarget, defaults: defaults)
+    }
+
+    @inline(never)
+    private static func loadDecoded(
+        from packURL: URL,
+        topKOverride: Int?,
+        hasTarget: Bool,
+        defaults: TargetDefaults
     ) -> QWDFlashConfig {
         let dir = packURL.pathExtension == "qwp" ? packURL.deletingLastPathComponent() : packURL
         let resolvedCfgURL: URL? = FileManager.default.fileExists(atPath: packURL.path)
@@ -432,13 +472,13 @@ public struct QWDFlashConfig: Sendable, Equatable {
               let data = try? Data(contentsOf: cfgURL),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return QWDFlashConfig(
-                hiddenSize: target?.hidden ?? 0,
+                hiddenSize: defaults.hidden,
                 numLayers: 0,
-                numAttentionHeads: target?.qHeads ?? 0,
-                numKeyValueHeads: target?.kvHeads ?? 0,
-                headDim: target?.headDim ?? 0,
-                intermediateSize: target?.denseIntermediate ?? 0,
-                vocabSize: target?.vocab ?? 0,
+                numAttentionHeads: defaults.qHeads,
+                numKeyValueHeads: defaults.kvHeads,
+                headDim: defaults.headDim,
+                intermediateSize: defaults.denseIntermediate,
+                vocabSize: defaults.vocab,
                 targetLayerIds: [],
                 selectorTopK: topKOverride ?? 16
             )
@@ -455,11 +495,10 @@ public struct QWDFlashConfig: Sendable, Equatable {
             ?? (secondPass?["head_topk"] as? Int)
             ?? (dflash["selector_top_k"] as? Int)
             ?? 16
-        let rmsEps = (json["rms_norm_eps"] as? NSNumber)?.floatValue ?? target?.rmsEps ?? 1e-6
+        let rmsEps = (json["rms_norm_eps"] as? NSNumber)?.floatValue ?? (hasTarget ? defaults.rmsEps : 1e-6)
         let ropeTheta = Float((json["rope_theta"] as? NSNumber)?.doubleValue
             ?? (rope["rope_theta"] as? NSNumber)?.doubleValue
-            ?? target?.ropeTheta
-            ?? 10_000_000.0)
+            ?? (hasTarget ? defaults.ropeTheta : 10_000_000.0))
         let softcapVal = (dflash["final_logit_softcapping"] as? NSNumber)?.floatValue
             ?? (json["final_logit_softcapping"] as? NSNumber)?.floatValue
             ?? 0.0
@@ -484,7 +523,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
         let vDim = (json["v_head_dim"] as? Int) ?? (dflash["v_head_dim"] as? Int) ?? (isMLA ? 128 : 128)
         let resolvedHeadDim = isMLA
             ? ((json["qk_head_dim"] as? Int) ?? (nopeDim + ropeDim))
-            : ((json["head_dim"] as? Int) ?? target?.headDim ?? 128)
+            : ((json["head_dim"] as? Int) ?? (hasTarget ? defaults.headDim : 128))
         let gatedAttn = (json["gated_attention"] as? Bool) ?? (dflash["gated_attention"] as? Bool) ?? false
         let useMLAScale = (json["use_mla_scaling_factor"] as? Bool)
             ?? (dflash["use_mla_scaling_factor"] as? Bool) ?? false
@@ -531,7 +570,7 @@ public struct QWDFlashConfig: Sendable, Equatable {
 
         let explicitSliding = (dflash["sliding_window"] as? Int) ?? (json["sliding_window"] as? Int)
         let useSliding = (dflash["use_sliding_window"] as? Bool) ?? (json["use_sliding_window"] as? Bool)
-        let maxPos = (json["max_position_embeddings"] as? Int) ?? target?.maxPositionEmbeddings ?? 0
+        let maxPos = (json["max_position_embeddings"] as? Int) ?? defaults.maxPositionEmbeddings
         let resolvedSliding: Int
         if let sw = explicitSliding, sw > 0 {
             resolvedSliding = sw
@@ -543,18 +582,18 @@ public struct QWDFlashConfig: Sendable, Equatable {
 
         let rawLayerIds = (dflash["target_layer_ids"] as? [Int]) ?? (json["target_layer_ids"] as? [Int])
             ?? (isDSpine ? [1, 16, 31, 46, 61] : [5, 19, 33, 47, 61])
-        let defaultTapOffset = (target?.useSandwichNorm == true && target?.gatedNormConfig == nil && !isMLA) ? 1 : 0
+        let defaultTapOffset = (defaults.defaultTapOffset && !isMLA) ? 1 : 0
         let tapOffset = (dflash["tap_layer_offset"] as? Int) ?? (json["tap_layer_offset"] as? Int) ?? defaultTapOffset
         let resolvedLayerIds = tapOffset != 0 ? rawLayerIds.map { $0 + tapOffset } : rawLayerIds
 
         return QWDFlashConfig(
-            hiddenSize: (json["hidden_size"] as? Int) ?? target?.hidden ?? 0,
+            hiddenSize: (json["hidden_size"] as? Int) ?? defaults.hidden,
             numLayers: (json["num_hidden_layers"] as? Int) ?? 5,
-            numAttentionHeads: (json["num_attention_heads"] as? Int) ?? target?.qHeads ?? 32,
-            numKeyValueHeads: (json["num_key_value_heads"] as? Int) ?? target?.kvHeads ?? (isMLA ? 1 : 8),
+            numAttentionHeads: (json["num_attention_heads"] as? Int) ?? (hasTarget ? defaults.qHeads : 32),
+            numKeyValueHeads: (json["num_key_value_heads"] as? Int) ?? (hasTarget ? defaults.kvHeads : (isMLA ? 1 : 8)),
             headDim: resolvedHeadDim,
-            intermediateSize: (json["intermediate_size"] as? Int) ?? target?.denseIntermediate ?? 0,
-            vocabSize: (json["vocab_size"] as? Int) ?? target?.vocab ?? 0,
+            intermediateSize: (json["intermediate_size"] as? Int) ?? defaults.denseIntermediate,
+            vocabSize: (json["vocab_size"] as? Int) ?? defaults.vocab,
             rmsNormEps: rmsEps,
             ropeTheta: ropeTheta,
             slidingWindow: resolvedSliding,

@@ -258,26 +258,24 @@ extension QWServerSettings {
     private static let descriptorCacheLock = NSLock()
     nonisolated(unsafe) private static var cachedDescriptors: [String: QWModelDescriptor] = [:]
 
+    @inline(never)
+    private func resolveCachedDescriptor(rawPath: String) -> QWModelDescriptor? {
+        let cacheKey = "\(modelName)|\(rawPath)"
+        if let hit = Self.descriptorCacheLock.withLock({ Self.cachedDescriptors[cacheKey] }) {
+            return hit
+        }
+        guard let loaded = try? validatePrimaryModel() else { return nil }
+        Self.descriptorCacheLock.withLock { Self.cachedDescriptors[cacheKey] = loaded }
+        return loaded
+    }
+
     /// Predicts total GPU memory required (weights + KV + scratch) for the current settings and model.
     public func estimateContextMemory(
         for descriptor: QWModelDescriptor? = nil,
         physicalMemoryBytes: Int? = QWAdmission.physicalMemoryBytes()
     ) -> QWContextMemoryEstimate? {
         let rawPath = modelPackPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cacheKey = "\(modelName)|\(rawPath)"
-        let resolvedDescriptor: QWModelDescriptor? = {
-            if let descriptor { return descriptor }
-            Self.descriptorCacheLock.lock()
-            let hit = Self.cachedDescriptors[cacheKey]
-            Self.descriptorCacheLock.unlock()
-            if let hit { return hit }
-            guard let loaded = try? validatePrimaryModel() else { return nil }
-            Self.descriptorCacheLock.lock()
-            Self.cachedDescriptors[cacheKey] = loaded
-            Self.descriptorCacheLock.unlock()
-            return loaded
-        }()
-        guard let desc = resolvedDescriptor else { return nil }
+        guard let desc = descriptor ?? resolveCachedDescriptor(rawPath: rawPath) else { return nil }
         let ref = resolveModelReference(rawPath.isEmpty ? modelName : rawPath)
         let resolvedKV: QWKVMode = switch kvMode.lowercased() {
         case "q8": .q8
