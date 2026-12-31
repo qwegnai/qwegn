@@ -87,6 +87,34 @@ for _, path in hits[-3:]:
                     pass
             print(f"  #{idx:02d} {iname} +0x{off:x} {sym or '?'} +{loc if loc is not None else '?'}")
 PY
+  if grep -q "exited with unexpected signal code" "$log"; then
+    echo "=== signal bisection (swift-testing per target, --no-parallel) ==="
+    local crashed_target=""
+    for t in QWCoreTests QWQuantTests QWTokenTests QWDecisionTests QWCliTests QWServerTests QWMenuBarTests; do
+      local tlog="$CI_TMP_DIR/bisect_${t}.log"
+      set +e
+      swift test --skip-build --no-parallel --filter "$t" > "$tlog" 2>&1
+      local trc=$?
+      set -e
+      if [ "$trc" -eq 0 ]; then
+        echo "  PASS --no-parallel $t"
+      else
+        echo "  FAIL --no-parallel $t (rc=$trc)"
+        grep -vE '^\[[0-9]+/[0-9]+\] Testing ' "$tlog" | tail -n 40 || true
+        crashed_target="$t"
+      fi
+    done
+    local helper_cmd
+    helper_cmd="$(grep -oE "Process '[^']*swiftpm-testing-helper[^']*'" "$log" | head -n 1 | sed "s/^Process '//;s/'\$//" || true)"
+    if [ -n "$helper_cmd" ]; then
+      echo "=== lldb backtrace on swiftpm-testing-helper ==="
+      # shellcheck disable=SC2086
+      lldb --batch -o "run" -o "bt 40" -o "register read pc lr fp sp x0 x1 x2 x21" -o "disassemble --pc -c 16" -o "quit" -- $helper_cmd 2>&1 | tail -n 160 || true
+    fi
+    if [ -n "$crashed_target" ]; then
+      echo "=== crashed target under --no-parallel: $crashed_target ==="
+    fi
+  fi
   echo "=== full test log ==="
   cat "$log"
 }
